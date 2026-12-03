@@ -26,9 +26,9 @@
     "@planner/contracts": "file:../../packages/contracts",
     "fastify": "^5.12.8",
     "fastify-rate-limit": "npm:@fastify/rate-limit@^11.2.2",
-    "jose": "^6.2.18",
+    "jose": "^6.2.19",
     "kysely": "^0.29.9",
-    "nodemailer": "^10.6.1",
+    "nodemailer": "^10.6.2",
     "pg": "^8.22.0",
     "zod": "^4.6.7"
   },
