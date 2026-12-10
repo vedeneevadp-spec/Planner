@@ -8,6 +8,7 @@ import Dexie from 'dexie'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { CleaningApiClient } from './cleaning-api'
+import { projectCleaningToday } from './offline-cleaning-projection'
 import {
   CLEANING_OFFLINE_DATABASE_NAME,
   CLEANING_TODAY_CACHE_LIMIT,
@@ -226,6 +227,113 @@ describe('offline cleaning store', () => {
 
     expect(staleWrite.data.summary.dueCount).toBe(1)
     expect(staleWrite.lastSuccessfulSyncAt).toBe('2026-08-06T08:32:00.000Z')
+  })
+
+  it('keeps the server day after completion even when the cached plan still shows the task as due', async () => {
+    const plan = createPlanWithTask()
+    const day = createToday('2026-08-06')
+    const completedDay = projectCleaningToday(day, {
+      ...plan,
+      states: plan.states.map((state) => ({
+        ...state,
+        lastCompletedAt: SYNCED_AT,
+        nextDueAt: '2026-08-13',
+        version: 2,
+      })),
+    })
+    expect(projectCleaningToday(day, plan).summary.dueCount).toBe(1)
+    await replaceCachedCleaningPlan(WORKSPACE_ID, ACTOR_USER_ID, plan)
+
+    const received = await replaceCachedCleaningToday(
+      WORKSPACE_ID,
+      ACTOR_USER_ID,
+      day.date,
+      completedDay,
+    )
+    expect(received.data).toEqual(completedDay)
+    const restored = await loadCachedCleaningToday(
+      WORKSPACE_ID,
+      ACTOR_USER_ID,
+      day.date,
+    )
+    expect(restored?.data).toEqual(completedDay)
+  })
+
+  it('overlays a pending completion on the server day and ignores a late read after confirmation', async () => {
+    const plan = createPlanWithTask()
+    const day = createToday('2026-08-06')
+    const otherTask = {
+      ...plan.tasks[0]!,
+      id: 'other-task',
+      scope: 'general' as const,
+      title: 'Вторая задача',
+      zoneId: null,
+    }
+    const oldPlan = { ...plan, tasks: [...plan.tasks, otherTask] }
+    const oldDay = projectCleaningToday(day, oldPlan)
+    const newTask = { ...otherTask, id: 'new-task', title: 'Новая задача' }
+    const serverDay = projectCleaningToday(day, {
+      ...plan,
+      tasks: [...plan.tasks, newTask],
+    })
+    const generation = getCleaningOfflineWorkspaceWriteGeneration(WORKSPACE_ID)
+    const saveDay = (snapshot: CleaningTodayResponse, startedAt: number) =>
+      replaceCachedCleaningToday(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        day.date,
+        snapshot,
+        SYNCED_AT,
+        generation,
+        startedAt,
+      )
+    await replaceCachedCleaningPlan(
+      WORKSPACE_ID,
+      ACTOR_USER_ID,
+      oldPlan,
+      SYNCED_AT,
+      generation,
+      100,
+    )
+    await saveDay(serverDay, 200)
+    expect(oldDay.summary.dueCount).toBe(2)
+    expect(serverDay.summary.dueCount).toBe(2)
+
+    const mutation = await enqueueCleaningOfflineMutation(
+      createTaskActionMutation('completed', 1),
+    )
+    const refreshed = await saveDay(serverDay, 300)
+    expect(refreshed.data.items).toEqual([])
+    expect(refreshed.data.generalItems.map((item) => item.task.id)).toEqual([
+      newTask.id,
+    ])
+    expect(refreshed.data.summary).toMatchObject({
+      dueCount: 1,
+      generalCount: 1,
+      completedTodayCount: 1,
+    })
+    expect(
+      (await loadCachedCleaningToday(WORKSPACE_ID, ACTOR_USER_ID, day.date))
+        ?.data,
+    ).toEqual(refreshed.data)
+
+    const queuedPlan = await loadCachedCleaningPlan(WORKSPACE_ID, ACTOR_USER_ID)
+    const historyItem = queuedPlan!.data.history[0]!
+    const state = queuedPlan!.data.states[0]!
+    await completeCleaningOfflineMutation(
+      mutation.operationId,
+      { kind: 'action', value: { historyItem, state } },
+      WORKSPACE_ID,
+      ACTOR_USER_ID,
+      generation,
+    )
+
+    const lateRead = await saveDay(oldDay, 400)
+    expect(lateRead.data).toEqual(refreshed.data)
+    expect(
+      (await loadCachedCleaningToday(WORKSPACE_ID, ACTOR_USER_ID, day.date))
+        ?.data,
+    ).toEqual(lateRead.data)
   })
 
   it('clears only the selected workspace', async () => {

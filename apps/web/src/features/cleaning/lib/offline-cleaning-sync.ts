@@ -29,6 +29,7 @@ export interface CleaningOfflineDrainResult {
 }
 
 export interface DrainCleaningOfflineQueueOptions {
+  afterEnqueue?: boolean
   actorUserId: string
   api: CleaningApiClient
   workspaceId: string
@@ -46,7 +47,20 @@ export function drainCleaningOfflineQueue(
   const active = activeCleaningDrains.get(scopeKey)
 
   if (active) {
-    return active
+    if (!options.afterEnqueue) return active
+    // The active pass may already have taken its snapshot before this enqueue.
+    const generation = getCleaningOfflineWorkspaceWriteGeneration(
+      options.workspaceId,
+    )
+    return active.then((result) =>
+      result.failed ||
+      !isCleaningOfflineWorkspaceWriteGenerationCurrent(
+        options.workspaceId,
+        generation,
+      )
+        ? result
+        : drainCleaningOfflineQueue({ ...options, afterEnqueue: false }),
+    )
   }
 
   const drain = withCleaningSyncLock(scopeKey, () =>

@@ -171,8 +171,9 @@ test('previews load, reschedules and undoes, then searches historical records on
     .getByRole('button', { name: 'Поиск по Планнеру', exact: true })
     .click()
   const search = page.getByRole('dialog', { name: 'Поиск по Планнеру' })
-  await expect(search.getByRole('searchbox')).toBeFocused()
-  await search.getByRole('searchbox').fill('договор')
+  const searchbox = search.getByRole('searchbox')
+  await expect(searchbox).toBeFocused()
+  await searchbox.fill('договор')
   await expect(
     search.getByRole('button', { name: /Согласовать договор/ }),
   ).toBeVisible()
@@ -205,21 +206,32 @@ test('previews load, reschedules and undoes, then searches historical records on
   const detail = page.getByRole('dialog', { name: 'Согласовать договор' })
   await expect(detail.getByText(/Полная заметка сохранена/)).toBeVisible()
   await detail.getByRole('button', { name: '← К результатам' }).click()
-  await search.getByRole('checkbox', { name: 'Включать выполненные' }).uncheck()
+  const includeCompleted = search.getByRole('checkbox', {
+    name: 'Включать выполненные',
+  })
+  await includeCompleted.uncheck()
   await expect(
     search.getByRole('button', { name: /Согласовать договор/ }),
   ).toHaveCount(0)
-  await search.getByRole('button', { name: 'Покупки', exact: true }).click()
+  const purchases = search.getByRole('button', { name: 'Покупки', exact: true })
+  await purchases.click()
   await expect(
     search.getByRole('button', { name: /Папка для договоров/ }),
   ).toBeVisible()
   await page.context().setOffline(true)
-  await search.getByRole('searchbox').fill('папка')
+  await searchbox.fill('папка')
   await expect(search.getByText('Поиск временно недоступен')).toBeVisible()
   await page.context().setOffline(false)
   await expect(
     search.getByRole('button', { name: /Папка для договоров/ }),
   ).toBeVisible()
+  await search.getByRole('button', { name: 'Очистить поиск' }).click()
+  // fill() вернул бы фокус в поле и скрыл ошибку.
+  await page.keyboard.type('п')
+  await expect(searchbox).toHaveValue('п')
+  await expect(searchbox).toBeFocused()
+  await expect(purchases).toHaveAttribute('aria-pressed', 'true')
+  await expect(includeCompleted).not.toBeChecked()
   await page.keyboard.press('Escape')
   await expect(search).toHaveCount(0)
   await expect(

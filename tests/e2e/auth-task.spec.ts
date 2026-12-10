@@ -1,3 +1,8 @@
+import {
+  addDateDays,
+  getDateDayOfMonth,
+  getIsoWeekStartDate,
+} from '@planner/contracts'
 import { expect, type Page, test } from '@playwright/test'
 
 test.use({ extraHTTPHeaders: { 'x-forwarded-for': '192.0.2.12' } })
@@ -184,6 +189,95 @@ test('registers a user and creates a task through the app shell', async ({
   await doneTodaySection.getByRole('menuitem', { name: 'Удалить' }).click()
 
   await expect(page.getByText(updatedTaskTitle)).toBeHidden()
+})
+
+test('keeps calendar ghosts aligned with the real successor after changing the repeat interval', async ({
+  page,
+}, testInfo) => {
+  await registerUser({ ...createE2eUser('e2e-recurrence'), page })
+  await openTaskComposer(page)
+  const title = 'Тестовая задача с повтором'
+  const composer = page.getByRole('dialog', { name: 'Новая задача' })
+  await composer.getByRole('textbox', { name: 'Задача' }).fill(title)
+  await composer.getByRole('button', { name: 'Сегодня', exact: true }).click()
+  const today = await composer.getByLabel('План').inputValue()
+  await composer.getByLabel('Повторять задачу').check()
+  await composer.getByLabel('Каждые').fill('2')
+  await composer.getByRole('button', { name: 'Добавить задачу' }).click()
+  await page
+    .getByRole('button', { name: `Действия с задачей ${title}` })
+    .click()
+  await page.getByRole('menuitem', { name: 'Редактировать' }).click()
+
+  const editor = page.getByRole('dialog', { name: 'Редактировать задачу' })
+  await expect(editor.getByLabel('Каждые')).toHaveValue('2')
+  await editor.getByLabel('План').fill(addDateDays(today, 3))
+  await editor.getByLabel('Каждые').fill('5')
+  const saved = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'PATCH' &&
+      /^\/api\/v1\/tasks\/[^/]+$/.test(new URL(response.url()).pathname),
+  )
+  await editor
+    .getByRole('button', { name: 'Сохранить', exact: true })
+    .first()
+    .click()
+  const response = await saved
+  expect(response.status()).toBe(200)
+  expect(await response.json()).toMatchObject({
+    plannedDate: addDateDays(today, 3),
+    recurrence: { frequency: 'daily', interval: 5, startDate: today },
+  })
+  await expect(editor).toBeHidden()
+
+  await page.goto('/calendar?calendarView=schedule')
+  const schedule = page.getByRole('region', { name: 'Расписание', exact: true })
+  const day = (offset: number) =>
+    schedule.getByRole('region').filter({
+      has: page.getByText(
+        String(getDateDayOfMonth(addDateDays(today, offset))),
+        { exact: true },
+      ),
+    })
+  const real = { name: `Открыть задачу ${title}`, exact: true }
+  const ghost = { name: `Будущий повтор задачи ${title}`, exact: true }
+
+  await expect(day(3).getByRole('button', real)).toBeVisible()
+  await expect(day(8).getByRole('button', ghost)).toBeVisible()
+  await expect(day(13).getByRole('button', ghost)).toBeVisible()
+  await expect(schedule.getByRole('button', ghost)).toHaveCount(2)
+
+  await day(3).getByRole('button', real).click()
+  const completed = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'PATCH' &&
+      new URL(response.url()).pathname.endsWith('/status') &&
+      response.ok(),
+  )
+  await page
+    .getByRole('dialog', { name: 'Карточка задачи' })
+    .getByRole('button', { name: 'Завершить задачу' })
+    .click()
+  await completed
+  await page.reload()
+  await expect(day(8).getByRole('button', real)).toBeVisible()
+  await expect(day(13).getByRole('button', ghost)).toBeVisible()
+  await expect(schedule.getByRole('button', ghost)).toHaveCount(1)
+  await page.goto('/calendar?calendarView=week')
+  const nextGhostDate = addDateDays(today, 13)
+  for (
+    let week = getIsoWeekStartDate(today);
+    week < getIsoWeekStartDate(nextGhostDate);
+    week = addDateDays(week, 7)
+  ) {
+    await page.getByRole('button', { name: 'Следующий период' }).click()
+  }
+  const weekView = page.getByRole('region', { name: 'Неделя', exact: true })
+  const ghostDay = weekView.getByRole('group', {
+    name: new RegExp(`^Без времени, .* ${getDateDayOfMonth(nextGhostDate)} `),
+  })
+  await expect(ghostDay.getByRole('button', ghost)).toBeVisible()
+  await weekView.screenshot({ path: testInfo.outputPath('recurring-week.png') })
 })
 
 test('keeps desktop chain notification actions clickable', async ({ page }) => {
@@ -626,7 +720,8 @@ test('creates self-care offline and keeps it after reconnect and reload', async 
   ).toBeVisible()
 })
 
-test('creates a cleaning zone with a task and completes it today', async ({
+test('keeps Today and Cleaning in sync after a task is completed', async ({
+  browser,
   page,
 }) => {
   const user = createE2eUser('e2e-cleaning')
@@ -659,15 +754,79 @@ test('creates a cleaning zone with a task and completes it today', async ({
   await expect(page.getByRole('heading', { name: zoneTitle })).toBeVisible()
   await expect(cleaningTasks.getByText(taskTitle)).toBeVisible()
 
-  await page
-    .getByRole('button', {
-      name: `Отметить «${taskTitle}» выполненной`,
-    })
-    .click()
+  const secondDevice = await browser.newContext({
+    storageState: await page.context().storageState(),
+  })
+  try {
+    const observer = await secondDevice.newPage()
+    await observer.goto(page.url())
+    await expect(
+      observer.locator('#cleaning-tasks').getByText(taskTitle),
+    ).toBeVisible()
+    const goHome = async (screen: Page) => {
+      const readDay = screen.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname === '/api/v1/cleaning/today' &&
+          response.ok(),
+      )
+      await screen
+        .getByRole('link', { name: 'Сегодня', exact: true })
+        .first()
+        .click()
+      await readDay
+      await expect(screen.getByText('Ресурс дня')).toBeVisible()
+    }
+    const cleaningCard = (screen: Page) =>
+      screen.getByRole('link', { name: /Открыть уборку:/ })
+    await goHome(observer)
+    await expect(cleaningCard(observer)).toContainText('1 задача')
 
-  await expect(
-    cleaningTasks.getByText('На сегодня всё отмечено.'),
-  ).toBeVisible()
+    const confirmed = page.waitForResponse(
+      (response) =>
+        response.url().endsWith('/complete') &&
+        response.request().method() === 'POST' &&
+        response.ok(),
+    )
+    await page
+      .getByRole('button', { name: `Отметить «${taskTitle}» выполненной` })
+      .click()
+    await expect(
+      cleaningTasks.getByText('На сегодня всё отмечено.'),
+    ).toBeVisible()
+    await goHome(page)
+    await expect(cleaningCard(page)).toHaveCount(0)
+    await confirmed
+
+    // Keep the old full plan on this device while the day endpoint returns the completion.
+    let releasePlan!: () => void
+    const slowPlan = new Promise<void>((resolve) => {
+      releasePlan = resolve
+    })
+    await observer.route('**/api/v1/cleaning', async (route) => {
+      await slowPlan
+      await route.continue()
+    })
+    try {
+      await cleaningCard(observer).click()
+      await expect(
+        observer
+          .locator('#cleaning-tasks')
+          .getByText('На сегодня всё отмечено.'),
+      ).toBeVisible()
+      await observer.screenshot({
+        path: test.info().outputPath('cleaning-after-completion.png'),
+      })
+      await goHome(observer)
+      await expect(cleaningCard(observer)).toHaveCount(0)
+      await observer.screenshot({
+        path: test.info().outputPath('today-after-cleaning.png'),
+      })
+    } finally {
+      releasePlan()
+    }
+  } finally {
+    await secondDevice.close()
+  }
 })
 
 test('creates a cleaning zone offline and keeps it after reconnect and reload', async ({

@@ -75,6 +75,33 @@ describe('PlannerSearchDialog', () => {
     fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Escape' })
     expect(onClose).toHaveBeenCalledOnce()
   })
+  it('returns focus to the empty search field and keeps the filters when clearing', async () => {
+    mocks.search.mockResolvedValueOnce({
+      ...found,
+      items: [{ ...found.items[0], status: 'active' }],
+    })
+    const { onClose } = renderSearch()
+    const input = screen.getByRole('searchbox')
+    const tasks = screen.getByRole('button', { name: 'Задачи' })
+    const completed = screen.getByRole('checkbox', {
+      name: 'Включать выполненные',
+    })
+    fireEvent.click(tasks)
+    fireEvent.click(completed)
+    fireEvent.change(input, { target: { value: 'договор' } })
+    const result = await screen.findByRole('button', { name: /Договор/ })
+
+    const clear = screen.getByRole('button', { name: 'Очистить поиск' })
+    clear.focus()
+    fireEvent.click(clear)
+
+    expect(input).toHaveValue('')
+    expect(input).toHaveFocus()
+    expect(result).not.toBeInTheDocument()
+    expect(tasks).toHaveAttribute('aria-pressed', 'true')
+    expect(completed).not.toBeChecked()
+    expect(onClose).not.toHaveBeenCalled()
+  })
   it('shows an offline state and resumes searching when the connection returns', async () => {
     onlineManager.setOnline(false)
     renderSearch()

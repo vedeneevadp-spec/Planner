@@ -2,6 +2,7 @@ import {
   addDateDays,
   addDateMonthsClamped,
   type CleaningListResponse,
+  type CleaningTaskActionResponse,
   type CleaningTaskHistoryAction,
   type CleaningTaskRecord,
   type CleaningTaskStateRecord,
@@ -63,6 +64,120 @@ export function projectCleaningToday(
   projectedPlan: CleaningListResponse,
 ): CleaningTodayResponse {
   return buildToday(projectedPlan, confirmed.date)
+}
+
+export function createPlanFromToday(
+  today: CleaningTodayResponse,
+): CleaningListResponse {
+  const items = collectTodayItems(today)
+
+  return {
+    history: today.history,
+    states: items.map((item) => item.state),
+    tasks: items.map((item) => item.task),
+    zones: uniqueBy(
+      [
+        ...today.zones,
+        ...items.flatMap((item) => (item.zone ? [item.zone] : [])),
+      ],
+      (zone) => zone.id,
+    ),
+  }
+}
+
+export function collectTodayItems(
+  today: CleaningTodayResponse,
+): CleaningTaskWithState[] {
+  return uniqueBy(
+    [
+      ...today.items,
+      ...today.generalItems,
+      ...today.accumulatedItems,
+      ...today.quickItems,
+      ...today.seasonalItems,
+      ...today.urgentItems,
+    ],
+    (item) => item.task.id,
+  )
+}
+
+function uniqueBy<T>(items: T[], getKey: (item: T) => string): T[] {
+  return [...new Map(items.map((item) => [getKey(item), item])).values()]
+}
+
+// A day contains only the tasks visible on that date. Keep the rest of the
+// plan for edits that can bring a previously hidden task into the day.
+export function applyChangesToCleaningDay(
+  today: CleaningTodayResponse,
+  plan: CleaningListResponse,
+  change: (base: CleaningListResponse) => CleaningListResponse,
+): CleaningTodayResponse {
+  const previousDay = projectCleaningToday(today, plan)
+  const previousTaskIds = new Set(
+    collectTodayItems(previousDay).map((item) => item.task.id),
+  )
+  const previousZoneIds = new Set(previousDay.zones.map((zone) => zone.id))
+  const visible = createPlanFromToday(today)
+  const base = {
+    tasks: uniqueBy(
+      [
+        ...plan.tasks.filter((task) => !previousTaskIds.has(task.id)),
+        ...visible.tasks,
+      ],
+      (task) => task.id,
+    ),
+    states: uniqueBy(
+      [
+        ...plan.states.filter((state) => !previousTaskIds.has(state.taskId)),
+        ...visible.states,
+      ],
+      (state) => state.taskId,
+    ),
+    zones: uniqueBy(
+      [
+        ...plan.zones.filter((zone) => !previousZoneIds.has(zone.id)),
+        ...visible.zones,
+      ],
+      (zone) => zone.id,
+    ),
+    history: sortHistory([...today.history, ...plan.history]),
+  }
+  return projectChangedCleaningPlan(today, base, change(base))
+}
+
+export function applyConfirmedCleaningDayAction(
+  today: CleaningTodayResponse,
+  confirmation: CleaningTaskActionResponse,
+): CleaningTodayResponse {
+  const base = createPlanFromToday(today)
+  return projectChangedCleaningPlan(
+    today,
+    base,
+    applyConfirmedCleaningAction(base, confirmation),
+  )
+}
+
+function projectChangedCleaningPlan(
+  today: CleaningTodayResponse,
+  base: CleaningListResponse,
+  changed: CleaningListResponse,
+): CleaningTodayResponse {
+  const projected = projectCleaningToday(today, changed)
+  // The totals can include zones outside this day and completions outside
+  // its history window. Only apply the local change to those totals.
+  projected.summary.activeZoneCount = Math.max(
+    projected.zones.length,
+    today.summary.activeZoneCount +
+      projected.summary.activeZoneCount -
+      base.zones.filter((zone) => zone.isActive).length,
+  )
+  projected.summary.completedTodayCount = Math.max(
+    countCompletedOnDate(projected.history, today.date),
+    today.summary.completedTodayCount +
+      projected.summary.completedTodayCount -
+      countCompletedOnDate(base.history, today.date),
+  )
+  return projected
 }
 
 export function applyCleaningServerConfirmation(
@@ -161,29 +276,7 @@ function applyServerConfirmation(
   }
 
   if (confirmation.kind === 'action' && mutation.type === 'task.action') {
-    return sortPlan({
-      ...confirmed,
-      history: [
-        confirmation.value.historyItem,
-        ...confirmed.history.filter(
-          (item) =>
-            item.id !== confirmation.value.historyItem.id &&
-            (item.taskId !== mutation.taskId ||
-              item.date !== mutation.input.date ||
-              item.action !== mutation.action),
-        ),
-      ],
-      states:
-        confirmed.tasks.some((task) => task.id === mutation.taskId) ||
-        confirmed.states.some((state) => state.taskId === mutation.taskId)
-          ? replaceByVersion(
-              confirmed.states,
-              confirmation.value.state,
-              true,
-              (state) => state.taskId,
-            )
-          : confirmed.states,
-    })
+    return applyConfirmedCleaningAction(confirmed, confirmation.value)
   }
 
   if (mutation.type === 'zone.delete') {
@@ -202,6 +295,35 @@ function applyServerConfirmation(
   }
 
   return confirmed
+}
+
+function applyConfirmedCleaningAction(
+  confirmed: CleaningListResponse,
+  { historyItem, state }: CleaningTaskActionResponse,
+): CleaningListResponse {
+  return sortPlan({
+    ...confirmed,
+    history: [
+      historyItem,
+      ...confirmed.history.filter(
+        (item) =>
+          item.id !== historyItem.id &&
+          (item.taskId !== historyItem.taskId ||
+            item.date !== historyItem.date ||
+            item.action !== historyItem.action),
+      ),
+    ],
+    states:
+      confirmed.tasks.some((task) => task.id === historyItem.taskId) ||
+      confirmed.states.some((state) => state.taskId === historyItem.taskId)
+        ? replaceByVersion(
+            confirmed.states,
+            state,
+            true,
+            (state) => state.taskId,
+          )
+        : confirmed.states,
+  })
 }
 
 function applyCleaningMutation(
@@ -574,11 +696,6 @@ function buildToday(
       item.task.priority === 'high' ||
       item.isOverdue,
   )
-  const completedTaskIds = new Set(
-    plan.history
-      .filter((item) => item.date === date && item.action === 'completed')
-      .map((item) => item.taskId),
-  )
 
   return {
     accumulatedItems,
@@ -592,7 +709,7 @@ function buildToday(
     summary: {
       accumulatedCount: accumulatedItems.length,
       activeZoneCount: activeZones.length,
-      completedTodayCount: completedTaskIds.size,
+      completedTodayCount: countCompletedOnDate(plan.history, date),
       dueCount: dueItems.length,
       generalCount: generalItems.length,
       quickCount: quickItems.length,
@@ -602,6 +719,17 @@ function buildToday(
     urgentItems,
     zones,
   }
+}
+
+function countCompletedOnDate(
+  history: CleaningListResponse['history'],
+  date: string,
+): number {
+  return new Set(
+    history
+      .filter((item) => item.date === date && item.action === 'completed')
+      .map((item) => item.taskId),
+  ).size
 }
 
 function buildTaskItems(

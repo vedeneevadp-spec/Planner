@@ -1,11 +1,15 @@
 import {
-  type CleaningListResponse,
   type CleaningTaskWithState,
   type CleaningTodayResponse,
   generateUuidV7,
 } from '@planner/contracts'
 
 import type { CleaningApiClient } from './cleaning-api'
+import {
+  applyConfirmedCleaningDayAction,
+  collectTodayItems,
+  createPlanFromToday,
+} from './offline-cleaning-projection'
 import {
   CleaningOfflineGenerationInvalidatedError,
   CleaningOfflineMutationNotPersistedError,
@@ -63,6 +67,19 @@ export async function queueCleaningTaskCompletion({
     occurredAt,
     targetDate: null,
   }
+  async function completeOnline(
+    client: CleaningApiClient,
+  ): Promise<QueueCleaningTaskCompletionResult> {
+    const confirmation = await client.completeTask(taskId, actionInput, {
+      operationId,
+    })
+    return {
+      operationId,
+      queued: false,
+      today: applyConfirmedCleaningDayAction(today, confirmation),
+    }
+  }
+
   const storageHealth = await probeCleaningOfflineStorage()
 
   assertGenerationCurrent(workspaceId, generation)
@@ -77,8 +94,7 @@ export async function queueCleaningTaskCompletion({
       )
     }
 
-    await api.completeTask(taskId, actionInput, { operationId })
-    return { operationId, queued: false, today }
+    return completeOnline(api)
   }
 
   try {
@@ -152,12 +168,16 @@ export async function queueCleaningTaskCompletion({
       )
     }
 
-    await api.completeTask(taskId, actionInput, { operationId })
-    return { operationId, queued: false, today }
+    return completeOnline(api)
   }
 
   if (api && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-    await drainCleaningOfflineQueue({ actorUserId, api, workspaceId })
+    await drainCleaningOfflineQueue({
+      actorUserId,
+      afterEnqueue: true,
+      api,
+      workspaceId,
+    })
   }
 
   const projectedToday = await loadCachedCleaningToday(
@@ -194,49 +214,4 @@ function findCleaningTask(
   return (
     collectTodayItems(today).find((item) => item.task.id === taskId) ?? null
   )
-}
-
-function createPlanFromToday(
-  today: CleaningTodayResponse,
-): CleaningListResponse {
-  const items = collectTodayItems(today)
-
-  return {
-    history: today.history,
-    states: uniqueBy(
-      items.map((item) => item.state),
-      (state) => state.taskId,
-    ),
-    tasks: uniqueBy(
-      items.map((item) => item.task),
-      (task) => task.id,
-    ),
-    zones: uniqueBy(
-      [
-        ...today.zones,
-        ...items.flatMap((item) => (item.zone ? [item.zone] : [])),
-      ],
-      (zone) => zone.id,
-    ),
-  }
-}
-
-function collectTodayItems(
-  today: CleaningTodayResponse,
-): CleaningTaskWithState[] {
-  return uniqueBy(
-    [
-      ...today.items,
-      ...today.generalItems,
-      ...today.accumulatedItems,
-      ...today.quickItems,
-      ...today.seasonalItems,
-      ...today.urgentItems,
-    ],
-    (item) => item.task.id,
-  )
-}
-
-function uniqueBy<T>(items: T[], getKey: (item: T) => string): T[] {
-  return [...new Map(items.map((item) => [getKey(item), item])).values()]
 }

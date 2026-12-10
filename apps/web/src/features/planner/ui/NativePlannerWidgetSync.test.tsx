@@ -98,7 +98,8 @@ const mocks = vi.hoisted(() => ({
   useSessionAuth: vi.fn<() => SessionAuthStub>(),
 }))
 
-vi.mock('@/features/cleaning', () => ({
+vi.mock('@/features/cleaning', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   cleaningTodayQueryKey: (
     workspaceId: string,
     actorUserId: string,
