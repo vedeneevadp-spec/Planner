@@ -215,7 +215,7 @@ describe('calendar load', () => {
 
   it('does not duplicate real occurrences in the same recurrence series', () => {
     const recurrence = {
-      daysOfWeek: [4],
+      daysOfWeek: [2, 4],
       endDate: null,
       frequency: 'weekly',
       interval: 1,
@@ -243,7 +243,98 @@ describe('calendar load', () => {
       '2026-05-14',
     )
 
-    expect(ghosts.map((task) => task.plannedDate)).toEqual(['2026-05-28'])
+    expect(ghosts.map((task) => task.plannedDate)).toEqual([
+      '2026-05-26',
+      '2026-05-28',
+    ])
+  })
+
+  it('projects an edited daily interval from the current occurrence, then from its real successor', () => {
+    const task = {
+      ...baseTask,
+      plannedDate: '2026-12-10',
+      recurrence: {
+        daysOfWeek: [],
+        endDate: '2026-12-25',
+        frequency: 'daily',
+        interval: 5,
+        isActive: true,
+        seriesId: 'edited-series',
+        startDate: '2026-08-14',
+      },
+    } satisfies Task
+    const today = '2026-12-10'
+    const forecast = (tasks: Task[], from = today) =>
+      buildRecurringGhostTasks(tasks, from, '2026-12-31', today).map(
+        (ghost) => ghost.plannedDate,
+      )
+
+    expect(forecast([task])).toEqual(['2026-12-15', '2026-12-20', '2026-12-25'])
+
+    const completed: Task = { ...task, status: 'done' }
+    const next: Task = {
+      ...task,
+      id: 'real-successor',
+      plannedDate: '2026-12-15',
+    }
+    expect(forecast([completed, next])).toEqual(['2026-12-20', '2026-12-25'])
+    expect(forecast([next], '2026-12-23')).toEqual(['2026-12-25'])
+  })
+
+  it.each(['2026-12-08', null])(
+    'projects an overdue or undated daily task (%s) from today',
+    (plannedDate) => {
+      const ghosts = buildRecurringGhostTasks(
+        [
+          {
+            ...baseTask,
+            plannedDate,
+            recurrence: {
+              daysOfWeek: [],
+              endDate: null,
+              frequency: 'daily',
+              interval: 5,
+              isActive: true,
+              seriesId: 'overdue-series',
+              startDate: '2026-12-03',
+            },
+          },
+        ],
+        '2026-12-08',
+        '2026-12-19',
+        '2026-12-10',
+      )
+
+      expect(ghosts.map((ghost) => ghost.plannedDate)).toEqual(['2026-12-15'])
+    },
+  )
+
+  it('keeps the original month-end anchor after a real occurrence is moved', () => {
+    const ghosts = buildRecurringGhostTasks(
+      [
+        {
+          ...baseTask,
+          plannedDate: '2027-03-03',
+          recurrence: {
+            daysOfWeek: [],
+            endDate: '2027-04-30',
+            frequency: 'monthly',
+            interval: 1,
+            isActive: true,
+            seriesId: 'month-end',
+            startDate: '2027-01-31',
+          },
+        },
+      ],
+      '2027-02-01',
+      '2027-05-01',
+      '2027-02-01',
+    )
+
+    expect(ghosts.map((ghost) => ghost.plannedDate)).toEqual([
+      '2027-03-31',
+      '2027-04-30',
+    ])
   })
 
   it('does not build future ghosts from completed recurring tasks', () => {

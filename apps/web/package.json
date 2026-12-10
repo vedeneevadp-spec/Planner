@@ -14,7 +14,7 @@
     "lottie-web": "^5.13.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "react-router": "^8.4.0",
+    "react-router": "^8.5.4",
     "zod": "^4.4.3"
   }
 }

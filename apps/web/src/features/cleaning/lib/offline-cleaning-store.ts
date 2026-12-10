@@ -16,6 +16,7 @@ import type {
   CleaningOfflineMutationStatus,
 } from './offline-cleaning-mutation'
 import {
+  applyChangesToCleaningDay,
   applyCleaningServerConfirmation,
   projectCleaningPlan,
   projectCleaningToday,
@@ -35,6 +36,7 @@ export interface CleaningCachedRead<T> {
 interface CleaningCachedPlanRow extends CleaningCachedRead<CleaningListResponse> {
   actorUserId: string
   key: string
+  lastConfirmationAt?: number | undefined
   requestStartedAt?: number | undefined
   valueVersion: number
   workspaceId: string
@@ -344,7 +346,10 @@ export async function replaceCachedCleaningPlan(
 
       if (
         current?.valueVersion === CLEANING_CACHE_VALUE_VERSION &&
-        (current.requestStartedAt ?? 0) > requestStartedAt
+        Math.max(
+          current.requestStartedAt ?? 0,
+          current.lastConfirmationAt ?? 0,
+        ) > requestStartedAt
       ) {
         const mutations = await listScopedMutations(
           db,
@@ -362,6 +367,7 @@ export async function replaceCachedCleaningPlan(
         actorUserId,
         data,
         key: storageKey,
+        lastConfirmationAt: current?.lastConfirmationAt,
         lastSuccessfulSyncAt,
         requestStartedAt,
         valueVersion: CLEANING_CACHE_VALUE_VERSION,
@@ -409,17 +415,43 @@ export async function loadCachedCleaningToday(
     return null
   }
 
-  const projectedPlan =
-    planRow?.valueVersion === CLEANING_CACHE_VALUE_VERSION
-      ? projectCleaningPlan(planRow.data, mutations)
-      : null
+  return readCleaningDay(todayRow, planRow, mutations)
+}
 
-  return {
-    data: projectedPlan
-      ? projectCleaningToday(todayRow.data, projectedPlan)
-      : todayRow.data,
-    lastSuccessfulSyncAt: todayRow.lastSuccessfulSyncAt,
+function readCleaningDay(
+  day: CleaningCachedTodayRow,
+  plan: CleaningCachedPlanRow | undefined,
+  mutations: CleaningOfflineMutationRecord[],
+): CleaningCachedRead<CleaningTodayResponse> {
+  const change = mutations.some((mutation) => mutation.status !== 'conflicted')
+    ? (base: CleaningListResponse) => projectCleaningPlan(base, mutations)
+    : undefined
+  return resolveCleaningDay(day, plan, change)
+}
+
+function resolveCleaningDay(
+  day: CleaningCachedTodayRow,
+  plan: CleaningCachedPlanRow | undefined,
+  change?: (base: CleaningListResponse) => CleaningListResponse,
+): CleaningCachedRead<CleaningTodayResponse> {
+  if (plan?.valueVersion === CLEANING_CACHE_VALUE_VERSION) {
+    if ((plan.requestStartedAt ?? 0) > (day.requestStartedAt ?? 0)) {
+      return {
+        data: projectCleaningToday(
+          day.data,
+          change ? change(plan.data) : plan.data,
+        ),
+        lastSuccessfulSyncAt: plan.lastSuccessfulSyncAt,
+      }
+    }
+    if (change) {
+      return {
+        data: applyChangesToCleaningDay(day.data, plan.data, change),
+        lastSuccessfulSyncAt: day.lastSuccessfulSyncAt,
+      }
+    }
   }
+  return { data: day.data, lastSuccessfulSyncAt: day.lastSuccessfulSyncAt }
 }
 
 export async function replaceCachedCleaningToday(
@@ -450,30 +482,19 @@ export async function replaceCachedCleaningToday(
           return { data, lastSuccessfulSyncAt }
         }
 
-        const current = await db.cachedTodayResponses.get(storageKey)
-
+        const [current, plan, mutations] = await Promise.all([
+          db.cachedTodayResponses.get(storageKey),
+          db.cachedPlans.get(createPlanKey(workspaceId, actorUserId)),
+          listScopedMutations(db, workspaceId, actorUserId),
+        ])
         if (
           current?.valueVersion === CLEANING_CACHE_VALUE_VERSION &&
           (current.requestStartedAt ?? 0) > requestStartedAt
         ) {
-          const [planRow, mutations] = await Promise.all([
-            db.cachedPlans.get(createPlanKey(workspaceId, actorUserId)),
-            listScopedMutations(db, workspaceId, actorUserId),
-          ])
-          const projectedPlan =
-            planRow?.valueVersion === CLEANING_CACHE_VALUE_VERSION
-              ? projectCleaningPlan(planRow.data, mutations)
-              : null
-
-          return {
-            data: projectedPlan
-              ? projectCleaningToday(current.data, projectedPlan)
-              : current.data,
-            lastSuccessfulSyncAt: current.lastSuccessfulSyncAt,
-          }
+          return readCleaningDay(current, plan, mutations)
         }
 
-        await db.cachedTodayResponses.put({
+        const day = {
           actorUserId,
           data,
           date,
@@ -482,23 +503,19 @@ export async function replaceCachedCleaningToday(
           requestStartedAt,
           valueVersion: CLEANING_CACHE_VALUE_VERSION,
           workspaceId,
-        })
-        await pruneCachedTodayResponses(db, workspaceId, actorUserId)
-        const [planRow, mutations] = await Promise.all([
-          db.cachedPlans.get(createPlanKey(workspaceId, actorUserId)),
-          listScopedMutations(db, workspaceId, actorUserId),
-        ])
-        const projectedPlan =
-          planRow?.valueVersion === CLEANING_CACHE_VALUE_VERSION
-            ? projectCleaningPlan(planRow.data, mutations)
-            : null
-
-        return {
-          data: projectedPlan
-            ? projectCleaningToday(data, projectedPlan)
-            : data,
-          lastSuccessfulSyncAt,
         }
+        // A first read of this date may already be in flight when a write is confirmed.
+        if (
+          plan?.valueVersion === CLEANING_CACHE_VALUE_VERSION &&
+          plan.lastConfirmationAt !== undefined &&
+          plan.lastConfirmationAt > requestStartedAt
+        ) {
+          day.data = projectCleaningToday(data, plan.data)
+          day.requestStartedAt = plan.lastConfirmationAt
+        }
+        await db.cachedTodayResponses.put(day)
+        await pruneCachedTodayResponses(db, workspaceId, actorUserId)
+        return readCleaningDay(day, plan, mutations)
       },
     ),
   )
@@ -766,19 +783,16 @@ export async function completeCleaningOfflineMutation(
         const planRow = await db.cachedPlans.get(planKey)
 
         if (planRow?.valueVersion === CLEANING_CACHE_VALUE_VERSION) {
-          const confirmedPlan = applyCleaningServerConfirmation(
-            planRow.data,
-            mutation,
-            confirmation,
+          const confirm = (base: CleaningListResponse) =>
+            applyCleaningServerConfirmation(base, mutation, confirmation)
+          const confirmedAt = Math.max(
+            planRow.lastConfirmationAt ?? 0,
+            Date.now() + 1,
           )
-
           await db.cachedPlans.put({
             ...planRow,
-            data: confirmedPlan,
-            requestStartedAt: Math.max(
-              planRow.requestStartedAt ?? 0,
-              Date.now() + 1,
-            ),
+            data: confirm(planRow.data),
+            lastConfirmationAt: confirmedAt,
           })
           const todayRows = await db.cachedTodayResponses
             .where('[workspaceId+actorUserId]')
@@ -788,7 +802,11 @@ export async function completeCleaningOfflineMutation(
           await db.cachedTodayResponses.bulkPut(
             todayRows.map((row) => ({
               ...row,
-              data: projectCleaningToday(row.data, confirmedPlan),
+              ...resolveCleaningDay(row, planRow, confirm),
+              requestStartedAt: Math.max(
+                row.requestStartedAt ?? 0,
+                confirmedAt,
+              ),
             })),
           )
         }

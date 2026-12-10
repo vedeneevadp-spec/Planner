@@ -25,6 +25,7 @@ export {
 export {
   cleaningQueryKey,
   cleaningTodayQueryKey,
+  fetchCleaningToday,
   getCleaningErrorMessage,
   isCleaningConnectionError,
   useCleaningPlan,

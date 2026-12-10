@@ -166,6 +166,10 @@ describe('queueCleaningTaskCompletion', () => {
     })
 
     expect(result.queued).toBe(false)
+    expect(result.today.summary).toMatchObject({
+      dueCount: 0,
+      completedTodayCount: 1,
+    })
     expect(completeTask.mock.calls[0]?.[2]?.operationId).toBe(
       result.operationId,
     )
@@ -228,6 +232,10 @@ describe('queueCleaningTaskCompletion', () => {
 
     expect(failedEnqueue).toBe(true)
     expect(result.queued).toBe(false)
+    expect(result.today.summary).toMatchObject({
+      dueCount: 0,
+      completedTodayCount: 1,
+    })
     expect(completeTask).toHaveBeenCalledOnce()
     expect(completeTask.mock.calls[0]?.[2]?.operationId).toBe(
       result.operationId,

@@ -153,7 +153,10 @@ export default function PlannerSearchDialog({
               <button
                 type="button"
                 aria-label="Очистить поиск"
-                onClick={() => setDraft('')}
+                onClick={() => {
+                  setDraft('')
+                  searchInput.current?.focus()
+                }}
               >
                 <CloseIcon size={17} />
               </button>

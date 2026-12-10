@@ -43,7 +43,6 @@ import {
   useSessionFeatureReadiness,
 } from '@/features/session'
 import {
-  createOfflineDrainCoordinator,
   isBrowserRetryableOfflineError,
   useOfflineQueueDrain,
 } from '@/shared/lib/offline-sync'
@@ -76,8 +75,8 @@ import {
   subscribeCleaningOfflineQueue,
 } from './offline-cleaning-store'
 import {
-  type CleaningOfflineDrainResult,
   drainCleaningOfflineQueue,
+  type DrainCleaningOfflineQueueOptions,
 } from './offline-cleaning-sync'
 
 interface CleaningTaskActionVariables {
@@ -104,10 +103,6 @@ interface CleaningCacheHydration {
   cacheIdentity: string
 }
 
-const cleaningDrainCoordinator = createOfflineDrainCoordinator<
-  string,
-  CleaningOfflineDrainResult
->()
 const cleaningInFlightWrites = new Map<string, Promise<unknown>>()
 const cleaningWriteTails = new Map<string, Promise<void>>()
 
@@ -178,7 +173,8 @@ export function useCleaningPlan(options: { enabled?: boolean } = {}) {
         )
         queryClient.setQueryData<CleaningListResponse>(
           queryKey,
-          (current) => current ?? cachedRead.data,
+          (current) => (current === undefined ? cachedRead.data : undefined),
+          { updatedAt: 0 },
         )
       })
       .catch((error) => {
@@ -236,6 +232,7 @@ export function useCleaningPlan(options: { enabled?: boolean } = {}) {
       }
     },
     queryKey,
+    refetchOnMount: 'always',
     retry: (failureCount, error) =>
       !isCleaningConnectionError(error) && failureCount < 2,
     staleTime: 30_000,
@@ -293,6 +290,24 @@ export function useCleaningToday(
   const queryClient = useQueryClient()
   const cleaningApi = useCleaningApi(options)
   const { actorUserId, api, isEnabled, workspaceId } = cleaningApi
+  const retrySession = cleaningApi.sessionQuery.refetch
+  const drain = useCallback(async () => {
+    if (!api || navigator.onLine === false) return
+    try {
+      const result = await syncCleaningQueue(queryClient, {
+        actorUserId,
+        api,
+        workspaceId,
+      })
+      if (result.unauthorized) await retrySession()
+    } catch (error) {
+      console.warn('Failed to synchronize queued cleaning changes.', error)
+    }
+  }, [actorUserId, api, queryClient, retrySession, workspaceId])
+  useOfflineQueueDrain({
+    drain,
+    enabled: isEnabled && cleaningApi.readiness.canWriteProtectedData,
+  })
   const plannerTimeZone = usePlannerTimeZone()
   const resolvedDate = date ?? getTodayDate(plannerTimeZone)
   const queryKey = useMemo(
@@ -335,7 +350,8 @@ export function useCleaningToday(
         )
         queryClient.setQueryData<CleaningTodayResponse>(
           queryKey,
-          (current) => current ?? cachedRead.data,
+          (current) => (current === undefined ? cachedRead.data : undefined),
+          { updatedAt: 0 },
         )
       })
       .catch((error) => {
@@ -363,38 +379,21 @@ export function useCleaningToday(
   const query = useQuery({
     enabled: isEnabled,
     queryFn: async ({ signal }) => {
-      const requestStartedAt = Date.now()
-      const writeGeneration =
-        getCleaningOfflineWorkspaceWriteGeneration(workspaceId)
-      const data = await requireCleaningApi(api).getToday(resolvedDate, signal)
-      const lastSuccessfulSyncAt = new Date().toISOString()
-
-      try {
-        const cachedRead = await replaceCachedCleaningToday(
-          workspaceId,
-          actorUserId,
-          resolvedDate,
-          data,
-          lastSuccessfulSyncAt,
-          writeGeneration,
-          requestStartedAt,
-        )
-        setSyncFreshness({
-          cacheIdentity,
-          lastSuccessfulSyncAt: cachedRead.lastSuccessfulSyncAt,
-        })
-
-        return cachedRead.data
-      } catch (error) {
-        console.warn('Failed to cache the cleaning day.', error)
-        setSyncFreshness({
-          cacheIdentity,
-          lastSuccessfulSyncAt,
-        })
-        return data
-      }
+      const cachedRead = await fetchCleaningToday({
+        actorUserId,
+        api: requireCleaningApi(api),
+        date: resolvedDate,
+        signal,
+        workspaceId,
+      })
+      setSyncFreshness({
+        cacheIdentity,
+        lastSuccessfulSyncAt: cachedRead.lastSuccessfulSyncAt,
+      })
+      return cachedRead.data
     },
     queryKey,
+    refetchOnMount: 'always',
     retry: (failureCount, error) =>
       !isCleaningConnectionError(error) && failureCount < 2,
     staleTime: 20_000,
@@ -437,6 +436,35 @@ export function useCleaningToday(
     }),
     retrySession: cleaningApi.sessionQuery.refetch,
     sessionError: cleaningApi.sessionQuery.error,
+  }
+}
+
+export async function fetchCleaningToday(input: {
+  actorUserId: string
+  api: CleaningApiClient
+  date: string
+  signal: AbortSignal
+  workspaceId: string
+}) {
+  const { actorUserId, api, date, signal, workspaceId } = input
+  const requestStartedAt = Date.now()
+  const generation = getCleaningOfflineWorkspaceWriteGeneration(workspaceId)
+  const data = await api.getToday(date, signal)
+  const lastSuccessfulSyncAt = new Date().toISOString()
+
+  try {
+    return await replaceCachedCleaningToday(
+      workspaceId,
+      actorUserId,
+      date,
+      data,
+      lastSuccessfulSyncAt,
+      generation,
+      requestStartedAt,
+    )
+  } catch (error) {
+    console.warn('Failed to cache the cleaning day.', error)
+    return { data, lastSuccessfulSyncAt }
   }
 }
 
@@ -977,24 +1005,14 @@ function useCleaningQueueControls(input: {
     }
 
     try {
-      const result = await cleaningDrainCoordinator.drain(
-        `${workspaceId}:${actorUserId}`,
-        () =>
-          drainCleaningOfflineQueue({
-            actorUserId,
-            api,
-            workspaceId,
-          }),
-      )
-
+      const result = await syncCleaningQueue(queryClient, {
+        actorUserId,
+        api,
+        workspaceId,
+      })
       if (result.unauthorized) {
         await retrySession()
       }
-
-      await hydrateCleaningQueriesFromCache(queryClient, {
-        actorUserId,
-        workspaceId,
-      }).catch(() => null)
       await refreshCounts()
       return result
     } finally {
@@ -1289,19 +1307,27 @@ function scheduleCleaningOfflineDrain(
     return
   }
 
-  const scopeKey = `${context.workspaceId}:${context.actorUserId}`
-  void cleaningDrainCoordinator
-    .drain(scopeKey, () =>
-      drainCleaningOfflineQueue({
-        actorUserId: context.actorUserId,
-        api: context.api!,
-        workspaceId: context.workspaceId,
-      }),
+  void syncCleaningQueue(queryClient, {
+    actorUserId: context.actorUserId,
+    afterEnqueue: true,
+    api: context.api,
+    workspaceId: context.workspaceId,
+  }).catch((error: unknown) => {
+    console.warn('Failed to synchronize queued cleaning changes.', error)
+  })
+}
+
+async function syncCleaningQueue(
+  queryClient: QueryClient,
+  options: DrainCleaningOfflineQueueOptions,
+) {
+  const result = await drainCleaningOfflineQueue(options)
+  if (result.processed > 0) {
+    await hydrateCleaningQueriesFromCache(queryClient, options).catch(
+      () => null,
     )
-    .then(() => hydrateCleaningQueriesFromCache(queryClient, context))
-    .catch((error: unknown) => {
-      console.warn('Failed to synchronize queued cleaning changes.', error)
-    })
+  }
+  return result
 }
 
 async function executeCleaningWrite<T>(input: {
@@ -1504,16 +1530,26 @@ async function hydrateCleaningQueriesFromCache(
     cleaningQueryKey(context.workspaceId, context.actorUserId),
     cached.data,
   )
-  queryClient.setQueriesData<CleaningTodayResponse>(
-    {
-      predicate: (query) =>
-        query.queryKey[0] === 'cleaning' &&
-        query.queryKey[1] === context.workspaceId &&
-        query.queryKey[2] === context.actorUserId &&
-        query.queryKey[3] === 'today',
-    },
-    (current) =>
-      current ? projectCleaningToday(current, cached.data) : current,
+  const days = queryClient.getQueriesData<CleaningTodayResponse>({
+    queryKey: [
+      ...cleaningQueryKey(context.workspaceId, context.actorUserId),
+      'today',
+    ],
+  })
+  await Promise.all(
+    days.map(async ([key, current]) => {
+      if (!current) return
+      const day = await loadCachedCleaningToday(
+        context.workspaceId,
+        context.actorUserId,
+        current.date,
+      )
+      queryClient.setQueryData<CleaningTodayResponse>(key, (latest) =>
+        latest
+          ? (day?.data ?? projectCleaningToday(latest, cached.data))
+          : undefined,
+      )
+    }),
   )
 
   return cached.data

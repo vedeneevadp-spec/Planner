@@ -53,15 +53,19 @@ export function buildRecurringGhostTasks(
       return []
     }
 
+    // Completion advances from the planned day, or from today if it is overdue.
+    const referenceDateKey = maxDateKey(
+      task.plannedDate ?? todayDateKey,
+      todayDateKey,
+    )
+
     return listRecurringDateKeys(
       recurrence,
+      referenceDateKey,
       rangeStartDateKey,
       rangeEndDateKey,
     ).flatMap((dateKey) => {
-      if (
-        dateKey <= todayDateKey ||
-        existingDatesBySeries.has(`${recurrence.seriesId}:${dateKey}`)
-      ) {
+      if (existingDatesBySeries.has(`${recurrence.seriesId}:${dateKey}`)) {
         return []
       }
 
@@ -90,11 +94,12 @@ function compareRecurringSource(left: Task, right: Task): number {
 
 function listRecurringDateKeys(
   recurrence: NonNullable<Task['recurrence']>,
+  referenceDateKey: string,
   rangeStartDateKey: string,
   rangeEndDateKey: string,
 ): string[] {
   const effectiveStartDateKey = maxDateKey(
-    recurrence.startDate,
+    addDateDays(referenceDateKey, 1),
     rangeStartDateKey,
   )
   const effectiveEndDateKey = recurrence.endDate
@@ -107,7 +112,7 @@ function listRecurringDateKeys(
 
   if (recurrence.frequency === 'daily') {
     return listDailyRecurringDateKeys(
-      recurrence.startDate,
+      referenceDateKey,
       recurrence.interval,
       effectiveStartDateKey,
       effectiveEndDateKey,
@@ -125,7 +130,7 @@ function listRecurringDateKeys(
 
   return listWeeklyRecurringDateKeys(
     recurrence,
-    effectiveStartDateKey,
+    maxDateKey(recurrence.startDate, effectiveStartDateKey),
     effectiveEndDateKey,
   )
 }

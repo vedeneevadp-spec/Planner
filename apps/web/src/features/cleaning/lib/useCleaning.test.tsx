@@ -41,6 +41,7 @@ vi.mock('@/features/session', async (importOriginal) => {
 })
 
 import {
+  enqueueCleaningOfflineMutation,
   listCleaningOfflineMutations,
   probeCleaningOfflineStorage,
   replaceCachedCleaningPlan,
@@ -566,6 +567,46 @@ describe('useCleaning', () => {
     })
   })
 
+  it('sends a second completion made while the first one is still being confirmed', async () => {
+    const plan = createCleaningPlan()
+    plan.tasks.push({ ...plan.tasks[0]!, id: 'task-2' })
+    const { queryClient, wrapper } = createQueryWrapperWithClient()
+    await seedCleaningWriteBase(queryClient, plan)
+    const first = createDeferred<Response>()
+    const response = createCleaningActionResponse()
+    fetchMock.mockReturnValueOnce(first.promise).mockResolvedValueOnce(
+      jsonResponse({
+        historyItem: {
+          ...response.historyItem,
+          id: 'history-2',
+          taskId: 'task-2',
+        },
+        state: { ...response.state, taskId: 'task-2' },
+      }),
+    )
+    const { result } = renderHook(() => useCompleteCleaningTask(), { wrapper })
+    const input = {
+      date: response.historyItem.date,
+      mode: 'next_cycle' as const,
+      note: '',
+      targetDate: null,
+    }
+    await act(async () => {
+      await result.current.mutateAsync({ input, taskId: 'task-1' })
+    })
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
+    await act(async () => {
+      await result.current.mutateAsync({ input, taskId: 'task-2' })
+    })
+    first.resolve(jsonResponse(response))
+    await waitFor(async () => {
+      expect(
+        await listCleaningOfflineMutations('workspace-1', 'user-1'),
+      ).toHaveLength(0)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
   it('falls back to one direct online request after an unpersisted enqueue failure', async () => {
     const zone = createCleaningZoneRecord()
     const plan = createCleaningPlan()
@@ -637,6 +678,57 @@ describe('useCleaning', () => {
     expect(result.current.activeZoneCount).toBe(0)
     expect(result.current.dueCount).toBe(0)
     expect(result.current.urgentCount).toBe(0)
+  })
+
+  it('sends a saved completion when connectivity returns on Today without opening the cleaning plan', async () => {
+    const response = createCleaningActionResponse()
+    const date = response.historyItem.date
+    let online = false
+    vi.spyOn(navigator, 'onLine', 'get').mockImplementation(() => online)
+    onlineManager.setOnline(false)
+    await replaceCachedCleaningPlan(
+      'workspace-1',
+      'user-1',
+      createCleaningPlan(),
+    )
+    await enqueueCleaningOfflineMutation({
+      action: 'completed',
+      actorUserId: 'user-1',
+      entityKeys: ['task:task-1'],
+      expectedStateVersion: 1,
+      expectedTaskVersion: 1,
+      input: {
+        date,
+        mode: 'next_cycle',
+        note: '',
+        occurredAt: response.historyItem.createdAt,
+        targetDate: null,
+      },
+      taskId: 'task-1',
+      type: 'task.action',
+      workspaceId: 'workspace-1',
+    })
+    fetchMock.mockImplementation((_request, init) =>
+      Promise.resolve(
+        jsonResponse(
+          init?.method === 'POST' ? response : createCleaningTodayResponse(),
+        ),
+      ),
+    )
+    renderHook(() => useCleaningToday(date), { wrapper: createQueryWrapper() })
+    expect(fetchMock).not.toHaveBeenCalled()
+    act(() => {
+      online = true
+      window.dispatchEvent(new Event('online'))
+    })
+    await waitFor(async () =>
+      expect(
+        await listCleaningOfflineMutations('workspace-1', 'user-1'),
+      ).toHaveLength(0),
+    )
+    expect(
+      fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST'),
+    ).toHaveLength(1)
   })
 
   it('keeps the today summary idle when it is explicitly deferred', () => {

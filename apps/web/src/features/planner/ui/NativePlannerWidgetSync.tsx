@@ -18,6 +18,7 @@ import {
   type CleaningApiClient,
   cleaningTodayQueryKey,
   createCleaningApiClient,
+  fetchCleaningToday,
   queueCleaningTaskCompletion,
 } from '@/features/cleaning'
 import {
@@ -246,7 +247,7 @@ export function NativePlannerWidgetSync() {
     queryFn: ({ signal }) =>
       loadPersonalWidgetCleaningToday(
         personalCleaningApi,
-        widgetDateKey,
+        cleaningQueryKey,
         signal,
       ),
     queryKey: cleaningQueryKey,
@@ -807,14 +808,21 @@ async function loadPersonalWidgetSelfCareDashboard(
 
 async function loadPersonalWidgetCleaningToday(
   api: CleaningApiClient | null,
-  date: string,
+  [, workspaceId, actorUserId, , date]: NativeWidgetCleaningQueryKey,
   signal: AbortSignal,
 ): Promise<CleaningTodayResponse> {
   if (!api) {
     throw new Error('Cleaning API is not ready for the Android widget.')
   }
 
-  return api.getToday(date, signal)
+  const day = await fetchCleaningToday({
+    actorUserId,
+    api,
+    date,
+    signal,
+    workspaceId,
+  })
+  return day.data
 }
 
 async function completePersonalWidgetTask({
