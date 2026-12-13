@@ -856,9 +856,30 @@ describe('self-care persistent reads and offline commands', () => {
     it('marks an injected IndexedDB open failure as unavailable', async () => {
       await resetSelfCareOfflineDatabaseForTests()
       browserOnline = false
+      const storageDenied = new DOMException('Storage denied', 'SecurityError')
       const openSpy = vi.spyOn(indexedDB, 'open').mockImplementation(() => {
-        throw new DOMException('Storage denied', 'SecurityError')
+        throw storageDenied
       })
+      const pendingWarnings = new Set([
+        'Failed to read the self-care offline queue.',
+        'Failed to reconcile the self-care offline queue.',
+      ])
+      const warn = console.warn.bind(console)
+      const warnSpy = vi
+        .spyOn(console, 'warn')
+        .mockImplementation((...args: unknown[]) => {
+          const [message, error] = args
+          if (
+            args.length === 2 &&
+            typeof message === 'string' &&
+            error instanceof Dexie.DatabaseClosedError &&
+            error.inner === storageDenied &&
+            pendingWarnings.delete(message)
+          ) {
+            return
+          }
+          warn(...args)
+        })
 
       try {
         expect(getSelfCareOfflineStorageHealth()).toBe('unknown')
@@ -870,8 +891,11 @@ describe('self-care persistent reads and offline commands', () => {
         await waitFor(() => {
           expect(getSelfCareOfflineStorageHealth()).toBe('failed')
           expect(queue.result.current.canQueueWrites).toBe(false)
+          expect([...pendingWarnings]).toEqual([])
         })
+        expect(warnSpy).toHaveBeenCalledTimes(2)
       } finally {
+        warnSpy.mockRestore()
         openSpy.mockRestore()
       }
     })
@@ -938,7 +962,7 @@ describe('self-care persistent reads and offline commands', () => {
     it('waits for an unknown storage probe and durably enqueues before the first online POST', async () => {
       await resetSelfCareOfflineDatabaseForTests()
       seedSelfCareSource(queryClient)
-      const probeTransaction = deferNextDexieTransaction()
+      const probeTransaction = deferNextDexieTransactionResult()
       vi.mocked(selfCareApi.executeOfflineCommand).mockImplementation(
         async (request) => {
           expect(getSelfCareOfflineStorageHealth()).toBe('ready')
@@ -968,7 +992,7 @@ describe('self-care persistent reads and offline commands', () => {
             currency: 'USD',
           })
         })
-        await probeTransaction.entered
+        await probeTransaction.committed
 
         expect(getSelfCareOfflineStorageHealth()).toBe('unknown')
         expect(selfCareApi.executeOfflineCommand).not.toHaveBeenCalled()
@@ -978,6 +1002,12 @@ describe('self-care persistent reads and offline commands', () => {
             settings: { currency: 'USD', version: 6 },
           })
         })
+        await waitFor(async () => {
+          expect(selfCareApi.executeOfflineCommand).toHaveBeenCalledOnce()
+          expect(
+            await listSelfCareOfflineMutations(WORKSPACE_ID, ACTOR_USER_ID),
+          ).toEqual([])
+        })
       } finally {
         probeTransaction.restore()
       }
@@ -985,24 +1015,25 @@ describe('self-care persistent reads and offline commands', () => {
 
     it('keeps a concurrent storage failure terminal after a deferred probe completes', async () => {
       await resetSelfCareOfflineDatabaseForTests()
-      const probeTransaction = deferNextDexieTransaction()
+      const probeTransaction = deferNextDexieTransactionResult()
       const queue = renderHook(() => useSelfCareOfflineQueue(), {
         wrapper: createQueryWrapper(queryClient),
       })
 
       try {
-        await probeTransaction.entered
-        act(() => {
+        await act(async () => {
+          await probeTransaction.committed
+          expect(getSelfCareOfflineStorageHealth()).toBe('unknown')
+          const pendingProbe = probeSelfCareOfflineStorage()
           reportSelfCareOfflineStorageFailure(
             new DOMException('Quota exhausted', 'QuotaExceededError'),
           )
+          probeTransaction.release()
+          await expect(pendingProbe).resolves.toBe('failed')
         })
-        probeTransaction.release()
 
-        await waitFor(() => {
-          expect(getSelfCareOfflineStorageHealth()).toBe('failed')
-          expect(queue.result.current.canQueueWrites).toBe(false)
-        })
+        expect(getSelfCareOfflineStorageHealth()).toBe('failed')
+        expect(queue.result.current.canQueueWrites).toBe(false)
       } finally {
         probeTransaction.restore()
       }
@@ -2354,40 +2385,30 @@ function createDeferred<T>() {
   return { promise, reject, resolve }
 }
 
-function deferNextDexieTransaction(): {
-  entered: Promise<void>
+function deferNextDexieTransactionResult(): {
+  committed: Promise<unknown>
   release: () => void
   restore: () => void
 } {
-  type DexieTransactionTarget = {
-    transaction: (...arguments_: unknown[]) => Promise<unknown>
-  }
-  const target = Dexie.prototype as unknown as DexieTransactionTarget
+  const target = Dexie.prototype as { transaction: Dexie['transaction'] }
   const originalTransaction = target.transaction
-  let resolveEntered!: () => void
-  let resolveRelease!: () => void
-  const entered = new Promise<void>((resolve) => {
-    resolveEntered = resolve
-  })
-  const release = new Promise<void>((resolve) => {
-    resolveRelease = resolve
-  })
-  let deferred = false
+  const committed = createDeferred<unknown>()
+  const release = createDeferred<void>()
   const transactionSpy = vi
     .spyOn(target, 'transaction')
-    .mockImplementation(function (this: DexieTransactionTarget, ...arguments_) {
-      if (deferred) {
-        return originalTransaction.apply(this, arguments_)
-      }
-
-      deferred = true
-      resolveEntered()
-      return release.then(() => originalTransaction.apply(this, arguments_))
+    .mockImplementationOnce(function (this: Dexie, ...args) {
+      // Транзакция завершается в IndexedDB, а проверка хранилища получает результат позже.
+      const result = originalTransaction.apply(this, args)
+      committed.resolve(result)
+      return result.then(async (value) => {
+        await release.promise
+        return value
+      })
     })
 
   return {
-    entered,
-    release: resolveRelease,
+    committed: committed.promise,
+    release: release.resolve,
     restore: () => transactionSpy.mockRestore(),
   }
 }

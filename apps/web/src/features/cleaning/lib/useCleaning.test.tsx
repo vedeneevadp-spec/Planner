@@ -71,11 +71,12 @@ describe('useCleaning', () => {
     await resetCleaningOfflineDatabaseForTests()
     fetchMock = vi.fn<typeof fetch>()
     vi.stubGlobal('fetch', fetchMock)
-    mocks.useSessionFeatureReadiness.mockImplementation((options) =>
-      createFeatureReadinessResult({
-        isApiEnabled: options?.enabled !== false,
-      }),
-    )
+    // Как и в реальном хуке, apiConfig стабилен между рендерами одной сессии.
+    const readiness = createFeatureReadinessResult()
+    mocks.useSessionFeatureReadiness.mockImplementation((options) => ({
+      ...readiness,
+      isApiEnabled: options?.enabled !== false,
+    }))
     mocks.usePlannerTimeZone.mockReturnValue('Europe/Astrakhan')
   })
 
@@ -243,7 +244,7 @@ describe('useCleaning', () => {
     expect(headers.get('x-workspace-id')).toBe('workspace-1')
   })
 
-  it('does not call the API when session readiness disables the feature', () => {
+  it('does not call the API when session readiness disables the feature', async () => {
     mocks.useSessionFeatureReadiness.mockReturnValue(
       createFeatureReadinessResult({
         apiConfig: null,
@@ -255,6 +256,9 @@ describe('useCleaning', () => {
       wrapper: createQueryWrapper(),
     })
 
+    await waitFor(() => {
+      expect(result.current.isCacheHydrating).toBe(false)
+    })
     expect(result.current.fetchStatus).toBe('idle')
     expect(result.current.data).toBeUndefined()
     expect(fetchMock).not.toHaveBeenCalled()
@@ -668,13 +672,18 @@ describe('useCleaning', () => {
     ).resolves.toEqual([])
   })
 
-  it('maps an empty today response to a zero summary', () => {
+  it('maps an empty today response to a zero summary', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(createCleaningTodayResponse()))
 
     const { result } = renderHook(() => useCleaningSummary('2026-05-26'), {
       wrapper: createQueryWrapper(),
     })
 
+    await waitFor(() => {
+      expect(result.current.isLoading).toBe(false)
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(result.current.error).toBeNull()
     expect(result.current.activeZoneCount).toBe(0)
     expect(result.current.dueCount).toBe(0)
     expect(result.current.urgentCount).toBe(0)
