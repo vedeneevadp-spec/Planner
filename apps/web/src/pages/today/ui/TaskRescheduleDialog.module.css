@@ -107,6 +107,7 @@
 .footer {
   position: sticky;
   bottom: 0;
+  padding-bottom: 1px;
   display: flex;
   justify-content: flex-end;
   gap: 0.6rem;
