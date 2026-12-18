@@ -33,7 +33,7 @@ export function executePoolerWriteStatement<T>(
   return withOptionalRls(
     db,
     authContext,
-    (executor) => callback(executor as Kysely<DatabaseSchema>),
+    (executor) => callback(executor),
     actorUserId,
   )
 }
