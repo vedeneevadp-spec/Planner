@@ -4,8 +4,6 @@ import { QueryClient } from '@tanstack/react-query'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { SessionReadiness } from '@/features/session'
-
 import * as plannerOfflineStore from '../lib/offline-planner-store'
 import type { PlannerApiClient } from '../lib/planner-api'
 import { usePlannerOfflineSync } from './planner-offline'
@@ -53,27 +51,11 @@ describe('usePlannerOfflineSync cache hydration', () => {
     const queryClient = new QueryClient()
     const setMutationErrorMessage = vi.fn()
     const params = {
-      actorUserId: 'user-1',
-      workspaceId: 'workspace-1',
-      queryClient,
-      invalidatePlannerQueries: vi.fn().mockResolvedValue(undefined),
-      recoverSession: vi.fn().mockResolvedValue(undefined),
-      readiness: createReadiness(),
+      ...createSyncParams(queryClient),
       plannerApi: {
         listTaskEvents: vi.fn().mockResolvedValue({ nextEventId: 0 }),
       } as unknown as PlannerApiClient,
       setMutationErrorMessage,
-      spheres: undefined,
-      tasks: undefined,
-      taskTemplates: undefined,
-      sphereQueryKey: ['planner', 'spheres', 'workspace-1', 1] as const,
-      taskQueryKey: ['planner', 'tasks', 'workspace-1', 1] as const,
-      taskTemplateQueryKey: [
-        'planner',
-        'task-templates',
-        'workspace-1',
-        1,
-      ] as const,
     }
     const { unmount } = renderHook(() => usePlannerOfflineSync(params))
     await waitFor(() =>
@@ -96,24 +78,8 @@ describe('usePlannerOfflineSync cache hydration', () => {
 
   it('keeps each cache scope pending until its local read finishes', async () => {
     const queryClient = new QueryClient()
-    const { result } = renderHook(() =>
-      usePlannerOfflineSync({
-        actorUserId: 'user-1',
-        invalidatePlannerQueries: vi.fn(() => Promise.resolve()),
-        plannerApi: null,
-        queryClient,
-        readiness: createReadiness(),
-        recoverSession: vi.fn(() => Promise.resolve()),
-        setMutationErrorMessage: vi.fn(),
-        sphereQueryKey: ['planner', 'spheres', 'workspace-1', 1],
-        spheres: undefined,
-        taskQueryKey: ['planner', 'tasks', 'workspace-1', 1],
-        taskTemplateQueryKey: ['planner', 'task-templates', 'workspace-1', 1],
-        taskTemplates: undefined,
-        tasks: undefined,
-        workspaceId: 'workspace-1',
-      }),
-    )
+    const params = createSyncParams(queryClient)
+    const { result } = renderHook(() => usePlannerOfflineSync(params))
 
     expect(result.current.isTaskCacheHydrating).toBe(true)
     expect(result.current.isLifeSphereCacheHydrating).toBe(true)
@@ -133,28 +99,15 @@ describe('usePlannerOfflineSync cache hydration', () => {
     plannerOfflineStoreMocks.countRetryablePlannerOfflineMutations.mockRejectedValueOnce(
       queueReadError,
     )
+    const warn = console.warn.bind(console)
     const consoleWarn = vi
       .spyOn(console, 'warn')
-      .mockImplementation(() => undefined)
+      .mockImplementation((...args: unknown[]) => {
+        if (args[1] !== queueReadError) warn(...args)
+      })
     const queryClient = new QueryClient()
-    const { result } = renderHook(() =>
-      usePlannerOfflineSync({
-        actorUserId: 'user-1',
-        invalidatePlannerQueries: vi.fn(() => Promise.resolve()),
-        plannerApi: null,
-        queryClient,
-        readiness: createReadiness(),
-        recoverSession: vi.fn(() => Promise.resolve()),
-        setMutationErrorMessage: vi.fn(),
-        sphereQueryKey: ['planner', 'spheres', 'workspace-1', 1],
-        spheres: undefined,
-        taskQueryKey: ['planner', 'tasks', 'workspace-1', 1],
-        taskTemplateQueryKey: ['planner', 'task-templates', 'workspace-1', 1],
-        taskTemplates: undefined,
-        tasks: undefined,
-        workspaceId: 'workspace-1',
-      }),
-    )
+    const params = createSyncParams(queryClient)
+    const { result } = renderHook(() => usePlannerOfflineSync(params))
 
     await waitFor(() => {
       expect(result.current.isTaskCacheHydrating).toBe(false)
@@ -166,19 +119,37 @@ describe('usePlannerOfflineSync cache hydration', () => {
       )
     })
 
+    expect(consoleWarn).toHaveBeenCalledOnce()
     expect(result.current.queuedMutationCount).toBe(0)
     expect(result.current.conflictedMutationCount).toBe(0)
     queryClient.clear()
   })
 })
 
-function createReadiness(): SessionReadiness {
+function createSyncParams(
+  queryClient: QueryClient,
+): Parameters<typeof usePlannerOfflineSync>[0] {
   return {
-    canReadCachedData: true,
-    canRenderAppContent: true,
-    canUseProtectedApi: true,
-    canWriteProtectedData: true,
-    reason: 'ready',
-    status: 'ready',
+    actorUserId: 'user-1',
+    invalidatePlannerQueries: vi.fn().mockResolvedValue(undefined),
+    plannerApi: null,
+    queryClient,
+    readiness: {
+      canReadCachedData: true,
+      canRenderAppContent: true,
+      canUseProtectedApi: true,
+      canWriteProtectedData: true,
+      reason: 'ready',
+      status: 'ready',
+    },
+    recoverSession: vi.fn().mockResolvedValue(undefined),
+    setMutationErrorMessage: vi.fn(),
+    sphereQueryKey: ['planner', 'spheres', 'workspace-1', 1],
+    spheres: undefined,
+    taskQueryKey: ['planner', 'tasks', 'workspace-1', 1],
+    taskTemplateQueryKey: ['planner', 'task-templates', 'workspace-1', 1],
+    taskTemplates: undefined,
+    tasks: undefined,
+    workspaceId: 'workspace-1',
   }
 }

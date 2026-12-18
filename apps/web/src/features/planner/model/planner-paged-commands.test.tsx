@@ -201,6 +201,7 @@ describe('commands on tasks loaded only by cursor pages', () => {
   afterEach(async () => {
     cleanup()
     queryClient.clear()
+    vi.unstubAllGlobals()
     await offlineStore.resetPlannerOfflineDatabaseForTests()
     vi.restoreAllMocks()
   })
@@ -208,11 +209,7 @@ describe('commands on tasks loaded only by cursor pages', () => {
   it.each([true, false])(
     'edits a paged task and refreshes both page caches (offline storage: %s)',
     async (withStorage) => {
-      if (!withStorage)
-        vi.spyOn(
-          offlineStore,
-          'isPlannerOfflineStorageAvailable',
-        ).mockReturnValue(false)
+      if (!withStorage) vi.stubGlobal('indexedDB', undefined)
       const { result } = await setup()
       await act(async () => {
         expect(
@@ -242,9 +239,7 @@ describe('commands on tasks loaded only by cursor pages', () => {
   )
 
   it('rolls a rejected edit back in the calendar and history', async () => {
-    vi.spyOn(offlineStore, 'isPlannerOfflineStorageAvailable').mockReturnValue(
-      false,
-    )
+    vi.stubGlobal('indexedDB', undefined)
     mocks.api.updateTask.mockRejectedValue(
       new PlannerApiError('Rejected', { status: 403, code: 'forbidden' }),
     )
@@ -386,9 +381,7 @@ describe('commands on tasks loaded only by cursor pages', () => {
   })
 
   it('removes a task absent from the snapshot from both loaded pages', async () => {
-    vi.spyOn(offlineStore, 'isPlannerOfflineStorageAvailable').mockReturnValue(
-      false,
-    )
+    vi.stubGlobal('indexedDB', undefined)
     const { result } = await setup()
     await act(async () => {
       expect(await result.current.planner.removeTask('task-1')).toBe(true)
@@ -401,9 +394,7 @@ describe('commands on tasks loaded only by cursor pages', () => {
   })
 
   it('uses the latest version from later history pages when changing status', async () => {
-    vi.spyOn(offlineStore, 'isPlannerOfflineStorageAvailable').mockReturnValue(
-      false,
-    )
+    vi.stubGlobal('indexedDB', undefined)
     const { result } = await setup()
     queryClient.setQueryData(
       [...taskKey, 'cursor', 'infinite', historyFilters, 'older'],
