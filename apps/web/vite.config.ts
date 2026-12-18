@@ -16,6 +16,18 @@ const shoppingContractsPath = path.join(contractsPath, 'chaos-inbox.ts')
 const integrationContractsPath = path.join(contractsPath, 'integrations.ts')
 const googleAuthContractsPath = path.join(contractsPath, 'google-auth.ts')
 const selfCareContractsPath = path.join(contractsPath, 'self-care.ts')
+// These re-exports need no initialization until a page uses them. In particular,
+// importing the session provider must not pull in the profile and admin screens.
+const sideEffectFreeModules = new Set([
+  shoppingContractsPath,
+  integrationContractsPath,
+  googleAuthContractsPath,
+  selfCareContractsPath,
+  path.join(srcPath, 'features/session/ui/ProfileDialog.tsx'),
+  path.join(srcPath, 'features/session/lib/useUserProfile.ts'),
+  path.join(srcPath, 'features/session/lib/useAdminUsers.ts'),
+  path.join(srcPath, 'features/session/lib/useWorkspaceSettings.ts'),
+])
 
 export default defineConfig({
   root: appRoot,
@@ -39,15 +51,8 @@ export default defineConfig({
     },
     rollupOptions: {
       treeshake: {
-        // The barrel re-exports feature schemas. Initialize them only when
-        // a consumer such as shopping, backup, or API settings is loaded.
         moduleSideEffects: (id) =>
-          id === shoppingContractsPath ||
-          id === integrationContractsPath ||
-          id === googleAuthContractsPath ||
-          id === selfCareContractsPath
-            ? false
-            : undefined,
+          sideEffectFreeModules.has(id) ? false : undefined,
       },
       output: {
         codeSplitting: {

@@ -51,7 +51,7 @@ import {
   type SelfCareOfflineMutationRecord,
   subscribeSelfCareOfflineQueue,
 } from './offline-self-care-store'
-import { createSelfCareApiClient } from './self-care-api'
+import { createSelfCareSyncClient } from './self-care-api'
 import {
   SelfCareOfflineBaseUnavailableError,
   type SelfCareOptimisticSource,
@@ -1132,7 +1132,7 @@ function useSelfCareApi(options: { enabled?: boolean } = {}) {
   const { apiConfig, isApiEnabled, readiness, session, workspaceId } =
     useSessionFeatureReadiness({ enabled: options.enabled })
   const api = useMemo(
-    () => (apiConfig ? createSelfCareApiClient(apiConfig) : null),
+    () => (apiConfig ? createSelfCareSyncClient(apiConfig) : null),
     [apiConfig],
   )
 

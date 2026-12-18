@@ -75,7 +75,7 @@ interface SessionFeatureReadinessStub {
 }
 
 const mocks = vi.hoisted(() => ({
-  createSelfCareApiClient: vi.fn(),
+  createSelfCareSyncClient: vi.fn(),
   useSessionFeatureReadiness: vi.fn<() => SessionFeatureReadinessStub>(),
 }))
 
@@ -89,7 +89,7 @@ vi.mock('./self-care-api', async (importOriginal) => {
 
   return {
     ...(actual as object),
-    createSelfCareApiClient: mocks.createSelfCareApiClient,
+    createSelfCareSyncClient: mocks.createSelfCareSyncClient,
   }
 })
 
@@ -147,7 +147,7 @@ describe('self-care persistent reads and offline commands', () => {
     await probeSelfCareOfflineStorage()
     queryClient = createQueryClient()
     selfCareApi = createSelfCareApi()
-    mocks.createSelfCareApiClient.mockReturnValue(selfCareApi)
+    mocks.createSelfCareSyncClient.mockReturnValue(selfCareApi)
     mocks.useSessionFeatureReadiness.mockReturnValue(createReadinessStub())
     onlineManager.setOnline(true)
     browserOnline = true
@@ -162,7 +162,7 @@ describe('self-care persistent reads and offline commands', () => {
     onlineManager.setOnline(true)
     queryClient.clear()
     await resetSelfCareOfflineDatabaseForTests()
-    mocks.createSelfCareApiClient.mockReset()
+    mocks.createSelfCareSyncClient.mockReset()
     mocks.useSessionFeatureReadiness.mockReset()
   })
 
@@ -184,7 +184,7 @@ describe('self-care persistent reads and offline commands', () => {
 
       expect(result.current.fetchStatus).toBe('idle')
       expect(result.current.error).toBeNull()
-      expect(mocks.createSelfCareApiClient).not.toHaveBeenCalled()
+      expect(mocks.createSelfCareSyncClient).not.toHaveBeenCalled()
     })
 
     it('loads and persists the dashboard through the confirmed actor config', async () => {
@@ -200,7 +200,7 @@ describe('self-care persistent reads and offline commands', () => {
         expect(result.current.lastSuccessfulSyncAt).not.toBeNull()
       })
 
-      expect(mocks.createSelfCareApiClient).toHaveBeenCalledWith({
+      expect(mocks.createSelfCareSyncClient).toHaveBeenCalledWith({
         accessToken: 'access-token',
         actorUserId: ACTOR_USER_ID,
         apiBaseUrl: 'https://api.chaotika.test',

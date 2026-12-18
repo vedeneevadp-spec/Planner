@@ -72,7 +72,7 @@ const mocks = vi.hoisted(() => ({
     vi.fn<() => Promise<string[]>>(),
   createPlannerApiClient: vi.fn<() => unknown>(),
   createCleaningApiClient: vi.fn<() => unknown>(),
-  createSelfCareApiClient: vi.fn<() => unknown>(),
+  createSelfCareSyncClient: vi.fn<() => unknown>(),
   enqueuePlannerOfflineMutation: vi.fn<(input: unknown) => Promise<null>>(),
   loadCachedLifeSphereRecords: vi.fn<(workspaceId: string) => Promise<[]>>(),
   loadCachedTaskRecords: vi.fn<(workspaceId: string) => Promise<[]>>(),
@@ -113,7 +113,7 @@ vi.mock('@/features/cleaning', async (importOriginal) => ({
 vi.mock('@/features/self-care', () => ({
   createSelfCareQueryOwnerId: (workspaceId: string, actorUserId: string) =>
     JSON.stringify([workspaceId, actorUserId]),
-  createSelfCareApiClient: () => mocks.createSelfCareApiClient(),
+  createSelfCareSyncClient: () => mocks.createSelfCareSyncClient(),
   selfCareDashboardQueryKey: (ownerId: string, date: string) => [
     'self-care',
     ownerId,
@@ -260,7 +260,7 @@ describe('NativePlannerWidgetSync', () => {
       completeTask: mocks.completeCleaningTask,
       getToday: vi.fn().mockResolvedValue({ generalItems: [], items: [] }),
     })
-    mocks.createSelfCareApiClient.mockReturnValue({
+    mocks.createSelfCareSyncClient.mockReturnValue({
       getDashboard: vi.fn().mockResolvedValue({
         flexibleGoals: [],
         overdueItems: [],
@@ -365,7 +365,7 @@ describe('NativePlannerWidgetSync', () => {
       completeTask: mocks.completeCleaningTask,
       getToday,
     })
-    mocks.createSelfCareApiClient.mockReturnValue({ getDashboard })
+    mocks.createSelfCareSyncClient.mockReturnValue({ getDashboard })
 
     renderSync()
 

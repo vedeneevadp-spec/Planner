@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   createSelfCareApiClient,
+  createSelfCareSyncClient,
   type SelfCareApiClientConfig,
   SelfCareApiError,
 } from './self-care-api'
@@ -22,14 +23,19 @@ const apiConfig: SelfCareApiClientConfig = {
   workspaceId: 'workspace-1',
 }
 
-describe('createSelfCareApiClient', () => {
-  it('serializes read query parameters without write actor headers', async () => {
+const clients = [
+  { name: 'full', create: createSelfCareApiClient },
+  { name: 'sync', create: createSelfCareSyncClient },
+]
+
+describe('self-care API clients', () => {
+  it.each(clients)('$name reads without actor headers', async ({ create }) => {
     const { fetchFn, requests } = createQueuedFetch([
       createListResponse({ items: [createItem()] }),
       [createTemplate()],
       createDashboardResponse(),
     ])
-    const client = createSelfCareApiClient(apiConfig, fetchFn)
+    const client = create(apiConfig, fetchFn)
 
     await client.listItems({
       category: 'health',
@@ -197,7 +203,7 @@ describe('createSelfCareApiClient', () => {
     })
   })
 
-  it('executes a versioned offline command through the idempotent command endpoint', async () => {
+  it.each(clients)('$name posts idempotent commands', async ({ create }) => {
     const operationId = generateUuidV7()
     const response = {
       operationId,
@@ -208,7 +214,7 @@ describe('createSelfCareApiClient', () => {
       },
     }
     const { fetchFn, requests } = createQueuedFetch([response])
-    const client = createSelfCareApiClient(apiConfig, fetchFn)
+    const client = create(apiConfig, fetchFn)
 
     await expect(
       client.executeOfflineCommand({
@@ -224,6 +230,9 @@ describe('createSelfCareApiClient', () => {
     expect(requests[0]?.url.pathname).toBe('/api/v1/self-care/commands')
     expect(requests[0]?.init.method).toBe('POST')
     expect(requests[0]?.headers.get('x-actor-user-id')).toBe('user-1')
+    expect(requests[0]?.headers.get('x-workspace-epoch')).toBe(
+      client.writeEpoch,
+    )
     expect(readJsonBody(requests[0])).toEqual({
       command: {
         expectedVersion: 1,

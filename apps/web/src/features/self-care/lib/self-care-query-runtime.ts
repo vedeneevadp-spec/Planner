@@ -48,7 +48,7 @@ import {
   type SelfCareOfflineMutationRecord,
   type SelfCareOfflineOverlay,
 } from './offline-self-care-store'
-import { type SelfCareApiClient, SelfCareApiError } from './self-care-api'
+import { SelfCareApiError, type SelfCareSyncClient } from './self-care-api'
 import {
   createOptimisticSelfCareResult,
   findSelfCareCompletion,
@@ -285,7 +285,7 @@ export interface PersistentSelfCareQueryOptions<TData> {
   cacheParameters?: readonly string[] | undefined
   enabled?: boolean | undefined
   queryKey: (workspaceId: SelfCareQueryOwnerId) => readonly unknown[]
-  request: (api: SelfCareApiClient, signal: AbortSignal) => Promise<TData>
+  request: (api: SelfCareSyncClient, signal: AbortSignal) => Promise<TData>
   scope: SelfCareQueryScope
   staleTime: number
 }
@@ -1466,8 +1466,8 @@ export function selectRitualStepDraftsResult(
 }
 
 export function requireSelfCareApi(
-  api: SelfCareApiClient | null,
-): SelfCareApiClient {
+  api: SelfCareSyncClient | null,
+): SelfCareSyncClient {
   if (!api) {
     throw new SelfCareApiUnavailableError()
   }
