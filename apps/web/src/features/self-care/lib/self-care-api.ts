@@ -226,11 +226,25 @@ const selfCareRitualStepsUpdateInputSchema = z.object({
   steps: z.array(selfCareRitualStepInputSchema),
 })
 
-export function createSelfCareApiClient(
+export type SelfCareSyncClient = Pick<
+  SelfCareApiClient,
+  | 'writeEpoch'
+  | 'executeOfflineCommand'
+  | 'getAnalytics'
+  | 'getDashboard'
+  | 'getHistory'
+  | 'getPlan'
+  | 'getRitualStepDrafts'
+  | 'getSettings'
+  | 'listItems'
+  | 'listTemplates'
+>
+
+function createSelfCareRequester(
   config: SelfCareApiClientConfig,
-  fetchFn: ApiClientFetch = fetch,
-): SelfCareApiClient {
-  const { request, writeEpoch } = createApiRequester(
+  fetchFn: ApiClientFetch,
+) {
+  return createApiRequester(
     config,
     (message, options) => new SelfCareApiError(message, options),
     fetchFn,
@@ -239,9 +253,110 @@ export function createSelfCareApiClient(
       fallbackErrorMessage: 'Не удалось выполнить запрос. Повтори попытку.',
     },
   )
+}
 
+// The web app reads snapshots and writes through the command queue.
+// Keep the direct REST mutations out of the web and widget bundles.
+export function createSelfCareSyncClient(
+  config: SelfCareApiClientConfig,
+  fetchFn: ApiClientFetch = fetch,
+): SelfCareSyncClient {
+  return createSyncMethods(createSelfCareRequester(config, fetchFn))
+}
+
+function createSyncMethods({
+  request,
+  writeEpoch,
+}: ReturnType<typeof createSelfCareRequester>): SelfCareSyncClient {
   return {
     writeEpoch,
+    executeOfflineCommand(input) {
+      return request({
+        body: selfCareOfflineCommandRequestSchema.parse(input),
+        method: 'POST',
+        path: '/api/v1/self-care/commands',
+        responseSchema: selfCareOfflineCommandResponseSchema,
+        writeAccess: true,
+      })
+    },
+    getAnalytics(from, to, signal) {
+      return request({
+        path: '/api/v1/self-care/analytics',
+        query: { from, to },
+        responseSchema: selfCareAnalyticsResponseSchema,
+        signal,
+      })
+    },
+    getDashboard(date, signal) {
+      return request({
+        path: '/api/v1/self-care/dashboard',
+        query: { date },
+        responseSchema: selfCareDashboardResponseSchema,
+        signal,
+      })
+    },
+    getHistory(from, to, signal) {
+      return request({
+        path: '/api/v1/self-care/history',
+        query: { from, to },
+        responseSchema: selfCareHistoryResponseSchema,
+        signal,
+      })
+    },
+    getPlan(from, to, signal) {
+      return request({
+        path: '/api/v1/self-care/plan',
+        query: { from, to },
+        responseSchema: selfCarePlanResponseSchema,
+        signal,
+      })
+    },
+    getRitualStepDrafts(date, signal) {
+      return request({
+        path: '/api/v1/self-care/ritual-step-drafts',
+        query: { date },
+        responseSchema: selfCareRitualStepDraftListResponseSchema,
+        signal,
+      })
+    },
+    getSettings(signal) {
+      return request({
+        path: '/api/v1/self-care/settings',
+        responseSchema: selfCareSettingsResponseSchema,
+        signal,
+      })
+    },
+    listItems(filters = {}, signal) {
+      return request({
+        path: '/api/v1/self-care',
+        query: {
+          category: filters.category,
+          includeArchived: filters.includeArchived ? 'true' : undefined,
+          type: filters.type,
+        },
+        responseSchema: selfCareListResponseSchema,
+        signal,
+      })
+    },
+    listTemplates(signal) {
+      return request({
+        path: '/api/v1/self-care/templates',
+        responseSchema: selfCareTemplateListSchema,
+        signal,
+      })
+    },
+  }
+}
+
+export function createSelfCareApiClient(
+  config: SelfCareApiClientConfig,
+  fetchFn: ApiClientFetch = fetch,
+): SelfCareApiClient {
+  const requester = createSelfCareRequester(config, fetchFn)
+  const { request } = requester
+
+  return {
+    ...createSyncMethods(requester),
     archiveItem(itemId) {
       return request({
         method: 'POST',
@@ -359,15 +474,6 @@ export function createSelfCareApiClient(
         writeAccess: true,
       })
     },
-    executeOfflineCommand(input) {
-      return request({
-        body: selfCareOfflineCommandRequestSchema.parse(input),
-        method: 'POST',
-        path: '/api/v1/self-care/commands',
-        responseSchema: selfCareOfflineCommandResponseSchema,
-        writeAccess: true,
-      })
-    },
     generateOccurrences(from, to) {
       return request({
         body: { from, to },
@@ -375,14 +481,6 @@ export function createSelfCareApiClient(
         path: '/api/v1/self-care/generate-occurrences',
         responseSchema: selfCareOccurrenceListSchema,
         writeAccess: true,
-      })
-    },
-    getAnalytics(from, to, signal) {
-      return request({
-        path: '/api/v1/self-care/analytics',
-        query: { from, to },
-        responseSchema: selfCareAnalyticsResponseSchema,
-        signal,
       })
     },
     getDailyState(date, signal) {
@@ -393,69 +491,11 @@ export function createSelfCareApiClient(
         signal,
       })
     },
-    getDashboard(date, signal) {
-      return request({
-        path: '/api/v1/self-care/dashboard',
-        query: { date },
-        responseSchema: selfCareDashboardResponseSchema,
-        signal,
-      })
-    },
-    getHistory(from, to, signal) {
-      return request({
-        path: '/api/v1/self-care/history',
-        query: { from, to },
-        responseSchema: selfCareHistoryResponseSchema,
-        signal,
-      })
-    },
     getOccurrences(from, to, signal) {
       return request({
         path: '/api/v1/self-care/occurrences',
         query: { from, to },
         responseSchema: selfCareOccurrenceListSchema,
-        signal,
-      })
-    },
-    getPlan(from, to, signal) {
-      return request({
-        path: '/api/v1/self-care/plan',
-        query: { from, to },
-        responseSchema: selfCarePlanResponseSchema,
-        signal,
-      })
-    },
-    getRitualStepDrafts(date, signal) {
-      return request({
-        path: '/api/v1/self-care/ritual-step-drafts',
-        query: { date },
-        responseSchema: selfCareRitualStepDraftListResponseSchema,
-        signal,
-      })
-    },
-    getSettings(signal) {
-      return request({
-        path: '/api/v1/self-care/settings',
-        responseSchema: selfCareSettingsResponseSchema,
-        signal,
-      })
-    },
-    listItems(filters = {}, signal) {
-      return request({
-        path: '/api/v1/self-care',
-        query: {
-          category: filters.category,
-          includeArchived: filters.includeArchived ? 'true' : undefined,
-          type: filters.type,
-        },
-        responseSchema: selfCareListResponseSchema,
-        signal,
-      })
-    },
-    listTemplates(signal) {
-      return request({
-        path: '/api/v1/self-care/templates',
-        responseSchema: selfCareTemplateListSchema,
         signal,
       })
     },

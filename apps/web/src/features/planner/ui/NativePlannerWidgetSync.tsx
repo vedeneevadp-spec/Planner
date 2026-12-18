@@ -22,10 +22,10 @@ import {
   queueCleaningTaskCompletion,
 } from '@/features/cleaning'
 import {
-  createSelfCareApiClient,
   createSelfCareQueryOwnerId,
-  type SelfCareApiClient,
+  createSelfCareSyncClient,
   selfCareDashboardQueryKey,
+  type SelfCareSyncClient,
 } from '@/features/self-care'
 import { useSessionAuth, useSessionFeatureReadiness } from '@/features/session'
 import { readWorkspaceWriteEpoch } from '@/shared/lib/api-client'
@@ -151,7 +151,7 @@ export function NativePlannerWidgetSync() {
       return null
     }
 
-    return createSelfCareApiClient({
+    return createSelfCareSyncClient({
       ...apiConfig,
       workspaceId: personalWorkspaceId,
     })
@@ -795,7 +795,7 @@ async function loadPersonalWidgetSphereRecords(
 }
 
 async function loadPersonalWidgetSelfCareDashboard(
-  api: SelfCareApiClient | null,
+  api: SelfCareSyncClient | null,
   date: string,
   signal: AbortSignal,
 ): Promise<SelfCareDashboardResponse> {

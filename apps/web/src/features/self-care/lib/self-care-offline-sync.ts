@@ -16,7 +16,7 @@ import {
   type SelfCareOfflineMutationConflict,
   type SelfCareOfflineMutationRecord,
 } from './offline-self-care-store'
-import { type SelfCareApiClient, SelfCareApiError } from './self-care-api'
+import { SelfCareApiError, type SelfCareSyncClient } from './self-care-api'
 
 export interface SelfCareOfflineDrainResult {
   awaitingRefresh: number
@@ -27,7 +27,7 @@ export interface SelfCareOfflineDrainResult {
 
 export interface DrainSelfCareOfflineQueueOptions {
   actorUserId: string
-  api: SelfCareApiClient
+  api: SelfCareSyncClient
   onApplied?:
     | ((input: {
         mutation: SelfCareOfflineMutationRecord
@@ -43,7 +43,7 @@ const RETRYABLE_MUTATION_STATUSES = new Set(['failed', 'pending', 'syncing'])
 
 export async function enqueueAndDrainSelfCareOfflineMutation(
   input: EnqueueSelfCareOfflineMutationInput & {
-    api: SelfCareApiClient
+    api: SelfCareSyncClient
     onApplied?: DrainSelfCareOfflineQueueOptions['onApplied']
   },
 ): Promise<{

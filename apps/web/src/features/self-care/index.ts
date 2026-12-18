@@ -5,9 +5,11 @@ export {
 } from './lib/offline-self-care-store'
 export {
   createSelfCareApiClient,
+  createSelfCareSyncClient,
   type SelfCareApiClient,
   type SelfCareApiClientConfig,
   SelfCareApiError,
+  type SelfCareSyncClient,
 } from './lib/self-care-api'
 export {
   createSelfCareQueryOwnerId,
