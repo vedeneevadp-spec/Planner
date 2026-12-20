@@ -25,16 +25,17 @@ export function createInfrastructureBackupId(date = new Date()) {
   return `planner-infra-${date.toISOString().replaceAll(/[:.]/g, '-')}`
 }
 
-export function resolveBackupConnectionString(env = process.env) {
-  return (
+export function resolveBackupConnections(env = process.env) {
+  const snapshotUrl =
     env.BACKUP_DATABASE_URL ??
     env.MIGRATE_DATABASE_URL ??
     env.DATABASE_URL ??
     'postgres://planner:planner@127.0.0.1:54329/planner_development'
-  )
+  // node-postgres uses uselibpqcompat to interpret sslmode. Only libpq rejects it.
+  return { snapshotUrl, pgDumpUrl: createPgToolConnectionString(snapshotUrl) }
 }
 
-export function createPgToolConnectionString(value) {
+function createPgToolConnectionString(value) {
   try {
     const url = new URL(value)
 

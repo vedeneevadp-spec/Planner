@@ -9,9 +9,8 @@ import {
   copyBackupAssetDirectory,
   createInfrastructureBackupId,
   createInfrastructureBackupManifest,
-  createPgToolConnectionString,
   hashFile,
-  resolveBackupConnectionString,
+  resolveBackupConnections,
   verifyInfrastructureBackupSet,
   writeJsonAtomic,
 } from './infrastructure-backup-helpers.mjs'
@@ -39,13 +38,11 @@ try {
   await mkdir(incompleteDirectory, { recursive: false })
 
   const dumpPath = path.join(incompleteDirectory, 'postgres.dump')
-  const connectionString = createPgToolConnectionString(
-    resolveBackupConnectionString(environment),
-  )
+  const { snapshotUrl, pgDumpUrl } = resolveBackupConnections(environment)
 
   const { assetFiles, assetReferences, assetSourcePresent } =
     await withInfrastructureBackupSnapshot(
-      connectionString,
+      snapshotUrl,
       async ({ snapshotId, assetReferences }) => {
         await runInfrastructureBackupCommand('pg_dump', [
           '--format=custom',
@@ -56,7 +53,7 @@ try {
           '--no-privileges',
           '--file',
           dumpPath,
-          connectionString,
+          pgDumpUrl,
         ])
 
         const assetDirectory = path.join(incompleteDirectory, 'assets')
