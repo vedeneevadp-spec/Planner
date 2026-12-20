@@ -17,6 +17,15 @@ buildscript {
 
 apply from: "variables.gradle"
 
+// CoordinatorLayout 1.4 требует API 36.1 и для тестовых APK модулей Capacitor.
+subprojects {
+    plugins.withType(com.android.build.gradle.api.AndroidBasePlugin) {
+        androidComponents.finalizeDsl { dsl ->
+            dsl.compileSdkMinor = rootProject.ext.compileSdkMinorVersion
+        }
+    }
+}
+
 allprojects {
     repositories {
         google()
