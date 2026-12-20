@@ -22,7 +22,6 @@ import {
   createDrillDatabaseName,
   createInfrastructureBackupId,
   createInfrastructureBackupManifest,
-  createPgToolConnectionString,
   createResticRetentionArgs,
   findLatestInfrastructureBackupSet,
   hashFile,
@@ -31,6 +30,7 @@ import {
   pruneLocalInfrastructureBackups,
   readPositiveInteger,
   redactConnectionString,
+  resolveBackupConnections,
   verifyInfrastructureBackupSet,
   writeJsonAtomic,
 } from './infrastructure-backup-helpers.mjs'
@@ -375,13 +375,30 @@ test('creates stable infrastructure backup identifiers and drill database names'
   )
 })
 
-test('sanitizes pg tool connection strings and redacts credentials', () => {
+test('only pg_dump drops the node-postgres compatibility flag from the backup URL', () => {
+  const url =
+    'postgres://user:secret@db.example.test/planner?sslmode=require&uselibpqcompat=true'
+  const { snapshotUrl, pgDumpUrl } = resolveBackupConnections({
+    BACKUP_DATABASE_URL: url,
+    MIGRATE_DATABASE_URL: 'postgres://owner@other.test/other',
+  })
+  assert.equal(snapshotUrl, url)
   assert.equal(
-    createPgToolConnectionString(
-      'postgres://user:secret@db.example.test/planner?sslmode=require&uselibpqcompat=true',
-    ),
+    pgDumpUrl,
     'postgres://user:secret@db.example.test/planner?sslmode=require',
   )
+})
+
+test('backup preserves strict TLS parameters for the snapshot and pg_dump', () => {
+  const url =
+    'postgres://backup@db.example.test/planner?sslmode=verify-full&sslrootcert=%2Fetc%2Fca.pem'
+  assert.deepEqual(resolveBackupConnections({ BACKUP_DATABASE_URL: url }), {
+    snapshotUrl: url,
+    pgDumpUrl: url,
+  })
+})
+
+test('redacts credentials from connection strings', () => {
   assert.equal(
     redactConnectionString(
       'postgres://user:secret@db.example.test/planner?sslmode=require',
