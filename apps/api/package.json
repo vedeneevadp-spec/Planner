@@ -22,7 +22,7 @@
   "dependencies": {
     "@fastify/cors": "^11.4.3",
     "@fastify/swagger": "^9.10.0",
-    "@fastify/swagger-ui": "^6.1.1",
+    "@fastify/swagger-ui": "^6.1.5",
     "@planner/contracts": "file:../../packages/contracts",
     "fastify": "^5.12.10",
     "fastify-rate-limit": "npm:@fastify/rate-limit@^11.3.0",
