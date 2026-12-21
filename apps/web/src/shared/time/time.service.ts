@@ -2,6 +2,7 @@ import {
   EMERGENCY_FALLBACK_TIME_ZONE,
   getDeviceTimeZone,
   getTimeInTimeZone,
+  makeFixedZoneDateTime,
 } from '@planner/contracts'
 
 export function getCurrentDeviceTime(): string {
@@ -9,6 +10,15 @@ export function getCurrentDeviceTime(): string {
     new Date(),
     getDeviceTimeZone() ?? EMERGENCY_FALLBACK_TIME_ZONE,
   )
+}
+
+export function getStartOfDayMs(localDate: string, timeZone: string): number {
+  const midnight = makeFixedZoneDateTime({
+    localDate,
+    localTime: '00:00',
+    timeZone,
+  })
+  return Date.parse(midnight.instantUtc)
 }
 
 export {
@@ -19,6 +29,7 @@ export {
   enumerateDateRange,
   formatDateOnlyForLocale,
   formatForUser,
+  getCurrentInstantMs,
   getDateDayOfMonth,
   getDateDistance,
   getDateKeyInTimeZone,

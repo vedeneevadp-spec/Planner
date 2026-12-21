@@ -790,7 +790,7 @@ describe('TodayPage', () => {
     })
     const rendered = renderTodayPage({ tasks: [task] })
     const pet = screen.getByRole('button', { name: 'Погладить кота' })
-    expect(pet).toHaveAccessibleDescription(/До Нового года 11 дней/)
+    expect(pet).toHaveAccessibleDescription(/До Нового года 10 дней 13 часов/)
     expect(play).not.toHaveBeenCalled()
     fireEvent.click(pet)
     expect(pet).toHaveAccessibleDescription(/Мур-р-р… Ещё разок\?/)
@@ -851,6 +851,22 @@ describe('TodayPage', () => {
       screen.getByRole('button', { name: 'Погладить кота' }),
     ).toHaveAccessibleDescription(/Я нарядил ёлку\. И себя\./)
     expect(play).toHaveBeenCalledTimes(1)
+  })
+
+  it('updates the count and greets the new year on the open Today screen', () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime('2026-12-31T23:58:30Z')
+    renderTodayPage({ tasks: [] })
+    const pet = () => screen.getByRole('button', { name: 'Погладить кота' })
+    expect(pet()).toHaveAccessibleDescription(/До Нового года 1 минута/)
+    act(() => {
+      vi.advanceTimersByTime(31_000)
+    })
+    expect(pet()).toHaveAccessibleDescription(/До Нового года меньше минуты/)
+    act(() => {
+      vi.advanceTimersByTime(59_000)
+    })
+    expect(pet()).toHaveAccessibleDescription(/С Новым годом!/)
   })
 
   it('clears the cheer immediately on an explicit successful undo', async () => {

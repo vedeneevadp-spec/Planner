@@ -1,22 +1,82 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useReducer, useState } from 'react'
 
-import { getDateDistance } from '@/shared/time/time.service'
+import {
+  getCurrentInstantMs,
+  getStartOfDayMs,
+} from '@/shared/time/time.service'
 
-const days = new Intl.PluralRules('ru')
+const minuteMs = 60_000
+const hourMs = 60 * minuteMs
+const dayMs = 24 * hourMs
+const days = unitFormatter('day')
+const hours = unitFormatter('hour')
+const minutes = unitFormatter('minute')
 const storageKey = 'chaotika.winter-cat.v1'
 
-export function getWinterGreeting(today: string): string | null {
-  const monthDay = today.slice(5)
-  if (monthDay <= '01-10') return 'С Новым годом!'
-  if (monthDay < '12-01') return null
+function unitFormatter(unit: string) {
+  return new Intl.NumberFormat('ru', {
+    style: 'unit',
+    unit,
+    unitDisplay: 'long',
+  })
+}
 
-  const remaining = getDateDistance(
-    today,
-    `${Number(today.slice(0, 4)) + 1}-01-01`,
+export function isWinterSeason(today: string): boolean {
+  const monthDay = today.slice(5)
+  return monthDay <= '01-10' || monthDay >= '12-01'
+}
+
+function formatCountdown(remainingMs: number): string {
+  const dayCount = Math.floor(remainingMs / dayMs)
+  const hourCount = Math.floor((remainingMs % dayMs) / hourMs)
+  const minuteCount = Math.floor((remainingMs % hourMs) / minuteMs)
+  const parts = []
+  if (dayCount) parts.push(days.format(dayCount))
+  if (hourCount) parts.push(hours.format(hourCount))
+  if (!dayCount && minuteCount) parts.push(minutes.format(minuteCount))
+  return `До Нового года ${parts.join(' ') || 'меньше минуты'}`
+}
+
+export function useWinterGreeting(
+  today: string,
+  timeZone: string,
+  enabled: boolean,
+) {
+  const [tick, refresh] = useReducer((value: number) => value + 1, 0)
+  const newYear =
+    enabled && today.slice(5, 7) === '12'
+      ? `${Number(today.slice(0, 4)) + 1}-01-01`
+      : null
+  const newYearMs = useMemo(
+    () => (newYear ? getStartOfDayMs(newYear, timeZone) : null),
+    [newYear, timeZone],
   )
-  const unit = days.select(remaining)
-  const label = unit === 'one' ? 'день' : unit === 'few' ? 'дня' : 'дней'
-  return `До Нового года ${remaining} ${label}`
+  const now = getCurrentInstantMs()
+  const left = newYearMs === null ? 0 : newYearMs - now
+  // Полный час или минута перестаёт входить в остаток сразу после границы.
+  const unit = left >= dayMs ? hourMs : minuteMs
+  const nextChange = left > 0 ? now + Math.min(left, (left % unit) + 1) : null
+
+  useEffect(() => {
+    if (nextChange === null) return
+    const timer = window.setTimeout(
+      update,
+      Math.max(0, nextChange - getCurrentInstantMs()),
+    )
+    function update() {
+      if (!document.hidden) refresh()
+    }
+    document.addEventListener('visibilitychange', update)
+    window.addEventListener('focus', update)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', update)
+      window.removeEventListener('focus', update)
+    }
+  }, [nextChange, tick])
+
+  if (!enabled || !isWinterSeason(today)) return null
+  return left > 0 ? formatCountdown(left) : 'С Новым годом!'
 }
 
 interface WinterCatSettings {
