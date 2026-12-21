@@ -41,10 +41,7 @@ import {
 } from '@/features/user-backup'
 import { cx } from '@/shared/lib/classnames'
 import { useColorTheme } from '@/shared/lib/theme'
-import {
-  getWinterGreeting,
-  useWinterCatSettings,
-} from '@/shared/lib/winter-cat'
+import { isWinterSeason, useWinterCatSettings } from '@/shared/lib/winter-cat'
 import { getTodayDate } from '@/shared/time/time.service'
 import {
   BellIcon,
@@ -765,7 +762,7 @@ const winterControls = [
 function WinterCatControls() {
   const todayKey = getTodayDate(usePlannerTimeZone())
   const settings = useWinterCatSettings()
-  if (!getWinterGreeting(todayKey)) return null
+  if (!isWinterSeason(todayKey)) return null
 
   return (
     <section className={styles.controlList} aria-label="Новогоднее оформление">

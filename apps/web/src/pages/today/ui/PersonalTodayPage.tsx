@@ -15,8 +15,8 @@ import {
 } from '@/features/session'
 import { useTodayTaskView } from '@/shared/lib/today-task-view'
 import {
-  getWinterGreeting,
   useWinterCatSettings,
+  useWinterGreeting,
 } from '@/shared/lib/winter-cat'
 import { addDateDays, getTodayDate } from '@/shared/time/time.service'
 
@@ -84,7 +84,7 @@ export function PersonalTodayPage({
   })
   const taskView = useTodayTaskView(searchParams)
   const winter = useWinterCatSettings()
-  const greeting = winter.visible && getWinterGreeting(todayKey)
+  const greeting = useWinterGreeting(todayKey, plannerTimeZone, winter.visible)
   const [completion, setCompletion] = useState<{
     taskId: string
     day: string
