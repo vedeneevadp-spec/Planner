@@ -1,4 +1,5 @@
 import type {
+  AdminUserRecord,
   AppRole,
   CalendarViewMode,
   EnergyMode,
@@ -32,6 +33,7 @@ export interface SessionRow {
 }
 
 export interface AdminUserRow {
+  inactivity: AdminUserRecord['inactivity']
   appRole: AppRole
   displayName: string
   email: string

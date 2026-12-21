@@ -14,6 +14,7 @@ export {
   enumerateDateRange,
   formatDateOnlyForLocale,
   formatForUser,
+  getCurrentInstantMs,
   getDateDayOfMonth,
   getDateDistance,
   getDateKeyInTimeZone,

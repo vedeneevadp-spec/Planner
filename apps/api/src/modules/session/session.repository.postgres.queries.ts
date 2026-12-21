@@ -1,3 +1,4 @@
+import type { AdminUserRecord } from '@planner/contracts'
 import { sql } from 'kysely'
 
 import type { DatabaseExecutor } from '../../infrastructure/db/rls.js'
@@ -20,6 +21,9 @@ export function createAdminUserQuery(executor: DatabaseExecutor) {
       'actor.email as email',
       'actor.id as id',
       'actor.updated_at as updatedAt',
+      sql<AdminUserRecord['inactivity']>`app.admin_inactivity(actor.id)`.as(
+        'inactivity',
+      ),
       sql<unknown>`app.admin_user_last_seen_at(actor.id)`.as('lastSeenAt'),
       sql<number>`app.admin_user_task_count(actor.id)`.as('taskCount'),
     ])

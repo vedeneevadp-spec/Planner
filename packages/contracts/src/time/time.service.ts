@@ -362,6 +362,10 @@ export function getTimeInTimeZone(
   return `${pad2(parts.hour)}:${pad2(parts.minute)}`
 }
 
+export function getCurrentInstantMs(): number {
+  return nowDate().getTime()
+}
+
 export function toIsoUtc(instantMs: number): string {
   return new Date(instantMs).toISOString()
 }

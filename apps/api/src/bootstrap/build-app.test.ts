@@ -157,6 +157,9 @@ const guestSessionRepository: SessionRepository = {
       ],
     })
   },
+  cancelInactivity() {
+    throw new Error('cancelInactivity should not be called.')
+  },
   deleteUserAccount() {
     throw new HttpError(
       403,
@@ -516,6 +519,15 @@ void describe('buildApiApp', () => {
     const body = apiErrorSchema.parse(response.json())
 
     assert.equal(body.error.code, 'owner_required')
+    const cancel = await app.inject({
+      headers: {
+        authorization: `Bearer ${AUTH_TOKEN}`,
+        'x-workspace-id': 'workspace-guest',
+      },
+      method: 'POST',
+      url: '/api/v1/admin/users/44444444-4444-4444-8444-444444444444/inactivity/cancel',
+    })
+    assert.equal(cancel.statusCode, 403)
   })
 
   void it('updates workspace settings for application admins', async () => {
@@ -2457,6 +2469,9 @@ void describe('buildApiApp', () => {
           Object.assign(new Error('read ETIMEDOUT'), { code: 'ETIMEDOUT' }),
         )
       },
+      cancelInactivity() {
+        throw new Error('cancelInactivity should not be called.')
+      },
       deleteUserAccount() {
         throw new Error('deleteUserAccount should not be called.')
       },
@@ -2868,6 +2883,9 @@ void describe('buildApiApp', () => {
         return Promise.reject(
           Object.assign(new Error('read ETIMEDOUT'), { code: 'ETIMEDOUT' }),
         )
+      },
+      cancelInactivity() {
+        throw new Error('cancelInactivity should not be called.')
       },
       deleteUserAccount() {
         throw new Error('Not implemented.')

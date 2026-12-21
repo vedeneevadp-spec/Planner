@@ -27,6 +27,7 @@ export {
 } from './lib/session-readiness'
 export {
   useAdminUsers,
+  useCancelInactivity,
   useDeleteAdminUserAccount,
   useUpdateAdminUserRole,
 } from './lib/useAdminUsers'

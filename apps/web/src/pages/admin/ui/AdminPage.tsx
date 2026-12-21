@@ -22,17 +22,25 @@ import {
 } from '@/features/emoji-library'
 import {
   useAdminUsers,
+  useCancelInactivity,
   useDeleteAdminUserAccount,
   usePlannerSession,
   useUpdateAdminUserRole,
   useUpdateWorkspaceSettings,
 } from '@/features/session'
 import { cx } from '@/shared/lib/classnames'
+import {
+  formatDateOnlyForLocale,
+  getDateKeyInTimeZone,
+  getDeviceTimeZone,
+  getTimeInTimeZone,
+} from '@/shared/time/time.service'
 import { TrashIcon } from '@/shared/ui/Icon'
 import pageStyles from '@/shared/ui/Page'
 import { PageHeader } from '@/shared/ui/PageHeader'
 import { SelectPicker } from '@/shared/ui/SelectPicker'
 
+import { matchesFilter, type UserFilter } from '../lib/admin-user-filter'
 import { type AdminUserSort, sortAdminUsers } from '../lib/admin-user-sort'
 import {
   ACCEPTED_ICON_TYPES,
@@ -43,6 +51,7 @@ import {
   validateIconFile,
 } from '../lib/icon-upload'
 import styles from './AdminPage.module.css'
+import { InactivityFilters, InactivityReview } from './InactivityReview'
 
 interface DraftIconItem {
   draftId: string
@@ -107,22 +116,17 @@ function canManageAdmin(role: AppRole | undefined): boolean {
 }
 
 function formatAdminUserLastSeen(value: string | null): string {
-  if (!value) {
-    return 'Не заходил'
-  }
-
-  const parsedDate = new Date(value)
-
-  if (Number.isNaN(parsedDate.getTime())) {
+  if (!value) return 'Нет данных о входе'
+  const timeZone = getDeviceTimeZone() ?? 'UTC'
+  try {
+    const date = formatDateOnlyForLocale({
+      localDate: getDateKeyInTimeZone(value, timeZone),
+      options: { day: 'numeric', month: 'short', year: 'numeric' },
+    })
+    return `Активность ${date}, ${getTimeInTimeZone(value, timeZone)}`
+  } catch {
     return value
   }
-
-  return `Заходил ${new Intl.DateTimeFormat('ru-RU', {
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    month: 'short',
-  }).format(parsedDate)}`
 }
 
 export function AdminPage() {
@@ -134,6 +138,8 @@ export function AdminPage() {
   const deleteIconSetItem = useDeleteEmojiSetItem()
   const updateWorkspaceSettings = useUpdateWorkspaceSettings()
   const deleteAdminUserAccount = useDeleteAdminUserAccount()
+  const cancelInactivity = useCancelInactivity()
+  const [userFilter, setUserFilter] = useState<UserFilter>('all')
   const [activeSection, setActiveSection] = useState<AdminSection>('users')
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
@@ -162,8 +168,12 @@ export function AdminPage() {
     [adminUsersQuery.data?.users],
   )
   const sortedAdminUsers = useMemo(
-    () => sortAdminUsers(adminUsers, userSort),
-    [adminUsers, userSort],
+    () =>
+      sortAdminUsers(
+        adminUsers.filter((user) => matchesFilter(user, userFilter)),
+        userSort,
+      ),
+    [adminUsers, userSort, userFilter],
   )
   const iconSets = iconSetsQuery.data ?? []
   const isCreatingNewSet = targetSetId === NEW_ICON_SET_TARGET
@@ -171,7 +181,9 @@ export function AdminPage() {
   const isDeleting = deleteIconSet.isPending || deleteIconSetItem.isPending
   const isUpdatingSettings = updateWorkspaceSettings.isPending
   const isUpdatingUsers =
-    updateAdminUserRole.isPending || deleteAdminUserAccount.isPending
+    updateAdminUserRole.isPending ||
+    deleteAdminUserAccount.isPending ||
+    cancelInactivity.isPending
 
   useEffect(() => {
     if (!canManage) {
@@ -386,6 +398,25 @@ export function AdminPage() {
     }
   }
 
+  async function handleCancelInactivity(user: AdminUserRecord) {
+    if (
+      !window.confirm(
+        `Оставить аккаунт ${user.email}? Уберём отметку и прекратим рассылку до следующего периода неактивности.`,
+      )
+    )
+      return
+    setUserError(null)
+    try {
+      await cancelInactivity.mutateAsync(user.id)
+    } catch (error) {
+      setUserError(
+        error instanceof Error
+          ? error.message
+          : 'Не удалось отменить рассылку.',
+      )
+    }
+  }
+
   async function handleDeleteUserAccount() {
     if (!deletingUser) {
       return
@@ -394,7 +425,12 @@ export function AdminPage() {
     setUserError(null)
 
     try {
-      await deleteAdminUserAccount.mutateAsync(deletingUser.id)
+      const state = deletingUser.inactivity
+      await deleteAdminUserAccount.mutateAsync(
+        state?.stage === 'ready' && state.cycleId
+          ? { userId: deletingUser.id, inactivityId: state.cycleId }
+          : deletingUser.id,
+      )
       setDeletingUser(null)
     } catch (error) {
       setUserError(
@@ -497,6 +533,15 @@ export function AdminPage() {
             ) : null}
           </div>
 
+          {isOwner &&
+          adminUsersQuery.data?.inactivityEmailsEnabled !== undefined ? (
+            <InactivityFilters
+              users={adminUsers}
+              selected={userFilter}
+              onSelect={setUserFilter}
+              enabled={adminUsersQuery.data.inactivityEmailsEnabled}
+            />
+          ) : null}
           {userError ? <p className={styles.formError}>{userError}</p> : null}
 
           {!isOwner ? (
@@ -507,7 +552,11 @@ export function AdminPage() {
             <div className={pageStyles.emptyPanel}>
               Загружаем пользователей.
             </div>
-          ) : adminUsers.length > 0 ? (
+          ) : adminUsersQuery.isError ? (
+            <p className={styles.formError} role="alert">
+              Не удалось обновить список пользователей.
+            </p>
+          ) : sortedAdminUsers.length > 0 ? (
             <div className={styles.userList}>
               {sortedAdminUsers.map((user) => (
                 <div className={styles.userRow} key={user.id}>
@@ -551,27 +600,43 @@ export function AdminPage() {
                             void handleUserRoleChange(user.id, nextRole)
                           }}
                         />
-                        <button
-                          aria-label={`Удалить аккаунт ${user.displayName}`}
-                          className={styles.userDeleteButton}
-                          disabled={isUpdatingUsers}
-                          type="button"
-                          onClick={() => {
-                            setUserError(null)
-                            deleteAdminUserAccount.reset()
-                            setDeletingUser(user)
-                          }}
-                        >
-                          <TrashIcon size={17} strokeWidth={2.1} />
-                        </button>
+                        {(!user.inactivity ||
+                          user.inactivity.stage === 'ready' ||
+                          user.inactivity.stage === 'cancelled') && (
+                          <button
+                            aria-label={`Удалить аккаунт ${user.displayName}`}
+                            className={styles.userDeleteButton}
+                            disabled={isUpdatingUsers}
+                            type="button"
+                            onClick={() => {
+                              setUserError(null)
+                              deleteAdminUserAccount.reset()
+                              setDeletingUser(user)
+                            }}
+                          >
+                            <TrashIcon size={17} strokeWidth={2.1} />
+                          </button>
+                        )}
                       </>
                     )}
                   </div>
+                  {user.inactivity && (
+                    <InactivityReview
+                      state={user.inactivity}
+                      name={user.displayName}
+                      disabled={isUpdatingUsers}
+                      onCancel={() => void handleCancelInactivity(user)}
+                    />
+                  )}
                 </div>
               ))}
             </div>
           ) : (
-            <div className={pageStyles.emptyPanel}>Пользователей пока нет.</div>
+            <div className={pageStyles.emptyPanel}>
+              {userFilter === 'all'
+                ? 'Пользователей пока нет.'
+                : 'Нет пользователей с таким статусом.'}
+            </div>
           )}
 
           <AccountDeletionDialog

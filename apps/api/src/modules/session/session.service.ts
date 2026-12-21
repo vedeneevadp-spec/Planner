@@ -40,6 +40,7 @@ export class SessionService {
     private readonly emailVerifier?: {
       isVerified(userId: string): Promise<boolean>
     },
+    readonly inactivityEmailsEnabled = false,
   ) {
     this.repository = repository
     this.profileAvatarStorage = profileAvatarStorage
@@ -83,11 +84,23 @@ export class SessionService {
     )
   }
 
-  async deleteAdminUserAccount(context: SessionContext, userId: string) {
+  async cancelInactivity(context: SessionContext, userId: string) {
+    const session = await this.resolveSession(context)
+    assertCanManageAdminUsers(session)
+    await withRepositoryErrorMapping(() =>
+      this.repository.cancelInactivity(session, context.auth, userId),
+    )
+  }
+
+  async deleteAdminUserAccount(
+    context: SessionContext,
+    userId: string,
+    inactivityId?: string,
+  ) {
     const session = await this.resolveSession(context)
 
     assertCanManageAdminUsers(session)
-    await this.deleteUserAccount(session, context, userId)
+    await this.deleteUserAccount(session, context, userId, inactivityId)
   }
 
   async deleteCurrentUserAccount(context: SessionContext) {
@@ -432,9 +445,15 @@ export class SessionService {
     session: SessionSnapshot,
     context: SessionContext,
     userId: string,
+    inactivityId?: string,
   ): Promise<void> {
     const deletedAccount = await withRepositoryErrorMapping(() =>
-      this.repository.deleteUserAccount(session, context.auth, userId),
+      this.repository.deleteUserAccount(
+        session,
+        context.auth,
+        userId,
+        inactivityId,
+      ),
     )
 
     this.authSessionCache.clear()

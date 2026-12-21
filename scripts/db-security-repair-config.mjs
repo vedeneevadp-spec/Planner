@@ -3,6 +3,8 @@
 // owner connection. The authenticated/public roles must never keep direct
 // table privileges, even when PostgreSQL default grants drift.
 export const internalAppTables = Object.freeze([
+  'account_inactivity',
+  'account_visits',
   'cleaning_operations',
   'device_sessions',
   'rate_limit_buckets',

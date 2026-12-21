@@ -29,7 +29,13 @@ export interface SessionRepository {
     session: SessionSnapshot,
     authContext: AuthenticatedRequestContext | null,
     userId: string,
+    inactivityId?: string,
   ): Promise<{ avatarUrl: string | null }>
+  cancelInactivity(
+    session: SessionSnapshot,
+    authContext: AuthenticatedRequestContext | null,
+    userId: string,
+  ): Promise<void>
   createSharedWorkspace(
     session: SessionSnapshot,
     input: CreateSharedWorkspaceInput,

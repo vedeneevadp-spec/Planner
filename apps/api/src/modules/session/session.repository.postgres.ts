@@ -22,6 +22,12 @@ import {
   withWriteTransaction,
 } from '../../infrastructure/db/rls.js'
 import type { DatabaseSchema } from '../../infrastructure/db/schema.js'
+import {
+  checkInactivityBeforeDelete,
+  inactivityChanged,
+  type InactivityNotice,
+  type InactivityRepository,
+} from './account-inactivity.js'
 import type {
   SessionContext,
   SessionSnapshot,
@@ -64,7 +70,9 @@ import type {
   WorkspaceMembershipRow,
 } from './session.repository.postgres.rows.js'
 
-export class PostgresSessionRepository implements SessionRepository {
+export class PostgresSessionRepository
+  implements SessionRepository, InactivityRepository
+{
   constructor(private readonly db: Kysely<DatabaseSchema>) {}
 
   async resolve(context: SessionContext): Promise<SessionSnapshot> {
@@ -98,14 +106,52 @@ export class PostgresSessionRepository implements SessionRepository {
           )
       const workspaces = await listSessionWorkspaces(executor, session.actorId)
 
+      if (session.actorId === context.auth?.claims.sub) {
+        await sql`select app.record_account_visit()`.execute(executor)
+      }
       return this.mapSessionSnapshot(context, session, workspaces)
     })
+  }
+
+  async claimInactivityNotice() {
+    const result = await sql<InactivityNotice>`
+      select address, attempt_id as "attemptId", first_sent_on::text as "firstSentOn", today::text
+      from app.claim_inactivity_notice()
+    `.execute(this.db)
+    return result.rows[0] ?? null
+  }
+
+  async finishInactivityNotice(attemptId: string, accepted: boolean) {
+    await sql`select app.finish_inactivity_notice(${attemptId}::uuid, ${accepted})`.execute(
+      this.db,
+    )
+  }
+
+  async cancelInactivity(
+    session: SessionSnapshot,
+    authContext: AuthenticatedRequestContext | null,
+    userId: string,
+  ) {
+    await withWriteTransaction(
+      this.db,
+      authContext ?? createInternalAuthenticatedContext(session),
+      async (trx) => {
+        const result = await sql<{
+          cancelled: boolean
+        }>`select app.cancel_inactivity(${userId}::uuid) as cancelled`.execute(
+          trx,
+        )
+        if (!result.rows[0]?.cancelled) throw inactivityChanged()
+      },
+      session.actorUserId,
+    )
   }
 
   async deleteUserAccount(
     session: SessionSnapshot,
     authContext: AuthenticatedRequestContext | null,
     userId: string,
+    inactivityId?: string,
   ): Promise<{ avatarUrl: string | null }> {
     const effectiveAuthContext =
       authContext ?? createInternalAuthenticatedContext(session)
@@ -119,6 +165,7 @@ export class PostgresSessionRepository implements SessionRepository {
           .select(['app_role as appRole', 'avatar_url as avatarUrl'])
           .where('id', '=', userId)
           .where('deleted_at', 'is', null)
+          .forUpdate()
           .executeTakeFirst()
 
         if (!targetUser) {
@@ -135,6 +182,15 @@ export class PostgresSessionRepository implements SessionRepository {
             'owner_account_deletion_forbidden',
             'The global owner account cannot be deleted.',
           )
+        }
+
+        if (session.actorUserId !== userId) {
+          const state = await sql<{
+            inactivity: AdminUserRecord['inactivity']
+          }>`
+            select app.admin_inactivity(${userId}::uuid) as inactivity
+          `.execute(trx)
+          checkInactivityBeforeDelete(state.rows[0]?.inactivity, inactivityId)
         }
 
         const result = await sql<{ deleted: boolean }>`
@@ -738,7 +794,10 @@ export class PostgresSessionRepository implements SessionRepository {
   ): Promise<AdminUserRecord[]> {
     const rows = await withOptionalRls(
       this.db,
-      authContext,
+      authContext ??
+        (session.appRole === 'owner'
+          ? createInternalAuthenticatedContext(session)
+          : null),
       (executor) =>
         createAdminUserQuery(executor)
           .orderBy(
