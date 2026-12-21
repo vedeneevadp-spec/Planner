@@ -1,11 +1,16 @@
 import {
+  addDateDays,
+  addDateMonthsClamped,
   type AdminUserRecord,
   type AssignableAppRole,
   type CalendarViewMode,
   type CreateSharedWorkspaceInput,
   type EnergyMode,
   generateUuidV7,
+  getCurrentInstantMs,
+  getDateKeyInTimeZone,
   type ReceivedWorkspaceInvitationRecord,
+  toIsoUtc,
   type UpdateSharedWorkspaceInput,
   type UpdateUserProfileInput,
   type UserProfile,
@@ -16,6 +21,14 @@ import {
 
 import { HttpError } from '../../bootstrap/http-error.js'
 import type { AuthenticatedRequestContext } from '../../bootstrap/request-auth.js'
+import {
+  checkInactivityBeforeDelete,
+  type Inactivity,
+  inactivityChanged,
+  type InactivityNotice,
+  type InactivityRepository,
+  keepThrough,
+} from './account-inactivity.js'
 import type {
   SessionContext,
   SessionSnapshot,
@@ -91,7 +104,23 @@ const DEFAULT_MEMORY_WORKSPACE: MemoryWorkspace = {
   taskCompletionConfettiEnabled: true,
 }
 
-export class MemorySessionRepository implements SessionRepository {
+export class MemorySessionRepository
+  implements SessionRepository, InactivityRepository
+{
+  private readonly createdOn = new Map<string, string>()
+  private readonly attempts = new Map<
+    string,
+    { id: string | null; retryAt: number }
+  >()
+
+  constructor(private readonly now = getCurrentInstantMs) {
+    for (const user of this.users) this.createdOn.set(user.id, this.today())
+  }
+
+  private today() {
+    return getDateKeyInTimeZone(toIsoUtc(this.now()), 'Europe/Moscow')
+  }
+
   private users: MemoryUser[] = [
     {
       appRole: 'owner',
@@ -154,6 +183,9 @@ export class MemorySessionRepository implements SessionRepository {
           `${context.auth.claims.sub}@users.planner.local`,
       )
 
+      actor.lastSeenAt = toIsoUtc(this.now())
+      actor.inactivity = null
+      this.attempts.delete(actor.id)
       if (!this.hasAnyWorkspaceMembership(actor.id) && !context.workspaceId) {
         this.provisionPersonalWorkspace(actor.id, actor.displayName)
       }
@@ -180,6 +212,7 @@ export class MemorySessionRepository implements SessionRepository {
     session: SessionSnapshot,
     _authContext: AuthenticatedRequestContext | null,
     userId: string,
+    inactivityId?: string,
   ): Promise<{ avatarUrl: string | null }> {
     const targetUser = this.getUserById(userId)
 
@@ -207,6 +240,14 @@ export class MemorySessionRepository implements SessionRepository {
       )
     }
 
+    if (session.actorUserId !== userId) {
+      checkInactivityBeforeDelete(
+        this.inactivityState(targetUser),
+        inactivityId,
+      )
+    }
+    this.createdOn.delete(userId)
+    this.attempts.delete(userId)
     const ownedWorkspaceIds = new Set(
       this.workspaces
         .filter((workspace) => workspace.ownerUserId === userId)
@@ -691,8 +732,129 @@ export class MemorySessionRepository implements SessionRepository {
     return Promise.resolve()
   }
 
-  listAdminUsers(_session: SessionSnapshot) {
-    return Promise.resolve(this.users.map(mapAdminUserRecord))
+  listAdminUsers(session: SessionSnapshot) {
+    return Promise.resolve(
+      this.users.map((user) => ({
+        ...mapAdminUserRecord(user),
+        inactivity:
+          session.appRole === 'owner' ? this.inactivityState(user) : null,
+      })),
+    )
+  }
+
+  private inactivityState(user: MemoryUser): Inactivity | null {
+    if (
+      user.appRole === 'owner' ||
+      this.workspaces.some(
+        (w) => w.ownerUserId === user.id && w.kind === 'shared',
+      )
+    )
+      return null
+    const since = user.lastSeenAt
+      ? getDateKeyInTimeZone(user.lastSeenAt, 'Europe/Moscow')
+      : this.createdOn.get(user.id)
+    if (!since || this.today() <= addDateMonthsClamped(since, 3)) return null
+    const state = user.inactivity
+    if (!state)
+      return {
+        stage: 'queued',
+        firstSentOn: null,
+        reminderSentOn: null,
+        keepThrough: null,
+        deliveryFailed: false,
+        cycleId: null,
+      }
+    if (
+      state.stage === 'reminded' &&
+      state.keepThrough &&
+      this.today() > state.keepThrough
+    ) {
+      return { ...state, stage: 'ready' }
+    }
+    return { ...state }
+  }
+
+  cancelInactivity(
+    session: SessionSnapshot,
+    _auth: AuthenticatedRequestContext | null,
+    userId: string,
+  ) {
+    const user = this.getUserById(userId)
+    const state = user && this.inactivityState(user)
+    if (!user || !state || session.appRole !== 'owner')
+      throw inactivityChanged()
+    user.inactivity = {
+      ...state,
+      cycleId: state.cycleId ?? generateUuidV7(),
+      stage: 'cancelled',
+      deliveryFailed: false,
+    }
+    this.attempts.delete(userId)
+    return Promise.resolve()
+  }
+
+  claimInactivityNotice(): Promise<InactivityNotice | null> {
+    const today = this.today()
+    const due = this.users
+      .map((user) => ({ user, state: this.inactivityState(user) }))
+      .filter(
+        ({ user, state }) =>
+          (this.attempts.get(user.id)?.retryAt ?? 0) <= this.now() &&
+          (state?.stage === 'queued' ||
+            (state?.stage === 'waiting' &&
+              state.keepThrough &&
+              today >= addDateDays(state.keepThrough, -7))),
+      )
+      .sort((a, b) =>
+        (a.state?.firstSentOn ?? 'z').localeCompare(
+          b.state?.firstSentOn ?? 'z',
+        ),
+      )[0]
+    if (!due?.state) return Promise.resolve(null)
+    const { user, state } = due
+    const attemptId = generateUuidV7()
+    this.attempts.set(user.id, {
+      id: attemptId,
+      retryAt: this.now() + 30 * 60_000,
+    })
+    user.inactivity = {
+      ...state,
+      cycleId: state.cycleId ?? generateUuidV7(),
+      deliveryFailed: false,
+    }
+    return Promise.resolve({
+      address: user.email,
+      attemptId,
+      firstSentOn: state.firstSentOn,
+      today,
+    })
+  }
+
+  finishInactivityNotice(attemptId: string, accepted: boolean) {
+    const user = this.users.find(
+      (user) => this.attempts.get(user.id)?.id === attemptId,
+    )
+    if (!user?.inactivity) return Promise.resolve()
+    const state = user.inactivity
+    if (accepted) {
+      this.attempts.delete(user.id)
+      const reminderSentOn = state.firstSentOn ? this.today() : null
+      const firstSentOn = state.firstSentOn ?? this.today()
+      user.inactivity = {
+        ...state,
+        stage: reminderSentOn ? 'reminded' : 'waiting',
+        firstSentOn,
+        reminderSentOn,
+        keepThrough: keepThrough(firstSentOn, reminderSentOn),
+      }
+    } else {
+      this.attempts.set(user.id, {
+        id: null,
+        retryAt: this.now() + 24 * 60 * 60_000,
+      })
+      state.deliveryFailed = true
+    }
+    return Promise.resolve()
   }
 
   updateAdminUserRole(
@@ -730,7 +892,10 @@ export class MemorySessionRepository implements SessionRepository {
     currentUser.appRole = role
     currentUser.updatedAt = new Date().toISOString()
 
-    return Promise.resolve(currentUser)
+    return Promise.resolve({
+      ...mapAdminUserRecord(currentUser),
+      inactivity: this.inactivityState(currentUser),
+    })
   }
 
   updateWorkspaceSettings(
@@ -1067,6 +1232,7 @@ export class MemorySessionRepository implements SessionRepository {
       updatedAt: new Date().toISOString(),
     }
 
+    this.createdOn.set(createdUser.id, this.today())
     this.users = [...this.users, createdUser]
 
     return createdUser
@@ -1098,6 +1264,7 @@ export class MemorySessionRepository implements SessionRepository {
       updatedAt: new Date().toISOString(),
     }
 
+    this.createdOn.set(createdUser.id, this.today())
     this.users = [...this.users, createdUser]
 
     return createdUser

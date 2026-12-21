@@ -93,6 +93,7 @@ import {
   SelfCareRemindersPoller,
   SelfCareRemindersService,
 } from './modules/self-care-reminders/index.js'
+import { InactivityPoller } from './modules/session/inactivity.poller.js'
 import {
   LocalProfileAvatarStorage,
   MemorySessionRepository,
@@ -231,6 +232,7 @@ export function createApiKernel(
     sessionRepository,
     profileAvatarStorage,
     emailVerificationService,
+    config.inactivityEmailsEnabled,
   )
   const emojiSetService = new EmojiSetService(
     emojiSetRepository,
@@ -302,6 +304,19 @@ export function createApiKernel(
     taskService,
     ...(userBackupService ? { userBackupService } : {}),
   })
+
+  if (
+    config.inactivityEmailsEnabled &&
+    authEmailSender instanceof SmtpAuthEmailSender
+  ) {
+    const inactivityPoller = new InactivityPoller(
+      sessionRepository,
+      authEmailSender,
+      app.log,
+    )
+    inactivityPoller.start()
+    backgroundJobs.push(inactivityPoller)
+  }
 
   if (
     database &&

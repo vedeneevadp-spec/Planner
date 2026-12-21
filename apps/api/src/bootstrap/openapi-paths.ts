@@ -5,6 +5,7 @@ import { authorizationQuerySchema } from '../modules/auth/oauth.routes.js'
 import { dailyPlanQuerySchema } from '../modules/daily-plans/daily-plan.routes.js'
 import { weeklyStatsQuerySchema } from '../modules/life-spheres/life-sphere.routes.js'
 import { ritualStepDraftDeleteQuerySchema } from '../modules/self-care/self-care.routes.js'
+import { adminUserDeleteQuerySchema } from '../modules/session/session.routes.js'
 import {
   datePathParameter,
   emojiSetIdParameter,
@@ -316,16 +317,38 @@ export function createPaths(): OpenAPIV3.PathsObject {
         tags: ['session'],
       },
     },
-    '/api/v1/admin/users/{userId}': {
-      delete: {
-        operationId: 'deleteAdminUserAccount',
+    '/api/v1/admin/users/{userId}/inactivity/cancel': {
+      post: {
+        operationId: 'cancelInactivity',
         parameters: [
           userIdParameter(),
           parameter('requiredWorkspaceIdHeader'),
           parameter('actorUserIdHeader'),
         ],
         responses: {
+          204: emptyResponse('Inactivity notices cancelled for this period.'),
+          400: errorResponse(),
+          401: errorResponse(),
+          403: errorResponse(),
+          409: errorResponse(),
+        },
+        security: [{ bearerAuth: [] }],
+        summary: 'Cancel the current inactivity review',
+        tags: ['session'],
+      },
+    },
+    '/api/v1/admin/users/{userId}': {
+      delete: {
+        operationId: 'deleteAdminUserAccount',
+        parameters: [
+          ...contractQueryParameters(adminUserDeleteQuerySchema),
+          userIdParameter(),
+          parameter('requiredWorkspaceIdHeader'),
+          parameter('actorUserIdHeader'),
+        ],
+        responses: {
           204: emptyResponse('Application user account deleted.'),
+          409: errorResponse(),
           400: errorResponse(),
           401: errorResponse(),
           403: errorResponse(),

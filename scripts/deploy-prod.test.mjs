@@ -506,6 +506,8 @@ test('builds and migrates before the atomic switch, with post-switch rollback', 
 
 test('repairs internal table and backup function grant drift', async () => {
   assert.deepEqual(internalAppTables, [
+    'account_inactivity',
+    'account_visits',
     'cleaning_operations',
     'device_sessions',
     'rate_limit_buckets',

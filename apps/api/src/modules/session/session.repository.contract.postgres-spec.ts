@@ -781,3 +781,219 @@ async function cleanupUsers(userIds: string[]): Promise<void> {
     [userIds],
   )
 }
+
+void test('inactivity delivery under runtime RLS only advances after two accepted emails', async () => {
+  const client = await connection.pool.connect()
+  const id = randomUUID()
+  const address = `inactivity-${id}@example.test`
+  const claim = async () => {
+    await client.query('set local role authenticated')
+    const result = await client.query<{
+      address: string
+      attempt_id: string
+      first_sent_on: string | null
+    }>('select * from app.claim_inactivity_notice()')
+    await client.query('reset role')
+    return result.rows[0]
+  }
+  const state = async () =>
+    (
+      await client.query<{
+        stage: string
+        due: boolean
+        failed: boolean
+        first_sent_on: string | null
+        days: number
+      }>(
+        `select *, keep_through - (now() at time zone 'Europe/Moscow')::date as days
+       from app.inactivity_state($1)`,
+        [id],
+      )
+    ).rows[0]
+
+  try {
+    await client.query('begin')
+    await client.query(
+      `insert into app.users(id, email, display_name, created_at)
+      values ($1,$2,'Dormant account','1900-01-01')`,
+      [id, address],
+    )
+    assert.equal((await state())?.stage, 'queued')
+    const first = await claim()
+    assert.equal(first?.address, address)
+    assert.equal(first.first_sent_on, null)
+    assert.equal((await state())?.due, false)
+    await client.query('select app.finish_inactivity_notice($1, false)', [
+      first.attempt_id,
+    ])
+    assert.equal((await state())?.first_sent_on, null)
+    assert.equal((await state())?.failed, true)
+    assert.equal((await state())?.due, false)
+    await client.query(
+      'update app.account_inactivity set retry_at = now() where user_id = $1',
+      [id],
+    )
+    const retry = await claim()
+    assert.equal(retry?.address, address)
+    await client.query('select app.finish_inactivity_notice($1, true)', [
+      first.attempt_id,
+    ])
+    assert.equal((await state())?.first_sent_on, null)
+    await client.query('set local role authenticated')
+    await client.query('select app.finish_inactivity_notice($1, true)', [
+      retry.attempt_id,
+    ])
+    await client.query('reset role')
+    assert.equal((await state())?.stage, 'waiting')
+    assert.equal((await state())?.due, false)
+    assert.ok((await state())!.days >= 28)
+    await client.query(
+      'update app.account_inactivity set first_sent_on = first_sent_on - 45 where user_id = $1',
+      [id],
+    )
+    assert.equal((await state())?.stage, 'waiting')
+    assert.equal((await state())?.due, true)
+    const second = await claim()
+    assert.equal(second?.address, address)
+    assert.ok(second.first_sent_on)
+    await client.query('select app.finish_inactivity_notice($1, true)', [
+      second.attempt_id,
+    ])
+    assert.equal((await state())?.stage, 'reminded')
+    assert.equal((await state())?.days, 7)
+    await client.query(
+      'update app.account_inactivity set reminder_sent_on = reminder_sent_on - 7 where user_id = $1',
+      [id],
+    )
+    assert.equal((await state())?.stage, 'reminded')
+    await client.query(
+      'update app.account_inactivity set reminder_sent_on = reminder_sent_on - 1 where user_id = $1',
+      [id],
+    )
+    assert.equal((await state())?.stage, 'ready')
+    assert.equal((await state())?.due, false)
+
+    await client.query('set local role authenticated')
+    await client.query("select set_config('request.jwt.claims', $1, true)", [
+      JSON.stringify({ sub: id }),
+    ])
+    const privateState = await client.query(
+      'select app.admin_inactivity($1) as status, app.cancel_inactivity($1) as cancelled',
+      [id],
+    )
+    assert.deepEqual(privateState.rows[0], { status: null, cancelled: false })
+    await assert.rejects(
+      client.query('select * from app.claim_inactivity_notice()'),
+      { code: '42501' },
+    )
+  } finally {
+    await client.query('rollback')
+    client.release()
+  }
+})
+
+void test('owner review excludes shared owners, honours cancellations and invalidates stale confirmations on activity', async () => {
+  const repository = new PostgresSessionRepository(connection.db)
+  const owner = await resolveOwnerUser()
+  const session = await repository.resolve({
+    actorUserId: owner.id,
+    auth: null,
+    workspaceId: undefined,
+  })
+  const auth = createSessionAuthContext({
+    userId: owner.id,
+    email: owner.email,
+  })
+  const id = randomUUID()
+  const email = `inactivity-guard-${id}@example.test`
+  const read = async () =>
+    (await repository.listAdminUsers(session, auth)).find(
+      (user) => user.id === id,
+    )?.inactivity
+  try {
+    await seedUserSession({ userId: id, email, appRole: 'user' })
+    const workspaceId = await resolvePersonalWorkspaceId(id)
+    await connection.pool.query(
+      `update app.users set created_at = now() - interval '8 months' where id = $1`,
+      [id],
+    )
+    assert.equal((await read())?.stage, 'queued')
+    await connection.pool.query(
+      `update app.workspaces set kind = 'shared' where id = $1`,
+      [workspaceId],
+    )
+    assert.equal(await read(), null)
+    await connection.pool.query(
+      `update app.workspaces set kind = 'personal' where id = $1`,
+      [workspaceId],
+    )
+    await repository.cancelInactivity(session, auth, id)
+    assert.equal((await read())?.stage, 'cancelled')
+    await connection.pool.query(
+      `update app.account_inactivity set cancelled_at = null,
+        first_sent_on = current_date - 50, reminder_sent_on = current_date - 15
+        where user_id = $1`,
+      [id],
+    )
+    const ready = await read()
+    assert.equal(ready?.stage, 'ready')
+    assert.ok(ready.cycleId)
+    await assert.rejects(repository.deleteUserAccount(session, auth, id), {
+      code: 'inactivity_changed',
+    })
+    await connection.pool.query(
+      `insert into app.mcp_oauth_tokens(user_id,access_token_hash,expires_at,last_used_at)
+      values($1,$2,now()+interval '1 hour',now())`,
+      [id, randomUUID()],
+    )
+    assert.equal(await read(), null)
+    await assert.rejects(
+      repository.deleteUserAccount(session, auth, id, ready.cycleId),
+      { code: 'inactivity_changed' },
+    )
+    await connection.pool.query(
+      'delete from app.mcp_oauth_tokens where user_id = $1',
+      [id],
+    )
+    await connection.pool.query(
+      `insert into app.api_keys(id,user_id,workspace_id,name,prefix,token_hash,scopes,expires_at,last_used_at)
+      values($1,$2,$3,'test','test',$4,array['tasks:read'],now()+interval '1 hour',now())`,
+      [
+        randomUUID(),
+        id,
+        workspaceId,
+        (randomUUID() + randomUUID()).replaceAll('-', ''),
+      ],
+    )
+    assert.equal(await read(), null)
+    await connection.pool.query('delete from app.api_keys where user_id = $1', [
+      id,
+    ])
+    await repository.resolve({
+      actorUserId: undefined,
+      auth: createSessionAuthContext({ userId: id, email }),
+      workspaceId: workspaceId,
+    })
+    assert.equal(await read(), null)
+    await assert.rejects(
+      repository.deleteUserAccount(session, auth, id, ready.cycleId),
+      { code: 'inactivity_changed' },
+    )
+    await connection.pool.query(
+      'delete from app.account_visits where user_id = $1',
+      [id],
+    )
+    await connection.pool.query(
+      `insert into app.auth_refresh_tokens(user_id,token_hash,session_id,expires_at)
+      values($1,$2,$3,now()+interval '1 hour')`,
+      [id, randomUUID(), randomUUID()],
+    )
+    assert.equal(await read(), null)
+    await assert.rejects(
+      repository.deleteUserAccount(session, auth, id, ready.cycleId),
+      { code: 'inactivity_changed' },
+    )
+  } finally {
+    await cleanupUsers(owner.seeded ? [id, owner.id] : [id])
+  }
+})

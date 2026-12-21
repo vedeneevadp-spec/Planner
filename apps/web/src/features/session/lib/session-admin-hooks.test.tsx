@@ -56,6 +56,7 @@ vi.mock('./useSessionAuth', () => ({
 
 import {
   useAdminUsers,
+  useCancelInactivity,
   useDeleteAdminUserAccount,
   useUpdateAdminUserRole,
 } from './useAdminUsers'
@@ -177,6 +178,50 @@ describe('session admin hooks', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ['admin-users', 'workspace-1'],
     })
+  })
+
+  it('passes the reviewed inactivity cycle and refreshes the list on a stale confirmation', async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { code: 'inactivity_changed', message: 'Статус изменился.' },
+        }),
+        { status: 409, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    const { queryClient, wrapper } = createQueryWrapperWithClient()
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+    const { result } = renderHook(() => useDeleteAdminUserAccount(), {
+      wrapper,
+    })
+    const inactivityId = 'c16a1846-7788-470c-a427-fcc2facd1b51'
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({ userId: 'user-2', inactivityId }),
+      ).rejects.toMatchObject({ code: 'inactivity_changed' })
+    })
+    expect(getRequestUrl(fetchMock.mock.calls[0]![0])).toBe(
+      `https://api.chaotika.test/api/v1/admin/users/user-2?inactivityId=${inactivityId}`,
+    )
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: ['admin-users', 'workspace-1'],
+    })
+  })
+
+  it('keeps an account by cancelling only its current inactivity review', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+    const { result } = renderHook(() => useCancelInactivity(), {
+      wrapper: createQueryWrapper(),
+    })
+    await act(() => result.current.mutateAsync('user-2'))
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(getRequestUrl(url)).toBe(
+      'https://api.chaotika.test/api/v1/admin/users/user-2/inactivity/cancel',
+    )
+    expect(init?.method).toBe('POST')
+    expect(new Headers(init?.headers).get('authorization')).toBe(
+      'Bearer access-token',
+    )
   })
 
   it('optimistically updates user preferences and stores the server result', async () => {

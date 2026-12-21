@@ -45,7 +45,11 @@ export interface AdminUsersApiClientConfig {
 }
 
 export interface AdminUsersApiClient {
-  deleteAdminUserAccount: (userId: string) => Promise<void>
+  cancelInactivity: (userId: string) => Promise<void>
+  deleteAdminUserAccount: (
+    userId: string,
+    inactivityId?: string,
+  ) => Promise<void>
   listAdminUsers: (signal?: RequestSignal) => Promise<AdminUserListResponse>
   updateAdminUserRole: (
     userId: string,
@@ -64,11 +68,20 @@ export function createAdminUsersApiClient(
   )
 
   return {
-    async deleteAdminUserAccount(userId) {
+    async cancelInactivity(userId) {
+      await request({
+        actorHeader: 'always',
+        fallbackErrorMessage: 'Не удалось отменить рассылку для аккаунта.',
+        method: 'POST',
+        path: `/api/v1/admin/users/${encodeURIComponent(userId)}/inactivity/cancel`,
+      })
+    },
+    async deleteAdminUserAccount(userId, inactivityId) {
       await request({
         actorHeader: 'always',
         fallbackErrorMessage: 'Не удалось удалить аккаунт пользователя.',
         method: 'DELETE',
+        query: { inactivityId },
         path: `/api/v1/admin/users/${encodeURIComponent(userId)}`,
       })
     },

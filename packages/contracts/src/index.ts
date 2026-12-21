@@ -651,6 +651,7 @@ export {
   formatDateOnlyForLocale,
   formatForUser,
   formatTimeInTimeZone,
+  getCurrentInstantMs,
   getDateDayOfMonth,
   getDateDistance,
   getDateKeyInTimeZone,

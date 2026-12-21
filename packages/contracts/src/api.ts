@@ -210,7 +210,17 @@ export const sessionResponseSchema = z.object({
   workspaces: z.array(sessionWorkspaceMembershipSchema),
 })
 
+const accountInactivitySchema = z.object({
+  stage: z.enum(['queued', 'waiting', 'reminded', 'ready', 'cancelled']),
+  cycleId: z.uuid().nullable(),
+  firstSentOn: z.iso.date().nullable(),
+  reminderSentOn: z.iso.date().nullable(),
+  keepThrough: z.iso.date().nullable(),
+  deliveryFailed: z.boolean(),
+})
+
 export const adminUserRecordSchema = z.object({
+  inactivity: accountInactivitySchema.nullable().optional(),
   displayName: z.string(),
   email: z.string(),
   id: z.string(),
@@ -221,6 +231,7 @@ export const adminUserRecordSchema = z.object({
 })
 
 export const adminUserListResponseSchema = z.object({
+  inactivityEmailsEnabled: z.boolean().optional(),
   users: z.array(adminUserRecordSchema),
 })
 

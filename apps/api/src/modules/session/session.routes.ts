@@ -54,6 +54,10 @@ const requiredSessionLegacyHeadersSchema =
     'x-actor-user-id': z.string().min(1),
   })
 
+export const adminUserDeleteQuerySchema = z.object({
+  inactivityId: z.uuid().optional(),
+})
+
 const userParamsSchema = z.object({
   userId: z.string().min(1),
 })
@@ -203,7 +207,10 @@ export function registerSessionRoutes(
     const context = resolveRequiredSessionContext(request)
     const users = await service.listAdminUsers(context)
 
-    return adminUserListResponseSchema.parse({ users })
+    return adminUserListResponseSchema.parse({
+      users,
+      inactivityEmailsEnabled: service.inactivityEmailsEnabled,
+    })
   })
 
   app.patch('/api/v1/admin/users/:userId/role', async (request) => {
@@ -227,6 +234,20 @@ export function registerSessionRoutes(
     return adminUserRecordSchema.parse(user)
   })
 
+  app.post(
+    '/api/v1/admin/users/:userId/inactivity/cancel',
+    async (request, reply) => {
+      const context = resolveRequiredSessionContext(request)
+      const { userId } = parseOrThrow(
+        userParamsSchema,
+        request.params,
+        'invalid_params',
+      )
+      await service.cancelInactivity(context, userId)
+      return reply.code(204).send()
+    },
+  )
+
   app.delete('/api/v1/admin/users/:userId', async (request, reply) => {
     const context = resolveRequiredSessionContext(request)
     const params = parseOrThrow(
@@ -235,7 +256,16 @@ export function registerSessionRoutes(
       'invalid_params',
     )
 
-    await service.deleteAdminUserAccount(context, params.userId)
+    const query = parseOrThrow(
+      adminUserDeleteQuerySchema,
+      request.query,
+      'invalid_query',
+    )
+    await service.deleteAdminUserAccount(
+      context,
+      params.userId,
+      query.inactivityId,
+    )
 
     return reply.code(204).send()
   })

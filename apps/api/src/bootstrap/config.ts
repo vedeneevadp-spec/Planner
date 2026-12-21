@@ -58,6 +58,7 @@ export interface ApiConfig {
   googleAuthClientId: string | null
   host: string
   iconAssetDirectory: string
+  inactivityEmailsEnabled: boolean
   jwtAuth: JwtAuthRuntimeConfig | null
   mcpHaotika: McpHaotikaRuntimeConfig
   plannerAuth: PlannerAuthRuntimeConfig | null
@@ -577,6 +578,19 @@ export function createApiConfig(
     userBackupRestoreHelper,
   })
   validateAuthModeForEnvironment(appEnv, authMode)
+  const plannerAuth = createPlannerAuthConfig(env, jwtAuth)
+  const inactivityEmailsEnabled =
+    appEnv !== 'test' && env.API_INACTIVITY_EMAILS_ENABLED?.trim() === 'true'
+  if (
+    inactivityEmailsEnabled &&
+    (!plannerAuth?.smtp ||
+      !URL.canParse(plannerAuth.publicAppUrl) ||
+      new URL(plannerAuth.publicAppUrl).protocol !== 'https:')
+  ) {
+    throw new Error(
+      'API_INACTIVITY_EMAILS_ENABLED requires SMTP and an HTTPS AUTH_PUBLIC_APP_URL.',
+    )
+  }
 
   return {
     aliceCommandLlm: createAliceCommandLlmConfig(env),
@@ -588,9 +602,10 @@ export function createApiConfig(
     googleAuthClientId: parseGoogleAuthClientId(env.AUTH_GOOGLE_CLIENT_ID),
     host: env.API_HOST ?? '0.0.0.0',
     iconAssetDirectory: env.API_ICON_ASSET_DIR ?? 'tmp/icon-assets',
+    inactivityEmailsEnabled,
     jwtAuth,
     mcpHaotika: createMcpHaotikaConfig(env),
-    plannerAuth: createPlannerAuthConfig(env, jwtAuth),
+    plannerAuth,
     port: parsePort(env.API_PORT ?? env.PORT),
     storageDriver: parseStorageDriver(env.API_STORAGE_DRIVER, appEnv),
     taskRemindersRuntime: parseTaskRemindersRuntime(

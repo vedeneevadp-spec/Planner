@@ -91,6 +91,60 @@ void test(
   },
 )
 
+void test('sends both branded inactivity emails with an inclusive deadline and a text fallback', async (context) => {
+  const smtp = await startSmtpServer()
+  context.after(smtp.close)
+  const sender = new SmtpAuthEmailSender(createConfig(smtp.port))
+  for (const reminder of [false, true]) {
+    await sender.sendInactivityEmail({
+      email: 'recipient@example.test',
+      reminder,
+      keepThrough: '2027-01-31',
+    })
+  }
+  assert.equal(smtp.messages.length, 2)
+  for (const format of ['plain', 'html'] as const) {
+    const first = readMimePart(smtp.messages[0]!, format)
+    const second = readMimePart(smtp.messages[1]!, format)
+    assert.match(first, /больше трёх месяцев/)
+    assert.match(first, /есть месяц, чтобы вернуться/)
+    assert.match(second, /ещё неделя, чтобы вернуться/)
+    for (const body of [first, second]) {
+      if (format === 'html') {
+        assert.match(
+          body,
+          /src="https:\/\/planner\.example\.test\/icons\/icon-192\.png"/,
+        )
+        assert.match(body, />Chaotika<\/td>/)
+        assert.match(
+          body.replaceAll('&nbsp;', ' '),
+          /<strong>до конца дня 31 января 2027[^<]*<\/strong>/,
+        )
+        assert.match(body, />ЯНВ<\/td>/)
+        assert.match(body, />31<\/td>/)
+        assert.match(
+          body,
+          /<a href="https:\/\/planner\.example\.test" style="[^"]*background-color:#214e42[^"]*">Открыть Хаотику<\/a>/,
+        )
+        assert.match(body, /href="mailto:support@chaotika\.ru"/)
+        assert.match(
+          body,
+          /href="https:\/\/planner\.example\.test\/delete-account\.html"/,
+        )
+      } else {
+        assert.match(body, /до конца дня 31 января 2027/)
+        assert.match(body, /Открыть Хаотику: https:\/\/planner\.example\.test/)
+        assert.doesNotMatch(body, /<(?:a|table|img)\b/)
+      }
+      assert.match(body, /по московскому времени/)
+      assert.match(body, /дождитесь синхронизации/)
+      assert.match(body, /можем удалить аккаунт и ваши личные данные/)
+      assert.doesNotMatch(body, /администратор|вручную|автоматически/iu)
+      assert.match(body, /support@chaotika\.ru/)
+    }
+  }
+})
+
 async function startSmtpServer(rejectRecipient = false) {
   const commands: string[] = []
   const messages: string[] = []
@@ -178,11 +232,12 @@ function readMimePart(message: string, type: 'plain' | 'html') {
     return Buffer.from(body.replace(/\s/g, ''), 'base64').toString('utf8')
   }
   assert.match(headers, /Content-Transfer-Encoding: quoted-printable/)
-  return body
+  const bytes = body
     .replace(/=\r\n/g, '')
     .replace(/=([\dA-F]{2})/g, (_, hex: string) =>
       String.fromCharCode(Number.parseInt(hex, 16)),
     )
+  return Buffer.from(bytes, 'latin1').toString('utf8')
 }
 
 function createConfig(port: number): PlannerAuthRuntimeConfig {

@@ -32,6 +32,7 @@ export function useAdminUsers(options: { enabled?: boolean } = {}) {
     },
     queryKey: adminUsersQueryKey(workspaceId),
     staleTime: 30_000,
+    refetchInterval: 60_000,
   })
 }
 
@@ -74,6 +75,21 @@ export function useUpdateAdminUserRole() {
   })
 }
 
+export function useCancelInactivity() {
+  const { apiConfig, workspaceId } = useSessionFeatureReadiness()
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: async (userId: string) => {
+      if (!apiConfig) throw new Error('Для отмены нужна активная сессия.')
+      await createAdminUsersApiClient(apiConfig).cancelInactivity(userId)
+    },
+    onSettled: () =>
+      queryClient.invalidateQueries({
+        queryKey: adminUsersQueryKey(workspaceId),
+      }),
+  })
+}
+
 export function useDeleteAdminUserAccount() {
   const auth = useSessionAuth()
   const sessionQuery = usePlannerSession()
@@ -81,7 +97,9 @@ export function useDeleteAdminUserAccount() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async (userId: string) => {
+    mutationFn: async (
+      input: string | { userId: string; inactivityId: string },
+    ) => {
       if (!session) {
         throw new Error('Planner session is required to delete user accounts.')
       }
@@ -94,9 +112,12 @@ export function useDeleteAdminUserAccount() {
           actorUserId: session.actorUserId,
           workspaceId: session.workspaceId,
         }),
-      ).deleteAdminUserAccount(userId)
+      ).deleteAdminUserAccount(
+        typeof input === 'string' ? input : input.userId,
+        typeof input === 'string' ? undefined : input.inactivityId,
+      )
     },
-    onSuccess: async () => {
+    onSettled: async () => {
       if (!session) {
         return
       }

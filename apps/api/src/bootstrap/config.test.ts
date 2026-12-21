@@ -17,6 +17,28 @@ const VALID_PRODUCTION_ENV = {
 } satisfies NodeJS.ProcessEnv
 
 void describe('createApiConfig', () => {
+  void it('keeps inactivity mail opt-in, with SMTP and a public HTTPS link', () => {
+    const enabled = {
+      ...VALID_PRODUCTION_ENV,
+      API_INACTIVITY_EMAILS_ENABLED: 'true',
+    }
+    assert.equal(
+      createApiConfig(VALID_PRODUCTION_ENV).inactivityEmailsEnabled,
+      false,
+    )
+    assert.throws(() => createApiConfig(enabled), /requires SMTP/)
+    const configured = {
+      ...enabled,
+      AUTH_SMTP_HOST: 'mail.example.test',
+      AUTH_PUBLIC_APP_URL: 'https://planner.example.test',
+    }
+    assert.equal(createApiConfig(configured).inactivityEmailsEnabled, true)
+    assert.equal(
+      createApiConfig({ ...configured, NODE_ENV: 'test' })
+        .inactivityEmailsEnabled,
+      false,
+    )
+  })
   void it('enables Google only with an explicit web client id', () => {
     assert.equal(createApiConfig(VALID_PRODUCTION_ENV).googleAuthClientId, null)
     assert.equal(

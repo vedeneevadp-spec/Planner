@@ -328,6 +328,38 @@ export function defineSessionRepositoryContractSuite(input: {
       }
     })
 
+    void test('rejects a stale inactivity confirmation for an active account', async () => {
+      const harness = await input.createHarness()
+      try {
+        const { repository, immutableOwnerUserId, memberSession } = harness
+        const globalOwner = await harness.resolveActorSession({
+          userId: immutableOwnerUserId,
+        })
+        await assert.rejects(
+          async () =>
+            repository.deleteUserAccount(
+              globalOwner,
+              null,
+              memberSession.actorUserId,
+              randomUUID(),
+            ),
+          { code: 'inactivity_changed' },
+        )
+        const users = await repository.listAdminUsers(globalOwner)
+        assert.equal(
+          users.find((user) => user.id === memberSession.actorUserId)
+            ?.inactivity,
+          null,
+        )
+        assert.equal(
+          users.find((user) => user.id === immutableOwnerUserId)?.inactivity,
+          null,
+        )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
     void test('keeps admin user role updates consistent', async () => {
       const harness = await input.createHarness()
 
