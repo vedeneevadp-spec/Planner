@@ -154,6 +154,7 @@ vi.mock('@/features/session', () => ({
   },
   useCreateSharedWorkspace: () => mocks.createSharedWorkspace,
   usePlannerSession: () => mocks.usePlannerSession(),
+  usePlannerTimeZone: () => 'UTC',
   UserAvatar: ({ displayName }: { displayName: string }) => (
     <span>{displayName.slice(0, 2)}</span>
   ),
@@ -294,6 +295,30 @@ describe('MorePage', () => {
 
   afterEach(() => {
     cleanup()
+    vi.useRealTimers()
+  })
+
+  it('keeps seasonal visibility and motion settings separate on this device', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime('2026-12-21T11:00:00Z')
+    const view = renderMorePage()
+    const button = (name: RegExp) => screen.getByRole('button', { name })
+    fireEvent.click(button(/Анимация кота/))
+    expect(button(/Мурчание кота/)).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(button(/Мурчание кота/))
+    fireEvent.click(button(/Новогодний кот/))
+    expect(screen.queryByRole('button', { name: /Мурчание кота/ })).toBeNull()
+    view.unmount()
+    const next = renderMorePage()
+    expect(button(/Новогодний кот/)).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(button(/Новогодний кот/))
+    expect(button(/Анимация кота/)).toHaveAttribute('aria-pressed', 'false')
+    expect(button(/Мурчание кота/)).toHaveAttribute('aria-pressed', 'false')
+    next.unmount()
+    vi.setSystemTime('2027-01-11T00:00:00Z')
+    renderMorePage()
+    expect(screen.queryByRole('button', { name: /Новогодний кот/ })).toBeNull()
+    window.localStorage.removeItem('chaotika.winter-cat.v1')
   })
 
   it('retries auth before planner sync for a deferred session', () => {
