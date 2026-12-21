@@ -90,6 +90,50 @@ void test('legacy accounts get a full calendar month, two distinct notices and o
   assert.equal(await state(), undefined)
 })
 
+void test('manual deletion after the first email prevents the reminder and retries', async () => {
+  const { run, state, emails, reader, repository, owner } = await fixture()
+  await run('2026-01-31')
+  assert.equal((await state())?.stage, 'waiting')
+  await repository.deleteUserAccount(owner, null, reader.id)
+  await run('2026-02-21')
+  await run('2026-07-01')
+  assert.equal(await state(), undefined)
+  assert.deepEqual(emails, [
+    { email: reader.email, reminder: false, keepThrough: '2026-02-28' },
+  ])
+})
+
+void test('manual deletion clears a failed attempt before the next retry', async () => {
+  const { run, state, emails, reader, repository, owner } = await fixture()
+  await run('2026-01-01', true)
+  assert.equal((await state())?.deliveryFailed, true)
+  await repository.deleteUserAccount(owner, null, reader.id)
+  await run('2026-01-03')
+  assert.equal(emails.length, 0)
+  assert.equal(await state(), undefined)
+})
+
+void test('deletion between claiming the reminder and starting SMTP prevents delivery', async () => {
+  const { run, emails, reader, repository, owner } = await fixture()
+  await run('2026-01-31')
+  // The memory repository reserves the attempt synchronously. Delete before
+  // the poller resumes from awaiting the claim.
+  const reminder = run('2026-02-21')
+  await repository.deleteUserAccount(owner, null, reader.id)
+  await reminder
+  assert.equal(emails.length, 1)
+  assert.equal(emails[0]?.reminder, false)
+})
+
+void test('the owner can delete a reminded account before the deadline', async () => {
+  const { run, state, reader, repository, owner } = await fixture()
+  await run('2026-01-31')
+  await run('2026-02-21')
+  assert.equal((await state())?.stage, 'reminded')
+  await repository.deleteUserAccount(owner, null, reader.id)
+  assert.equal(await state(), undefined)
+})
+
 void test('rejected SMTP does not count and a late reminder extends the deadline', async () => {
   const { run, errors, state, emails, reader } = await fixture()
   await run('2026-01-01', true)

@@ -17,6 +17,11 @@ export interface InactivityNotice {
 
 export interface InactivityRepository {
   claimInactivityNotice(): Promise<InactivityNotice | null>
+  // Start the handoff while deletion is excluded. Never wait for SMTP under the lock.
+  withPendingInactivityNotice(
+    attemptId: string,
+    start: () => undefined,
+  ): Promise<void>
   finishInactivityNotice(attemptId: string, accepted: boolean): Promise<void>
 }
 
@@ -37,8 +42,8 @@ export function inactivityChanged() {
   )
 }
 
-// For a flagged account the confirmation must refer to the current cycle.
-// Self-service deletion is independent of this owner-only workflow.
+// The mailing schedule never blocks ordinary owner deletion. Only a
+// confirmation from a flagged row must match the current ready cycle.
 export function checkInactivityBeforeDelete(
   state: AdminUserRecord['inactivity'],
   inactivityId?: string,
@@ -47,7 +52,7 @@ export function checkInactivityBeforeDelete(
     if (state?.stage !== 'ready' || state.cycleId !== inactivityId) {
       throw inactivityChanged()
     }
-  } else if (state && state.stage !== 'cancelled') {
+  } else if (state?.stage === 'ready') {
     throw inactivityChanged()
   }
 }
