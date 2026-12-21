@@ -81,6 +81,12 @@ defineSessionRepositoryContractSuite({
         })
       },
       immutableOwnerUserId,
+      makeMemberInactive: async () => {
+        await connection.pool.query(
+          "update app.users set created_at = now() - interval '4 months' where id = $1",
+          [memberUserId],
+        )
+      },
       memberSession,
       ownerSession,
       repository,
@@ -327,7 +333,7 @@ void test('PostgresSessionRepository permanently deletes self-owned data and ano
   }
 })
 
-void test('PostgresSessionRepository lets the global owner delete another account under runtime RLS', async () => {
+void test('owner deletion under runtime RLS removes the pending reminder with the account', async () => {
   const repository = new PostgresSessionRepository(connection.db)
   const targetUserId = randomUUID()
   const targetEmail = `contract-admin-delete-${targetUserId}@example.test`
@@ -349,6 +355,29 @@ void test('PostgresSessionRepository lets the global owner delete another accoun
       workspaceId: undefined,
     })
 
+    const attempt = randomUUID()
+    await connection.pool.query(
+      `with inactive as (
+        update app.users set created_at = now() - interval '6 months'
+        where id = $1 returning id, created_at
+      )
+      insert into app.account_inactivity(user_id, activity_at, first_sent_on, attempt_id, retry_at)
+      select id, created_at, current_date - 28, $2, now() + interval '30 minutes' from inactive`,
+      [targetUserId, attempt],
+    )
+    const users = await repository.listAdminUsers(ownerSession)
+    assert.equal(
+      users.find((user) => user.id === targetUserId)?.inactivity?.stage,
+      'waiting',
+    )
+    let starts = 0
+    const start = () => {
+      starts += 1
+      return undefined
+    }
+    await repository.withPendingInactivityNotice(attempt, start)
+    assert.equal(starts, 1)
+
     await repository.deleteUserAccount(
       ownerSession,
       createSessionAuthContext({
@@ -358,12 +387,16 @@ void test('PostgresSessionRepository lets the global owner delete another accoun
       targetUserId,
     )
 
-    const result = await connection.pool.query<{ total: number }>(
-      'select count(*)::int as total from app.users where id = $1',
+    await repository.withPendingInactivityNotice(attempt, start)
+    assert.equal(starts, 1)
+    await repository.finishInactivityNotice(attempt, false)
+    const result = await connection.pool.query(
+      `select exists(select from app.users where id = $1) as account,
+              exists(select from app.account_inactivity where user_id = $1) as notice`,
       [targetUserId],
     )
 
-    assert.equal(result.rows[0]?.total, 0)
+    assert.deepEqual(result.rows[0], { account: false, notice: false })
   } finally {
     await cleanupUsers(cleanupUserIds)
   }
@@ -823,6 +856,13 @@ void test('inactivity delivery under runtime RLS only advances after two accepte
     assert.equal(first?.address, address)
     assert.equal(first.first_sent_on, null)
     assert.equal((await state())?.due, false)
+    await client.query('set local role authenticated')
+    const locked = await client.query<{ pending: boolean }>(
+      'select app.lock_inactivity_notice($1) as pending',
+      [first.attempt_id],
+    )
+    assert.equal(locked.rows[0]?.pending, true)
+    await client.query('reset role')
     await client.query('select app.finish_inactivity_notice($1, false)', [
       first.attempt_id,
     ])
@@ -882,6 +922,12 @@ void test('inactivity delivery under runtime RLS only advances after two accepte
       [id],
     )
     assert.deepEqual(privateState.rows[0], { status: null, cancelled: false })
+    await client.query('savepoint before_lock')
+    await assert.rejects(
+      client.query('select app.lock_inactivity_notice($1)', [first.attempt_id]),
+      { code: '42501' },
+    )
+    await client.query('rollback to savepoint before_lock')
     await assert.rejects(
       client.query('select * from app.claim_inactivity_notice()'),
       { code: '42501' },

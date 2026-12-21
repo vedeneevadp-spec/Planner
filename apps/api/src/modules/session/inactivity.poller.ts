@@ -1,6 +1,10 @@
 import { authEmailSchema } from '@planner/contracts'
 
-import { type InactivityRepository, keepThrough } from './account-inactivity.js'
+import {
+  type InactivityNotice,
+  type InactivityRepository,
+  keepThrough,
+} from './account-inactivity.js'
 
 export interface InactivityEmail {
   email: string
@@ -55,8 +59,19 @@ export class InactivityPoller {
   private async sendNext() {
     const notice = await this.repository.claimInactivityNotice()
     if (!notice) return
-    const { address, attemptId, firstSentOn, today } = notice
-    let accepted = false
+    let delivery: Promise<boolean> | undefined
+    await this.repository.withPendingInactivityNotice(notice.attemptId, () => {
+      delivery = this.deliver(notice)
+    })
+    if (delivery) {
+      await this.repository.finishInactivityNotice(
+        notice.attemptId,
+        await delivery,
+      )
+    }
+  }
+
+  private async deliver({ address, firstSentOn, today }: InactivityNotice) {
     try {
       await this.sender.sendInactivityEmail({
         email: authEmailSchema.parse(address),
@@ -66,12 +81,12 @@ export class InactivityPoller {
           firstSentOn ? today : null,
         ),
       })
-      accepted = true
+      return true
     } catch {
       this.logger.error(
         'Не удалось отправить письмо о неактивности. Отправка будет повторена.',
       )
+      return false
     }
-    await this.repository.finishInactivityNotice(attemptId, accepted)
   }
 }

@@ -8,7 +8,8 @@ import { MemorySessionRepository } from './session.repository.memory.js'
 
 defineSessionRepositoryContractSuite({
   async createHarness() {
-    const repository = new MemorySessionRepository()
+    let now = Date.parse('2026-01-01T12:00Z')
+    const repository = new MemorySessionRepository(() => now)
     const ownerSession = await repository.resolve({
       actorUserId: undefined,
       auth: null,
@@ -27,6 +28,10 @@ defineSessionRepositoryContractSuite({
       createAuthenticatedSession: (input) =>
         repository.resolve(createAuthenticatedSessionContext(input)),
       immutableOwnerUserId: ownerSession.actorUserId,
+      makeMemberInactive: () => {
+        now = Date.parse('2026-05-01T12:00Z')
+        return Promise.resolve()
+      },
       memberSession,
       ownerSession,
       repository,

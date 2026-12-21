@@ -14,6 +14,7 @@ export interface SessionRepositoryContractHarness {
     workspaceId?: string | undefined
   }) => Promise<SessionSnapshot>
   immutableOwnerUserId: string
+  makeMemberInactive: () => Promise<void>
   memberSession: SessionSnapshot
   ownerSession: SessionSnapshot
   repository: SessionRepository
@@ -323,6 +324,30 @@ export function defineSessionRepositoryContractSuite(input: {
           ),
           [],
         )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('allows the owner to delete a user queued for the first notice', async () => {
+      const harness = await input.createHarness()
+      try {
+        const { repository, memberSession } = harness
+        const owner = await harness.resolveActorSession({
+          userId: harness.immutableOwnerUserId,
+        })
+        const member = async () =>
+          (await repository.listAdminUsers(owner)).find(
+            (user) => user.id === memberSession.actorUserId,
+          )
+        await harness.makeMemberInactive()
+        assert.equal((await member())?.inactivity?.stage, 'queued')
+        await repository.deleteUserAccount(
+          owner,
+          null,
+          memberSession.actorUserId,
+        )
+        assert.equal(await member(), undefined)
       } finally {
         await harness.cleanup()
       }

@@ -600,23 +600,19 @@ export function AdminPage() {
                             void handleUserRoleChange(user.id, nextRole)
                           }}
                         />
-                        {(!user.inactivity ||
-                          user.inactivity.stage === 'ready' ||
-                          user.inactivity.stage === 'cancelled') && (
-                          <button
-                            aria-label={`Удалить аккаунт ${user.displayName}`}
-                            className={styles.userDeleteButton}
-                            disabled={isUpdatingUsers}
-                            type="button"
-                            onClick={() => {
-                              setUserError(null)
-                              deleteAdminUserAccount.reset()
-                              setDeletingUser(user)
-                            }}
-                          >
-                            <TrashIcon size={17} strokeWidth={2.1} />
-                          </button>
-                        )}
+                        <button
+                          aria-label={`Удалить аккаунт ${user.displayName}`}
+                          className={styles.userDeleteButton}
+                          disabled={isUpdatingUsers}
+                          type="button"
+                          onClick={() => {
+                            setUserError(null)
+                            deleteAdminUserAccount.reset()
+                            setDeletingUser(user)
+                          }}
+                        >
+                          <TrashIcon size={17} strokeWidth={2.1} />
+                        </button>
                       </>
                     )}
                   </div>
@@ -639,17 +635,19 @@ export function AdminPage() {
             </div>
           )}
 
-          <AccountDeletionDialog
-            displayName={deletingUser?.displayName ?? ''}
-            email={deletingUser?.email ?? ''}
-            errorMessage={userError}
-            isOpen={Boolean(deletingUser)}
-            isPending={deleteAdminUserAccount.isPending}
-            onCancel={() => setDeletingUser(null)}
-            onConfirm={() => {
-              void handleDeleteUserAccount()
-            }}
-          />
+          {deletingUser && (
+            <AccountDeletionDialog
+              displayName={deletingUser.displayName}
+              email={deletingUser.email}
+              errorMessage={userError}
+              isOpen
+              isPending={deleteAdminUserAccount.isPending}
+              onCancel={() => setDeletingUser(null)}
+              onConfirm={() => {
+                void handleDeleteUserAccount()
+              }}
+            />
+          )}
         </section>
       ) : null}
 

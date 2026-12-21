@@ -830,6 +830,17 @@ export class MemorySessionRepository
     })
   }
 
+  withPendingInactivityNotice(attemptId: string, start: () => undefined) {
+    const user = this.users.find(
+      (user) => this.attempts.get(user.id)?.id === attemptId,
+    )
+    if (user && (this.attempts.get(user.id)?.retryAt ?? 0) > this.now()) {
+      const state = this.inactivityState(user)
+      if (state?.stage === 'queued' || state?.stage === 'waiting') start()
+    }
+    return Promise.resolve()
+  }
+
   finishInactivityNotice(attemptId: string, accepted: boolean) {
     const user = this.users.find(
       (user) => this.attempts.get(user.id)?.id === attemptId,

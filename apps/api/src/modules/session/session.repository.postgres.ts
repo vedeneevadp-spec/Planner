@@ -121,6 +121,15 @@ export class PostgresSessionRepository
     return result.rows[0] ?? null
   }
 
+  async withPendingInactivityNotice(attemptId: string, start: () => undefined) {
+    await this.db.transaction().execute(async (trx) => {
+      const result = await sql<{ pending: boolean }>`
+        select app.lock_inactivity_notice(${attemptId}::uuid) as pending
+      `.execute(trx)
+      if (result.rows[0]?.pending) start()
+    })
+  }
+
   async finishInactivityNotice(attemptId: string, accepted: boolean) {
     await sql`select app.finish_inactivity_notice(${attemptId}::uuid, ${accepted})`.execute(
       this.db,
