@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo } from 'react'
+import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router'
 
 import { useUploadedIconAssets } from '@/features/emoji-library'
@@ -14,6 +14,10 @@ import {
   useUpdateUserPreferences,
 } from '@/features/session'
 import { useTodayTaskView } from '@/shared/lib/today-task-view'
+import {
+  getWinterGreeting,
+  useWinterCatSettings,
+} from '@/shared/lib/winter-cat'
 import { addDateDays, getTodayDate } from '@/shared/time/time.service'
 
 import type { EnergyMode } from '../lib/resource-plan'
@@ -32,6 +36,8 @@ import { TodayPageLayout } from './TodayPageLayout'
 import { TodayRoutineStatus } from './TodayRoutineStatus'
 import { TodayRoutineSummaryCards } from './TodayRoutineSummaryCards'
 import { TodayTaskSections } from './TodayTaskSections'
+import { TodayWinterCat } from './TodayWinterCat'
+import { WinterGarland } from './WinterGarland'
 
 export function PersonalTodayPage({
   emptyState,
@@ -77,6 +83,14 @@ export function PersonalTodayPage({
     enabled: selfCareDashboardEnabled,
   })
   const taskView = useTodayTaskView(searchParams)
+  const winter = useWinterCatSettings()
+  const greeting = winter.visible && getWinterGreeting(todayKey)
+  const [completion, setCompletion] = useState<{
+    taskId: string
+    day: string
+    cheerIndex: number
+  } | null>(null)
+  const todayCompletion = completion?.day === todayKey ? completion : null
   const taskCardVariant = taskView === 'list' ? 'compact' : 'card'
   const routineSummary = useTodayRoutineSummary(todayKey)
   const closedTaskPagination = useTodayClosedTaskPagination({
@@ -97,6 +111,21 @@ export function PersonalTodayPage({
       }),
     [closedTaskPagination.tasks, plannerTimeZone, todayKey, tomorrowKey],
   )
+  // The optimistic write and the refreshed task history may arrive separately.
+  const missingCompletion =
+    todayCompletion &&
+    !taskModel.doneTodayTasks.some((task) => task.id === todayCompletion.taskId)
+      ? todayCompletion
+      : null
+  useEffect(() => {
+    if (!missingCompletion) return
+    const timer = window.setTimeout(() => {
+      setCompletion((current) =>
+        current === missingCompletion ? null : current,
+      )
+    }, 8000)
+    return () => window.clearTimeout(timer)
+  }, [missingCompletion])
   const selfCareModel = useMemo(
     () =>
       buildTodaySelfCareModel({
@@ -163,7 +192,7 @@ export function PersonalTodayPage({
     }
   }
 
-  return (
+  const page = (
     <TodayPageLayout
       status={
         <TodayRoutineStatus
@@ -194,6 +223,16 @@ export function PersonalTodayPage({
         />
       }
     >
+      {greeting ? (
+        <TodayWinterCat
+          key={`${todayKey}:${todayCompletion?.taskId ?? 'hello'}`}
+          greeting={greeting}
+          animated={winter.animated}
+          purr={winter.purr}
+          doneCount={taskModel.doneTodayTasks.length}
+          cheerIndex={todayCompletion?.cheerIndex}
+        />
+      ) : null}
       <ResourcePlanWithReschedule
         energyMode={energyMode}
         isTaskDataComplete={isTaskDataComplete}
@@ -201,7 +240,6 @@ export function PersonalTodayPage({
         tasks={taskModel.resourceTasks}
         onEnergyModeChange={selectEnergyMode}
       />
-
       <TodayTaskSections
         emptyState={emptyState}
         actions={{
@@ -212,7 +250,23 @@ export function PersonalTodayPage({
           moveTaskToPersonal,
           removeTask,
           setTaskPlannedDate,
-          setTaskStatus,
+          async setTaskStatus(id, nextStatus) {
+            const saved = await setTaskStatus(id, nextStatus)
+            if (saved && greeting) {
+              if (nextStatus === 'done') {
+                setCompletion({
+                  taskId: id,
+                  day: todayKey,
+                  cheerIndex: taskModel.doneTodayTasks.length,
+                })
+              } else {
+                setCompletion((current) =>
+                  current?.taskId === id ? null : current,
+                )
+              }
+            }
+            return saved
+          },
           updateTask,
         }}
         closedTaskPagination={
@@ -262,5 +316,19 @@ export function PersonalTodayPage({
         workspace={{ kind: 'personal' }}
       />
     </TodayPageLayout>
+  )
+
+  // Keep the fixed side control outside the page's animated transform.
+  return (
+    <>
+      {greeting ? (
+        <WinterGarland
+          animated={winter.animated}
+          lit={winter.sideLights}
+          onToggle={() => winter.toggle('sideLights')}
+        />
+      ) : null}
+      {page}
+    </>
   )
 }

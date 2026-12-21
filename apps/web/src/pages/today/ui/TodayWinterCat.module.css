@@ -1,0 +1,360 @@
+.card {
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.scene {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  width: 100%;
+  min-height: 8.6rem;
+  aspect-ratio: 5 / 2;
+  max-height: 18rem;
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+  background: #092612;
+  box-shadow: var(--shadow-soft);
+  color: #fff5db;
+  text-align: left;
+}
+
+.scene:has(:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.art,
+.effects {
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 0 auto;
+  height: 100%;
+  width: auto;
+  aspect-ratio: 5 / 2;
+  max-width: none;
+  pointer-events: none;
+}
+
+.art {
+  mask-image: linear-gradient(to right, transparent, black 6%);
+}
+
+.copy {
+  display: grid;
+  justify-items: start;
+  gap: clamp(0.42rem, 2cqi, 1rem);
+  width: 48%;
+  padding: 0.75rem 0 0.75rem 5%;
+  text-shadow: 0 1px 5px #051e09;
+}
+
+.date {
+  font-size: clamp(0.68rem, 2.85cqi, 0.9rem);
+  line-height: 1.25;
+  color: #ffda95;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  text-wrap: balance;
+}
+
+.phrase {
+  font:
+    700 clamp(1.05rem, 5.85cqi, 2.35rem) / 1.09 Georgia,
+    'Times New Roman',
+    serif;
+  letter-spacing: -0.024em;
+}
+
+.action {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  border: 1px solid #ffdf9a6b;
+  border-radius: 999px;
+  padding: 0.4rem 0.72rem;
+  color: #ffe8b5;
+  background: #ffdc8917;
+  font-size: clamp(0.75rem, 3cqi, 0.94rem);
+  line-height: 1.2;
+  font-weight: 650;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+.action::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.action:is(:hover, :focus-visible) {
+  background: #ffdc8933;
+}
+
+.eyelids {
+  /* The two soft masks cover only the eyes in the 1000 × 400 artwork. */
+  position: absolute;
+  left: 61%;
+  top: 35%;
+  width: 24.8%;
+  height: 29%;
+  background: url('/today/winter-cat-eyes.webp') center / 100% 100% no-repeat;
+  mask-image:
+    radial-gradient(ellipse 21% 45% at 25.5% 52%, black 85%, transparent 100%),
+    radial-gradient(ellipse 21% 45% at 75.8% 48%, black 85%, transparent 100%);
+  --open: polygon(
+    0 0,
+    100% 0,
+    100% 100%,
+    0 100%,
+    0 100%,
+    100% 100%,
+    100% 0,
+    0 0
+  );
+  --closed: polygon(
+    0 0,
+    100% 0,
+    100% 100%,
+    0 100%,
+    0 60%,
+    100% 55%,
+    100% 55%,
+    0 60%
+  );
+  clip-path: var(--open);
+}
+
+.light {
+  position: absolute;
+  width: 2.9%;
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  --low: 0.03;
+  --high: 0.45;
+  mix-blend-mode: screen;
+}
+
+.light[data-lit='true'] {
+  --low: 0.49;
+  --high: 0.86;
+}
+
+.light::before,
+.light > span {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: #fffad6;
+  box-shadow:
+    0 0 8px 4px currentColor,
+    0 0 19px 8px currentColor;
+  filter: blur(2px);
+  opacity: 0;
+}
+
+.light::before {
+  opacity: var(--low);
+  animation-delay: inherit;
+}
+
+.sparkles > span {
+  position: absolute;
+  top: 52%;
+  left: 72%;
+  color: #ff8e7e;
+  font-size: clamp(0.8rem, 4cqi, 1.6rem);
+  text-shadow: 0 0 7px currentColor;
+  opacity: 0;
+}
+
+.sparkles > span:nth-child(odd) {
+  top: 46%;
+  left: 60%;
+  color: #ffdf91;
+  animation-delay: 80ms;
+}
+
+.sparkles > span:nth-child(3) {
+  left: 83%;
+  animation-delay: 220ms;
+}
+
+.sparkles > span:nth-child(4) {
+  left: 65%;
+  animation-delay: 320ms;
+}
+
+.sparkles > span:last-child {
+  left: 79%;
+  animation-delay: 140ms;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .card[data-animated='true'] .light::before {
+    animation-name: shimmer;
+    animation-duration: 4.4s;
+    animation-timing-function: ease-in-out;
+    animation-iteration-count: infinite;
+  }
+
+  .light > span {
+    animation-name: glow;
+    animation-duration: 630ms;
+    animation-timing-function: ease-in-out;
+    animation-iteration-count: 2;
+  }
+
+  .eyelids {
+    animation: blink 18s ease-in-out infinite;
+  }
+
+  .eyelids[data-petted='true'] {
+    animation:
+      snuggle 1.2s ease-in-out,
+      blink 18s 1.2s ease-in-out infinite;
+  }
+
+  .sparkles > span {
+    animation: floatUp 900ms ease-out;
+  }
+}
+
+@keyframes blink {
+  0%,
+  15%,
+  16.8%,
+  49%,
+  50.6%,
+  52%,
+  53.6%,
+  84%,
+  86%,
+  100% {
+    clip-path: var(--open);
+  }
+  15.6%,
+  16%,
+  49.5%,
+  50%,
+  52.5%,
+  53%,
+  84.6%,
+  85.1% {
+    clip-path: var(--closed);
+  }
+}
+
+@keyframes snuggle {
+  0%,
+  100% {
+    clip-path: var(--open);
+  }
+  12%,
+  80% {
+    clip-path: var(--closed);
+  }
+}
+
+@keyframes shimmer {
+  0%,
+  100% {
+    opacity: var(--low);
+  }
+  48% {
+    opacity: var(--high);
+  }
+}
+
+@keyframes glow {
+  45% {
+    opacity: 0.9;
+  }
+}
+
+@keyframes floatUp {
+  0% {
+    transform: translateY(0) scale(0.45);
+  }
+  24%,
+  65% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(-17cqi) scale(1.1);
+    opacity: 0;
+  }
+}
+
+@container (max-width: 345px) {
+  .art,
+  .effects {
+    right: 50%;
+    transform: translateX(50%);
+  }
+
+  .copy {
+    width: 53%;
+    padding-left: 4%;
+  }
+}
+
+@container (min-width: 740px) {
+  .art {
+    mask-image: linear-gradient(to right, transparent, black 33%);
+  }
+}
+
+@container (min-width: 850px) {
+  .scene {
+    background: #051d0d;
+  }
+
+  .scene::before,
+  .scene::after {
+    content: '';
+    position: absolute;
+    z-index: -2;
+    top: 0;
+    height: 100%;
+    background: url('/today/winter-branch.webp') left center / auto 100%
+      no-repeat;
+    pointer-events: none;
+  }
+
+  .scene::before {
+    left: 0;
+    width: 15rem;
+    mask-image: linear-gradient(to right, black 32%, transparent);
+  }
+
+  .scene::after {
+    right: 33%;
+    aspect-ratio: 5 / 2;
+    mask-image: linear-gradient(
+      to right,
+      transparent 30%,
+      black 57% 87%,
+      transparent
+    );
+  }
+
+  .art {
+    mask-image:
+      linear-gradient(to left, black 51%, transparent 61%),
+      linear-gradient(to top, black, transparent 17%),
+      linear-gradient(to right, transparent, black 4%);
+    mask-composite: add, intersect;
+  }
+
+  .phrase {
+    font-size: clamp(2.35rem, 3.4cqi, 3rem);
+  }
+}

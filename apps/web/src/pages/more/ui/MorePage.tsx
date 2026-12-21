@@ -21,6 +21,7 @@ import {
   getSessionReadinessConnectionView,
   useCreateSharedWorkspace,
   usePlannerSession,
+  usePlannerTimeZone,
   UserAvatar,
   useSessionAuth,
   WorkspaceParticipantsDialog,
@@ -41,12 +42,20 @@ import {
 import { cx } from '@/shared/lib/classnames'
 import { useColorTheme } from '@/shared/lib/theme'
 import {
+  getWinterGreeting,
+  useWinterCatSettings,
+} from '@/shared/lib/winter-cat'
+import { getTodayDate } from '@/shared/time/time.service'
+import {
   BellIcon,
   ChatIcon,
   DownloadIcon,
   EditIcon,
   GearIcon,
+  HeartIcon,
+  LightningIcon,
   MoonIcon,
+  PlayIcon,
   PlusIcon,
   SunIcon,
   UploadIcon,
@@ -719,6 +728,8 @@ export function MorePage() {
         ) : null}
       </section>
 
+      {isPersonalWorkspace ? <WinterCatControls /> : null}
+
       <p className={styles.sectionLabel}>Разделы</p>
       <section className={styles.controlList} aria-label="Разделы">
         {isProfileVisible ? (
@@ -741,6 +752,41 @@ export function MorePage() {
           />
         ) : null}
       </section>
+    </section>
+  )
+}
+
+const winterControls = [
+  ['visible', 'Новогодний кот', HeartIcon],
+  ['animated', 'Анимация кота', LightningIcon],
+  ['purr', 'Мурчание кота', PlayIcon],
+] as const
+
+function WinterCatControls() {
+  const todayKey = getTodayDate(usePlannerTimeZone())
+  const settings = useWinterCatSettings()
+  if (!getWinterGreeting(todayKey)) return null
+
+  return (
+    <section className={styles.controlList} aria-label="Новогоднее оформление">
+      {winterControls.map(([key, label, Icon]) =>
+        key === 'visible' || settings.visible ? (
+          <button
+            key={key}
+            className={styles.listAction}
+            type="button"
+            aria-pressed={settings[key]}
+            onClick={() => settings.toggle(key)}
+          >
+            <span className={styles.listIcon} aria-hidden="true">
+              <Icon size={19} />
+            </span>
+            <span>
+              {label} · {settings[key] ? 'Вкл.' : 'Выкл.'}
+            </span>
+          </button>
+        ) : null,
+      )}
     </section>
   )
 }

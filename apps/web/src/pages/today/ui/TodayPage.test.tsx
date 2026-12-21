@@ -774,6 +774,171 @@ describe('TodayPage', () => {
 
   afterEach(() => {
     cleanup()
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('lets the cat respond to petting and to a successfully completed task', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    vi.setSystemTime('2026-12-21T11:00:00Z')
+    const play = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockResolvedValue()
+    const task = createTask({
+      plannedDate: '2026-12-21',
+      title: 'Купить мандарины',
+    })
+    const rendered = renderTodayPage({ tasks: [task] })
+    const pet = screen.getByRole('button', { name: 'Погладить кота' })
+    expect(pet).toHaveAccessibleDescription(/До Нового года 11 дней/)
+    expect(play).not.toHaveBeenCalled()
+    fireEvent.click(pet)
+    expect(pet).toHaveAccessibleDescription(/Мур-р-р… Ещё разок\?/)
+    expect(play).toHaveBeenCalledTimes(1)
+    expect(mocks.setTaskStatus).not.toHaveBeenCalled()
+
+    const complete = screen.getByRole('button', { name: 'Завершить задачу' })
+    async function tryCompletion(result: boolean) {
+      const saved = Promise.resolve(result)
+      mocks.setTaskStatus.mockReturnValueOnce(saved)
+      await act(async () => {
+        fireEvent.click(complete)
+        await saved
+      })
+    }
+
+    await tryCompletion(false)
+    expect(pet).toHaveAccessibleDescription(/Мур-р-р… Ещё разок\?/)
+
+    await tryCompletion(true)
+    expect(mocks.setTaskStatus).toHaveBeenLastCalledWith(task.id, 'done')
+    plannerTasks = [
+      { ...task, status: 'done', completedAt: '2026-12-21T11:00:00.000Z' },
+    ]
+    rerenderTodayPage(rendered)
+    expect(
+      screen.getByRole('button', { name: 'Погладить кота' }),
+    ).toHaveAccessibleDescription(/Готово! Дай лапу\./)
+    // The local completion and the refreshed history can arrive separately.
+    const cheer = screen.getByRole('button', { name: 'Погладить кота' })
+    plannerTasks = []
+    rerenderTodayPage(rendered)
+    act(() => {
+      vi.advanceTimersByTime(7500)
+    })
+    expect(cheer).toBeInTheDocument()
+    expect(cheer).toHaveAccessibleDescription(/Готово! Дай лапу\./)
+    plannerTasks = [
+      { ...task, status: 'done', completedAt: '2026-12-21T11:00:00.000Z' },
+      createTask({
+        id: 'also-done',
+        status: 'done',
+        completedAt: '2026-12-21T10:00:00.000Z',
+      }),
+    ]
+    rerenderTodayPage(rendered)
+    act(() => {
+      vi.advanceTimersByTime(1500)
+    })
+    expect(cheer).toHaveAccessibleDescription(/Готово! Дай лапу\./)
+
+    plannerTasks = [task]
+    rerenderTodayPage(rendered)
+    act(() => {
+      vi.advanceTimersByTime(8100)
+    })
+    expect(
+      screen.getByRole('button', { name: 'Погладить кота' }),
+    ).toHaveAccessibleDescription(/Я нарядил ёлку\. И себя\./)
+    expect(play).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears the cheer immediately on an explicit successful undo', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime('2026-12-21T11:00:00Z')
+    const task = createTask({
+      plannedDate: '2026-12-21',
+      title: 'Выбрать ёлку',
+    })
+    const rendered = renderTodayPage({ tasks: [task] })
+    mocks.setTaskStatus.mockResolvedValue(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Завершить задачу' }))
+    const pet = () => screen.getByRole('button', { name: 'Погладить кота' })
+    await waitFor(() =>
+      expect(pet()).toHaveAccessibleDescription(/Готово! Дай лапу\./),
+    )
+    plannerTasks = [
+      { ...task, status: 'done', completedAt: '2026-12-21T11:00:00.000Z' },
+    ]
+    rerenderTodayPage(rendered)
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Действия с задачей Выбрать ёлку' }),
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Вернуть' }))
+    await waitFor(() =>
+      expect(pet()).toHaveAccessibleDescription(/Я нарядил ёлку\. И себя\./),
+    )
+    expect(mocks.setTaskStatus).toHaveBeenLastCalledWith(task.id, 'todo')
+  })
+
+  it('switches the side garland independently and remembers it after reopening Today', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime('2026-12-21T11:00:00Z')
+    window.localStorage.setItem(
+      'chaotika.winter-cat.v1',
+      JSON.stringify({ animated: false }),
+    )
+    const play = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockResolvedValue()
+    const garland = () =>
+      screen.getByRole('button', { name: 'Боковая гирлянда' })
+    const first = renderTodayPage({ tasks: [] })
+    expect(garland()).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(garland())
+    first.unmount()
+    renderTodayPage({ tasks: [] })
+    expect(garland()).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(garland())
+    expect(garland()).toHaveAttribute('aria-pressed', 'true')
+    expect(play).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Погладить кота' }))
+    expect(play).toHaveBeenCalledTimes(1)
+    expect(mocks.setTaskStatus).not.toHaveBeenCalled()
+  })
+
+  it('keeps petting silent when purring is switched off', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime('2026-12-21T11:00:00Z')
+    window.localStorage.setItem(
+      'chaotika.winter-cat.v1',
+      JSON.stringify({ purr: false }),
+    )
+    const play = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockResolvedValue()
+    renderTodayPage({ tasks: [] })
+    const pet = screen.getByRole('button', { name: 'Погладить кота' })
+    fireEvent.click(pet)
+    expect(pet).toHaveAccessibleDescription(/Мур-р-р… Ещё разок\?/)
+    expect(play).not.toHaveBeenCalled()
+  })
+
+  it('does not decorate a shared workspace or a date outside the season', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime('2026-12-31T23:59:00Z')
+    const shared = renderTodayPage({ kind: 'shared', tasks: [] })
+    expect(screen.queryByRole('button', { name: 'Погладить кота' })).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Боковая гирлянда' }),
+    ).toBeNull()
+    shared.unmount()
+    vi.setSystemTime('2027-01-11T00:00:00Z')
+    renderTodayPage({ tasks: [] })
+    expect(screen.queryByRole('button', { name: 'Погладить кота' })).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Боковая гирлянда' }),
+    ).toBeNull()
   })
 
   it.each(supplementarySources)(
