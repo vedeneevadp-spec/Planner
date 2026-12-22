@@ -12,6 +12,15 @@ const PICOMATCH_REDOS_EXCEPTION_EXPIRES_AT = '2026-12-18T00:00:00.000Z'
 const PICOMATCH_REDOS_ADVISORY =
   'https://github.com/advisories/GHSA-fc5q-39xc-vjpf'
 const PICOMATCH_REDOS_NODES = new Set(['node_modules/picomatch'])
+const PLIST_BINARY_EXCEPTION_EXPIRES_AT = '2027-01-21T00:00:00.000Z'
+const PLIST_BINARY_ADVISORY =
+  'https://github.com/advisories/GHSA-rwwr-mcmf-whxp'
+const PLIST_PARENTS = new Map([
+  ['@capacitor/cli', ['native-run', 'plist', 'xcode']],
+  ['native-run', ['plist']],
+  ['simple-plist', ['plist']],
+  ['xcode', ['simple-plist']],
+])
 const BRACE_EXPANSION_ADVISORY =
   'https://github.com/advisories/GHSA-mh99-v99m-4gvg'
 const ALLOWED_ESLINT_NODES = new Map([
@@ -88,6 +97,7 @@ export function getDevToolingAuditExceptionSummary() {
     expiresAt: ESLINT_TOOLING_EXCEPTION_EXPIRES_AT,
     legacyMinimatchExpiresAt: LEGACY_MINIMATCH_EXCEPTION_EXPIRES_AT,
     picomatchReDoSExpiresAt: PICOMATCH_REDOS_EXCEPTION_EXPIRES_AT,
+    plistBinaryExpiresAt: PLIST_BINARY_EXCEPTION_EXPIRES_AT,
   }
 }
 
@@ -137,6 +147,27 @@ export function isAllowedPicomatchReDoSToolingVulnerability(
   })
 }
 
+// GHSA-rwwr-mcmf-whxp covers parseBinary, added in plist 5.0.0.
+// The locked 3.1.0 parser handles XML only. Forcing 5.x breaks native-run:
+// XML <data> becomes Uint8Array and PairRecordData.toString() loses the XML.
+// Recheck the upstream advisory and iOS tooling before renewing this review.
+export function isAllowedPlistBinaryToolingVulnerability(
+  vulnerability,
+  audit,
+  packageLock,
+  now = new Date(),
+) {
+  return isAllowedReviewedToolingChain(vulnerability, audit, packageLock, now, {
+    advisoryUrl: PLIST_BINARY_ADVISORY,
+    expiresAt: PLIST_BINARY_EXCEPTION_EXPIRES_AT,
+    leafName: 'plist',
+    leafNodes: new Set(['node_modules/plist']),
+    leafVersion: '3.1.0',
+    severity: 'high',
+    parents: PLIST_PARENTS,
+  })
+}
+
 function isAllowedReviewedToolingChain(
   vulnerability,
   audit,
@@ -179,6 +210,19 @@ function isAllowedReviewedToolingChain(
         via[0]?.severity === review.severity
       reachesReviewedLeaf ||= reviewed
       return reviewed
+    }
+
+    if (review.parents) {
+      const expected = review.parents.get(entry.name)
+      if (
+        !expected ||
+        nodes.length !== 1 ||
+        nodes[0] !== `node_modules/${entry.name}` ||
+        via.length !== expected.length ||
+        !expected.every((name) => via.includes(name))
+      ) {
+        return false
+      }
     }
 
     return (

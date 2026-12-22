@@ -10,6 +10,7 @@ import {
   isAllowedEslintToolingVulnerability,
   isAllowedLegacyMinimatchToolingVulnerability,
   isAllowedPicomatchReDoSToolingVulnerability,
+  isAllowedPlistBinaryToolingVulnerability,
 } from './audit-dev-tooling-policy.mjs'
 
 const exceptionDate = new Date('2026-07-28T00:00:00.000Z')
@@ -118,6 +119,98 @@ void describe('dev tooling audit command', () => {
       },
     )
   }
+})
+
+void describe('plist binary parser advisory scope', () => {
+  const reviewedAt = new Date('2026-12-22T00:00:00.000Z')
+
+  function fixture() {
+    const packages = {}
+    const vulnerabilities = {}
+    function add(name, version, via) {
+      const path = `node_modules/${name}`
+      packages[path] = { dev: true, version }
+      vulnerabilities[name] = { name, severity: 'high', nodes: [path], via }
+    }
+    add('plist', '3.1.0', [
+      {
+        name: 'plist',
+        severity: 'high',
+        url: 'https://github.com/advisories/GHSA-rwwr-mcmf-whxp',
+      },
+    ])
+    add('native-run', '2.0.3', ['plist'])
+    add('simple-plist', '1.3.1', ['plist'])
+    add('xcode', '3.0.1', ['simple-plist'])
+    add('@capacitor/cli', '8.5.2', ['native-run', 'plist', 'xcode'])
+    return { vulnerabilities, packages }
+  }
+
+  function accepts(data, name = '@capacitor/cli', now = reviewedAt) {
+    return isAllowedPlistBinaryToolingVulnerability(
+      data.vulnerabilities[name],
+      { vulnerabilities: data.vulnerabilities },
+      { packages: data.packages },
+      now,
+    )
+  }
+
+  void it('accepts the XML-only plist and its reviewed dev tooling chains', () => {
+    const data = fixture()
+    for (const name of Object.keys(data.vulnerabilities)) {
+      assert.equal(accepts(data, name), true, name)
+    }
+  })
+
+  void it('rejects a runtime dependency or an unreviewed installation', () => {
+    for (const path of Object.keys(fixture().packages)) {
+      const data = fixture()
+      delete data.packages[path].dev
+      assert.equal(accepts(data), false, path)
+    }
+    const nested = fixture()
+    const path = 'node_modules/native-run/node_modules/plist'
+    nested.vulnerabilities.plist.nodes.push(path)
+    nested.packages[path] = { dev: true, version: '3.1.0' }
+    assert.equal(accepts(nested), false)
+    const other = fixture()
+    other.packages['node_modules/other'] = { dev: true, version: '1.0.0' }
+    other.vulnerabilities.other = {
+      name: 'other',
+      severity: 'high',
+      nodes: ['node_modules/other'],
+      via: ['plist'],
+    }
+    assert.equal(accepts(other, 'other'), false)
+    other.vulnerabilities.xcode.via = ['other']
+    assert.equal(accepts(other), false)
+  })
+
+  void it('fails closed on changed versions, advisory, severity or chain', () => {
+    for (const version of ['3.1.1', '5.0.0']) {
+      const data = fixture()
+      data.packages['node_modules/plist'].version = version
+      assert.equal(accepts(data), false, version)
+    }
+    const advisory = fixture()
+    advisory.vulnerabilities.plist.via[0].url += '-other'
+    assert.equal(accepts(advisory), false)
+    const extra = fixture()
+    extra.vulnerabilities.plist.via.push({ name: 'plist', severity: 'high' })
+    assert.equal(accepts(extra), false)
+    const critical = fixture()
+    critical.vulnerabilities.xcode.severity = 'critical'
+    assert.equal(accepts(critical), false)
+    const changed = fixture()
+    changed.vulnerabilities.xcode.via = ['plist']
+    assert.equal(accepts(changed), false)
+  })
+
+  void it('expires and rejects an invalid review date', () => {
+    for (const date of ['2027-01-21', 'invalid']) {
+      assert.equal(accepts(fixture(), 'plist', new Date(date)), false)
+    }
+  })
 })
 
 void describe('dev tooling audit policy', () => {
