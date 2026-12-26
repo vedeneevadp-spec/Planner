@@ -24,11 +24,11 @@ pooler без закрепления соединения не подходит 
 
 ## Каналы доставки
 
-| Канал             | Как пользователь получает обновление                                         |
-| ----------------- | ---------------------------------------------------------------------------- |
-| Web               | сразу после `npm run deploy:prod` и обновления страницы                      |
-| PWA               | через production web deploy; service worker обновляется при следующем заходе |
-| iOS / Android app | только после нового native build и публикации в App Store / Google Play      |
+| Канал             | Как пользователь получает обновление                                                         |
+| ----------------- | -------------------------------------------------------------------------------------------- |
+| Web               | сразу после `npm run deploy:prod` и обновления страницы                                      |
+| PWA               | через production web deploy; service worker обновляется при следующем заходе                 |
+| iOS / Android app | после новой сборки и публикации в выбранном канале (App Store, Google Play, RuStore или APK) |
 
 Критичный вывод: production deploy обновляет web и PWA, но не обновляет уже
 установленные store-приложения. В Capacitor сейчас нет live update-механизма,
@@ -392,19 +392,27 @@ npm run mobile:release -- --api-url=https://chaotika.ru --version=1.0.1 --build=
 - `--android-sdk=...` позволяет явно указать SDK, если он не найден
 - `--ios-developer-dir=...` позволяет явно указать полный Xcode developer dir
 
-Для RuStore есть отдельная команда под signed APK:
+Для [RuStore](./rustore-release.md) после успешного деплоя соберите отдельный
+универсальный APK без внешнего установщика. Заранее сохраните копию прямого
+arm64 APK для обновлений внутри приложения и Telegram, а также AAB Google Play,
+если он собран. Следующая сборка может перезаписать файлы Gradle.
 
 ```bash
-npm run mobile:release:rustore -- --api-url=https://chaotika.ru --version=1.0.1 --build=2
+npm run mobile:release:rustore -- --api-url=https://chaotika.ru
+npm run mobile:publish:rustore:dry-run
 ```
 
-Если в RuStore Console для приложения доступна загрузка AAB, используйте AAB:
-это уменьшает размер загрузки для пользователя, потому что магазин генерирует
-APK под конкретное устройство.
+После проверки APK и **явного подтверждения выпуска в RuStore** передайте
+значение из dry-run. Магазин опубликует обновление для всех после одобрения.
 
 ```bash
-npm run mobile:release:rustore:aab -- --api-url=https://chaotika.ru --version=1.0.1 --build=2
+npm run mobile:publish:rustore -- --confirm=<значение-из-dry-run>
+npm run mobile:publish:rustore:status -- --version-id=<versionId>
 ```
+
+Для отчёта сохраните versionId и статус. Только `ACTIVE` подтверждает
+публикацию. В случае сбоя проверьте состояние версии, прежде чем повторять
+операцию. При существующем черновике не создавайте новый.
 
 Перед первым запуском нужно настроить release signing:
 
@@ -464,11 +472,8 @@ npm run mobile:release -- --api-url=https://chaotika.ru --version=1.1.0 --build=
 7. пройти smoke-проверку на собранном release build
 8. отправить на review / rollout
 
-По текущему состоянию репозитория публикация store build не автоматизирована:
-
-- signing выполняется в Xcode / Android Studio
-- upload в App Store Connect / Google Play выполняется вручную
-- CI/CD для native release в репозитории пока нет
+Загрузка в Google Play Alpha и RuStore выполняется отдельными локальными
+командами после подтверждения выбранных каналов. CI ничего не публикует.
 
 Текущая one-command автоматизация покрывает:
 
@@ -483,7 +488,7 @@ npm run mobile:release -- --api-url=https://chaotika.ru --version=1.1.0 --build=
 
 - настройку signing certificates / provisioning profiles
 - первый запуск Xcode (`sudo xcodebuild -runFirstLaunch`)
-- upload в stores
+- загрузку в App Store Connect
 
 Это значит, что `npm run deploy:prod` и web rollout можно сделать отдельно от
 store release. Если релиз срочный, backend и web можно выкатить сразу, а native

@@ -247,4 +247,28 @@ describe('Android app updates', () => {
       screen.queryByLabelText('Обновление Хаотики'),
     ).not.toBeInTheDocument()
   })
+
+  it.each(['ruStore', 'googlePlay'])(
+    'не подключает установщик APK в магазине %s даже на Android',
+    async (channel) => {
+      vi.stubEnv('VITE_ANDROID_DISTRIBUTION', channel)
+      vi.resetModules()
+      try {
+        const { AppUpdatesProvider: StoreProvider } =
+          await import('./AppUpdatesProvider')
+        render(
+          <StoreProvider>
+            <p>Мои задачи</p>
+          </StoreProvider>,
+        )
+        expect(screen.getByText('Мои задачи')).toBeVisible()
+        expect(mocks.android).not.toHaveBeenCalled()
+        expect(mocks.getState).not.toHaveBeenCalled()
+        expect(mocks.check).not.toHaveBeenCalled()
+      } finally {
+        vi.unstubAllEnvs()
+        vi.resetModules()
+      }
+    },
+  )
 })

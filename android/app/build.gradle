@@ -1,7 +1,8 @@
 def distributionChannel = (project.findProperty('distributionChannel') ?: 'direct').toString()
-if (!(distributionChannel in ['direct', 'googlePlay'])) {
-    throw new GradleException('distributionChannel must be direct or googlePlay')
+if (!(distributionChannel in ['direct', 'googlePlay', 'ruStore'])) {
+    throw new GradleException('distributionChannel must be direct, googlePlay or ruStore')
 }
+def storeBuild = distributionChannel != 'direct'
 def signingEnvPrefix = distributionChannel == 'googlePlay' ? 'GOOGLE_PLAY_UPLOAD' : 'ANDROID'
 def releaseSigningProperties = new Properties()
 def releaseSigningPropertiesFile = rootProject.file(distributionChannel == 'googlePlay'
@@ -87,12 +88,13 @@ android {
     }
     sourceSets {
         main {
-            java.srcDir "src/${distributionChannel}/java"
-            if (distributionChannel == 'googlePlay') {
+            // Both stores deliver updates. Only Google Play uses the separate upload key.
+            java.srcDir(storeBuild ? 'src/googlePlay/java' : 'src/direct/java')
+            if (storeBuild) {
                 java.exclude '**/PlannerAppUpdate*.java'
             }
         }
-        if (distributionChannel == 'googlePlay') {
+        if (storeBuild) {
             release.manifest.srcFile 'src/googlePlay/AndroidManifest.xml'
             test.java.exclude '**/PlannerAppUpdate*.java'
             androidTest.java.exclude '**/PlannerAppUpdate*.java'

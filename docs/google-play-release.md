@@ -33,8 +33,9 @@ API, включает обычную авторизацию и проверяе�
 
 В Google Play release исключены Java-классы `PlannerAppUpdate*`, регистрация
 их Capacitor-плагина, web-модуль внешнего обновления и разрешение
-`REQUEST_INSTALL_PACKAGES`. Обычные команды APK/RuStore используют канал
-`direct` и сохраняют обновления с сервера. Разделение выполняется при сборке,
+`REQUEST_INSTALL_PACKAGES`. В [RuStore](./rustore-release.md) действуют те же
+исключения с прежней подписью Android. Прямой APK для Telegram и обновлений
+с сервера использует канал `direct`. Разделение выполняется при сборке,
 не по определению установщика на устройстве. Для ручного вызова Gradle
 необходимо синхронно собрать web с `VITE_ANDROID_DISTRIBUTION=googlePlay`
 и передать `-PdistributionChannel=googlePlay`; предпочтительнее единая команда.
@@ -42,7 +43,10 @@ API, включает обычную авторизацию и проверяе�
 Проверка артефакта входит в release-команду; отдельно:
 
 ```bash
-node --input-type=module -e "import {assertGooglePlayArtifact} from './scripts/google-play-artifact.mjs'; await assertGooglePlayArtifact('android/app/build/outputs/bundle/release/app-release.aab')"
+npm exec --offline --call 'node --input-type=module' <<'JS'
+import { assertGooglePlayArtifact } from './scripts/google-play-artifact.mjs'
+await assertGooglePlayArtifact('android/app/build/outputs/bundle/release/app-release.aab')
+JS
 ```
 
 ## Автоматическая загрузка в Alpha

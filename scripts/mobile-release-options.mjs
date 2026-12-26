@@ -90,9 +90,9 @@ export function parseArgs(args) {
 
     if (arg.startsWith('--android-channel=')) {
       const value = arg.slice('--android-channel='.length)
-      if (!['direct', 'googlePlay'].includes(value)) {
+      if (!['direct', 'googlePlay', 'ruStore'].includes(value)) {
         throw new Error(
-          'Invalid --android-channel value. Use direct or googlePlay.',
+          'Invalid --android-channel value. Use direct, googlePlay or ruStore.',
         )
       }
       options.androidChannel = value
@@ -148,6 +148,18 @@ export function parseArgs(args) {
   ) {
     throw new Error(
       'Google Play requires --build-artifacts=android --android-format=bundle --require-android-signing.',
+    )
+  }
+
+  if (
+    options.androidChannel === 'ruStore' &&
+    (options.buildArtifacts !== 'android' ||
+      !options.requireAndroidSigning ||
+      options.androidAbiFilters ||
+      !['apk', 'bundle'].includes(options.androidFormat))
+  ) {
+    throw new Error(
+      'RuStore требует подписанный APK или AAB без ограничения ABI.',
     )
   }
 
@@ -220,7 +232,7 @@ Options:
   --assets                     Regenerate native icons and splash assets before sync.
   --build-artifacts=<target>   Build none, android, ios, or all native artifacts after sync.
   --android-format=<format>    Build Android apk, bundle, or both. Default: bundle.
-  --android-channel=<channel>  direct (default) or googlePlay (signed Android AAB only).
+  --android-channel=<channel>  direct (default), googlePlay (signed AAB) or ruStore (signed APK or AAB).
   --android-abi=<abis>         Limit Android native ABIs, e.g. arm64-v8a for a physical phone APK.
   --android-sdk=<path>         Override Android SDK path used for android/local.properties.
   --android-java-home=<path>   Override Java 21 home used for Android Gradle build.

@@ -10,7 +10,7 @@ import {
 } from './mobile-release-artifacts.mjs'
 import { spawn } from 'node:child_process'
 import { constants as fsConstants } from 'node:fs'
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -22,7 +22,12 @@ import {
   replacePackageVersion,
 } from './app-version.mjs'
 import { assertAndroidFirebaseConfig } from './mobile-release-android-config.mjs'
-import { assertGooglePlayArtifact } from './google-play-artifact.mjs'
+import { assertStoreArtifact } from './google-play-artifact.mjs'
+import {
+  inspectReleaseApk,
+  readReleaseApk,
+  ruStoreApkPath,
+} from './android-release-apk.mjs'
 import { resolveMobileWebBuildEnv } from './mobile-web-build-env.mjs'
 
 const repoRoot = process.cwd()
@@ -88,6 +93,9 @@ async function main() {
     DEFAULT_API_URL
 
   ensureUrl(apiUrl)
+  if (options.androidChannel === 'ruStore' && apiUrl !== DEFAULT_API_URL) {
+    throw new Error('RuStore требует API https://chaotika.ru.')
+  }
 
   if (!options.dryRun && ['android', 'all'].includes(options.buildArtifacts)) {
     await assertAndroidFirebaseConfig({
@@ -110,6 +118,12 @@ async function main() {
     mobileWebBuild.env.VITE_AUTH_PROVIDER === 'planner'
       ? 'planner'
       : 'legacy overrides'
+  if (
+    options.androidChannel === 'ruStore' &&
+    (authMode !== 'planner' || mobileWebBuild.env.VITE_API_ACCESS_TOKEN)
+  ) {
+    throw new Error('RuStore требует обычную авторизацию Хаотики.')
+  }
 
   const version = options.version ?? process.env.MOBILE_VERSION ?? undefined
   const buildNumberInput =
@@ -355,10 +369,24 @@ async function buildAndroidArtifacts({
 
   await assertAndroidArtifactBudgets(outputs)
 
-  if (options.androidChannel === 'googlePlay') {
-    await assertGooglePlayArtifact(androidReleaseBundlePath)
+  if (options.androidChannel !== 'direct' && androidFormat === 'bundle') {
+    await assertStoreArtifact(androidReleaseBundlePath)
     console.log(
-      '[mobile-release] Google Play AAB has no external APK updater or install permission.',
+      '[mobile-release] Store AAB has no external APK updater or install permission.',
+    )
+  }
+
+  if (options.androidChannel === 'ruStore' && androidFormat === 'apk') {
+    const apk = await readReleaseApk(androidReleaseApkPath)
+    const { versionName, versionCode } = inspectReleaseApk(apk)
+    await assertStoreArtifact(androidReleaseApkPath, {
+      apkBadging: apk.badging,
+    })
+    const saved = ruStoreApkPath(versionName, versionCode)
+    await mkdir(path.dirname(saved), { recursive: true })
+    await copyFile(androidReleaseApkPath, saved)
+    console.log(
+      `[mobile-release] RuStore APK: ${saved} (SHA-256 ${apk.sha256})`,
     )
   }
 
