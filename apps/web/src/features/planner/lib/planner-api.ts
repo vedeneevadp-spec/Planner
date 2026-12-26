@@ -25,6 +25,8 @@ import {
   taskChainCloseInputSchema,
   type TaskChainDetachInput,
   taskChainDetachInputSchema,
+  type TaskChecklistUpdate,
+  taskChecklistUpdateSchema,
   type TaskCursorListFilters,
   taskCursorListFiltersSchema,
   type TaskCursorListResponse,
@@ -195,6 +197,10 @@ export interface PlannerApiClient {
   setTaskSchedule: (
     taskId: string,
     input: TaskScheduleUpdateInput,
+  ) => Promise<TaskRecord>
+  updateChecklist: (
+    taskId: string,
+    input: TaskChecklistUpdate,
   ) => Promise<TaskRecord>
   setTaskStatus: (
     taskId: string,
@@ -489,6 +495,15 @@ export function createPlannerApiClient(
         body: validatedInput,
         method: 'PATCH',
         path: `/api/v1/tasks/${encodeURIComponent(taskId)}`,
+        responseSchema: taskRecordSchema,
+        writeAccess: true,
+      })
+    },
+    async updateChecklist(taskId, input) {
+      return request({
+        body: taskChecklistUpdateSchema.parse(input),
+        method: 'PATCH',
+        path: `/api/v1/tasks/${encodeURIComponent(taskId)}/checklist`,
         responseSchema: taskRecordSchema,
         writeAccess: true,
       })

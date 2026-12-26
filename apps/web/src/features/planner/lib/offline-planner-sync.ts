@@ -1,6 +1,10 @@
 import type { LifeSphereRecord, TaskRecord } from '@planner/contracts'
 
-import { assertOfflineWorkspaceEpoch } from '@/shared/lib/api-client'
+import { isActiveTaskStatus } from '@/entities/task'
+import {
+  assertOfflineWorkspaceEpoch,
+  readWorkspaceWriteEpoch,
+} from '@/shared/lib/api-client'
 import {
   createOfflineDrainResult,
   getOfflineErrorMessage,
@@ -8,8 +12,13 @@ import {
 } from '@/shared/lib/offline-sync'
 
 import {
+  damagedChecklistFields,
+  findCompletionReturns,
+  followUp,
   getPlannerMutationDependencies,
   getPlannerMutationTargets,
+  isSavedStage,
+  lookupStage,
 } from './offline-planner-conflicts'
 import {
   completePlannerOfflineMutation,
@@ -22,6 +31,7 @@ import {
   markPlannerOfflineMutationSyncing,
   type PlannerOfflineMutationRecord,
   removeCachedTaskRecord,
+  replaceUnsentTaskMutations,
   upsertCachedLifeSphereRecord,
   upsertCachedTaskRecord,
   upsertCachedTaskRecords,
@@ -77,7 +87,7 @@ export async function drainPlannerOfflineQueue({
     callbacks.onTaskSynced = onTaskSynced
   }
 
-  const mutations = await listPlannerOfflineMutations(
+  let mutations = await listPlannerOfflineMutations(
     workspaceId,
     actorUserId,
     expectedWriteGeneration,
@@ -89,7 +99,8 @@ export async function drainPlannerOfflineQueue({
     )
   }
 
-  for (const mutation of mutations) {
+  for (let index = 0; index < mutations.length; index++) {
+    const mutation = mutations[index]!
     if (
       !isPlannerOfflineWorkspaceWriteGenerationCurrent(
         workspaceId,
@@ -97,6 +108,10 @@ export async function drainPlannerOfflineQueue({
       )
     )
       break
+    // A replacement client is created when /session advances the epoch.
+    // A drain already running with the previous client must not turn a
+    // freshly queued write into a permanent restore conflict.
+    if ((api.writeEpoch ?? '0') !== readWorkspaceWriteEpoch(workspaceId)) break
     if (mutation.status === 'conflicted') {
       block(mutation)
       continue
@@ -122,12 +137,65 @@ export async function drainPlannerOfflineQueue({
       continue
     }
     result.processed += 1
-    await markPlannerOfflineMutationSyncing(
-      mutation.id,
-      workspaceId,
-      expectedWriteGeneration,
-    )
     try {
+      assertOfflineWorkspaceEpoch(
+        mutation,
+        api.writeEpoch,
+        (message, options) => new PlannerApiError(message, options),
+      )
+      const cancelled = await cancelledCompletion(
+        api,
+        mutations,
+        index,
+        expectedWriteGeneration,
+      )
+      if (cancelled) {
+        const { server, original, remaining } = cancelled
+        if (
+          !(await replaceUnsentTaskMutations(
+            original,
+            remaining,
+            server,
+            expectedWriteGeneration,
+          ))
+        )
+          break
+        assertPlannerOfflineDrainIsCurrent(mutation, expectedWriteGeneration)
+        const removed = original.length - remaining.length
+        result.processed += removed - 1
+        result.synced += removed
+        if (!remaining.length) callbacks.onTaskSynced?.(server)
+        // Keep interleaved commands for other tasks in their original positions.
+        const replacements = new Map(remaining.map((op) => [op.id, op]))
+        const seen = new Set(original.map((op) => op.id))
+        mutations = mutations.flatMap((op) =>
+          seen.has(op.id) ? (replacements.get(op.id) ?? []) : op,
+        )
+        index--
+        continue
+      }
+      const claim = await markPlannerOfflineMutationSyncing(
+        mutation,
+        workspaceId,
+        expectedWriteGeneration,
+        completesTask(mutation)
+          ? taskSequence(mutations, index, mutation.taskId)
+          : undefined,
+      )
+      if (claim === 'changed') {
+        // A return may have been queued while a previous request was in flight.
+        // Re-read the whole ordered queue, including unrelated work and conflicts.
+        mutations = await listPlannerOfflineMutations(
+          workspaceId,
+          actorUserId,
+          expectedWriteGeneration,
+        )
+        blockedTargets.clear()
+        result.processed--
+        index = -1
+        continue
+      }
+      if (!claim) break
       await applyOfflineMutation(
         api,
         mutation,
@@ -149,13 +217,22 @@ export async function drainPlannerOfflineQueue({
         )
       )
         break
-      if (isTerminalPlannerSyncError(error)) {
+      // Первый 500 может быть кратким сбоем. После повторного 500 для
+      // этой же записи изолируем её группу до ручного повтора.
+      const repeatedServerError =
+        error instanceof PlannerApiError &&
+        error.status === 500 &&
+        mutation.status === 'failed' &&
+        mutation.lastFailureStatus === 500
+      if (repeatedServerError || isTerminalPlannerSyncError(error)) {
         await markPlannerOfflineMutationConflicted(
           mutation.id,
           {
             ...readOfflineConflictDetails(error.details),
-            code: error.code,
-            message: getErrorMessage(error),
+            code: repeatedServerError ? 'sync_server_error' : error.code,
+            message: repeatedServerError
+              ? 'Не удалось подтвердить сохранение после двух попыток. Повторите синхронизацию позже.'
+              : getErrorMessage(error),
           },
           workspaceId,
           expectedWriteGeneration,
@@ -167,6 +244,7 @@ export async function drainPlannerOfflineQueue({
       await markPlannerOfflineMutationFailed(
         mutation.id,
         getErrorMessage(error),
+        error instanceof PlannerApiError ? error.status : null,
         workspaceId,
         expectedWriteGeneration,
       )
@@ -177,18 +255,115 @@ export async function drainPlannerOfflineQueue({
   return result
 }
 
+function unsent(op: PlannerOfflineMutationRecord) {
+  // A lost response can mean a recurrence already exists. Retry with the
+  // original idempotency key in that case, including on legacy queues.
+  return (
+    op.attemptCount === 0 &&
+    (op.status === 'pending' || op.status === 'failed') &&
+    !(
+      op.type === 'task.status.update' &&
+      (op.possiblySent ?? Boolean(op.mutationId))
+    )
+  )
+}
+
+function completesTask(
+  op: PlannerOfflineMutationRecord,
+): op is Extract<
+  PlannerOfflineMutationRecord,
+  { type: 'task.status.update' | 'task.next-stage' }
+> {
+  return (
+    (op.type === 'task.status.update' && op.statusValue === 'done') ||
+    (op.type === 'task.next-stage' && op.input.completeCurrent === true)
+  )
+}
+
+function taskSequence(
+  ops: PlannerOfflineMutationRecord[],
+  index: number,
+  taskId: string,
+) {
+  return ops.slice(index).filter((op) => 'taskId' in op && op.taskId === taskId)
+}
+
+async function cancelledCompletion(
+  api: PlannerApiClient,
+  mutations: PlannerOfflineMutationRecord[],
+  index: number,
+  generation: number,
+) {
+  const first = mutations[index]!
+  if (!completesTask(first)) return null
+  const original = taskSequence(mutations, index, first.taskId)
+  const back = findCompletionReturns(original).get(first)
+  if (!back || !unsent(back) || back.writeEpoch !== first.writeEpoch)
+    return null
+  const server = await api.getTask(first.taskId)
+  assertPlannerOfflineDrainIsCurrent(first, generation)
+  if ((api.writeEpoch ?? '0') !== readWorkspaceWriteEpoch(first.workspaceId))
+    throw new PlannerOfflineDrainInvalidatedError()
+  // A failed request with a lost response may have reached the server.
+  // If the original version is still current, no write took effect. Otherwise
+  // let the normal idempotent retry distinguish our write from another device.
+  if (!unsent(first) && server.version !== first.expectedVersion) return null
+  // Do not complete a stale task even transiently. A concurrent change
+  // must be reviewed before any of the dependent actions are sent.
+  if (
+    server.id !== first.taskId ||
+    server.workspaceId !== first.workspaceId ||
+    server.deletedAt ||
+    server.version !== first.expectedVersion ||
+    !isActiveTaskStatus(server.status) ||
+    original.some(
+      (op, i) =>
+        (i > 0 && !unsent(op)) ||
+        op.writeEpoch !== first.writeEpoch ||
+        !('expectedVersion' in op) ||
+        op.expectedVersion !== first.expectedVersion + i,
+    )
+  ) {
+    throw new PlannerApiError('Версия задачи изменилась.', {
+      status: 409,
+      code: 'task_version_conflict',
+      details: {
+        expectedVersion: first.expectedVersion,
+        actualVersion: server.version,
+      },
+    })
+  }
+  const remaining: PlannerOfflineMutationRecord[] = []
+  if (first.type === 'task.next-stage')
+    remaining.push(followUp(first, server.version))
+  for (const op of original.slice(1)) {
+    if (op === back && server.status === 'todo') continue
+    const expectedVersion = server.version + remaining.length
+    if (op.type === 'task.next-stage') {
+      remaining.push({
+        ...op,
+        expectedVersion,
+        input: { ...op.input, expectedVersion },
+      })
+    } else if (op.type === 'task.update') {
+      remaining.push({
+        ...op,
+        expectedVersion,
+        input: { ...op.input, expectedVersion },
+      })
+    } else if ('expectedVersion' in op) {
+      remaining.push({ ...op, expectedVersion })
+    }
+  }
+  return { original, remaining, server }
+}
+
 async function applyOfflineMutation(
   api: PlannerApiClient,
   mutation: PlannerOfflineMutationRecord,
   callbacks: OfflineMutationCallbacks,
   expectedWriteGeneration: number,
 ): Promise<void> {
-  assertOfflineWorkspaceEpoch(
-    mutation,
-    api.writeEpoch,
-    (message, options) => new PlannerApiError(message, options),
-  )
-
   assertPlannerOfflineDrainIsCurrent(mutation, expectedWriteGeneration)
 
   if (mutation.type === 'lifeSphere.create') {
@@ -221,6 +396,13 @@ async function applyOfflineMutation(
     return
   }
 
+  if (damagedChecklistFields(mutation).length) {
+    throw new PlannerApiError(
+      'В списке есть повреждённые символы. Исправьте текст, чтобы сохранить задачу.',
+      { status: 422, code: 'invalid_checklist_text' },
+    )
+  }
+
   if (mutation.type === 'task.create') {
     const task = await api.createTask(mutation.input)
 
@@ -230,7 +412,11 @@ async function applyOfflineMutation(
   }
 
   if (mutation.type === 'task.next-stage') {
-    const result = await createNextTaskStageOrReconcile(api, mutation)
+    const result = await createNextTaskStageOrReconcile(
+      api,
+      mutation,
+      expectedWriteGeneration,
+    )
 
     await commitSyncedTaskStage(
       mutation,
@@ -253,9 +439,25 @@ async function applyOfflineMutation(
     return
   }
 
+  if (mutation.type === 'task.checklist.update') {
+    const task = await api.updateChecklist(mutation.taskId, {
+      mutationId: mutation.id,
+      expectedVersion: mutation.expectedVersion,
+      itemId: mutation.itemId,
+      checked: mutation.checked,
+    })
+    await commitSyncedTask(mutation, task, callbacks, expectedWriteGeneration)
+    return
+  }
+
   if (mutation.type === 'task.status.update') {
     const task = await api.setTaskStatus(mutation.taskId, {
+      mutationId: mutation.mutationId ?? mutation.id,
+      ...(mutation.completion ? { completion: mutation.completion } : {}),
       expectedVersion: mutation.expectedVersion,
+      ...(mutation.confirmedUncheckedIds
+        ? { confirmedUncheckedIds: mutation.confirmedUncheckedIds }
+        : {}),
       status: mutation.statusValue,
     })
 
@@ -266,6 +468,7 @@ async function applyOfflineMutation(
 
   if (mutation.type === 'task.schedule.update') {
     const task = await api.setTaskSchedule(mutation.taskId, {
+      mutationId: mutation.mutationId ?? mutation.id,
       expectedVersion: mutation.expectedVersion,
       schedule: mutation.schedule,
     })
@@ -371,10 +574,51 @@ async function commitSyncedTaskStage(
   }
 }
 
+type StageMutation = Extract<
+  PlannerOfflineMutationRecord,
+  { type: 'task.next-stage' }
+>
+
+async function readSavedStage(api: PlannerApiClient, mutation: StageMutation) {
+  const nextTask = await lookupStage(api, mutation.nextTaskId)
+  if (nextTask === 'deleted') {
+    throw new PlannerApiError(
+      'Этап уже удалён. Можно создать новый с сохранёнными изменениями.',
+      {
+        status: 409,
+        code: 'task_stage_deleted',
+      },
+    )
+  }
+  if (!nextTask) return null
+  const currentTask = await api.getTask(mutation.taskId)
+  if (!(await isSavedStage(api, mutation, currentTask, nextTask))) {
+    throw new PlannerApiError(
+      'Идентификатор этапа уже занят. Проверьте цепочку задач.',
+      {
+        status: 409,
+        code: 'task_stage_mismatch',
+      },
+    )
+  }
+  return { currentTask, nextTask }
+}
+
 async function createNextTaskStageOrReconcile(
   api: PlannerApiClient,
-  mutation: Extract<PlannerOfflineMutationRecord, { type: 'task.next-stage' }>,
+  mutation: StageMutation,
+  generation: number,
 ): Promise<{ currentTask: TaskRecord; nextTask: TaskRecord }> {
+  if (mutation.attemptCount > 0) {
+    // Мог потеряться только ответ. Не отправляем повторно уже принятый этап.
+    const saved = await readSavedStage(api, mutation)
+    if (saved) return saved
+    assertPlannerOfflineDrainIsCurrent(mutation, generation)
+    if (
+      (api.writeEpoch ?? '0') !== readWorkspaceWriteEpoch(mutation.workspaceId)
+    )
+      throw new PlannerOfflineDrainInvalidatedError()
+  }
   try {
     return await api.createNextTaskStage(mutation.taskId, {
       ...mutation.input,
@@ -382,30 +626,18 @@ async function createNextTaskStageOrReconcile(
       nextTaskId: mutation.nextTaskId,
     })
   } catch (error) {
-    if (!isTaskVersionConflictError(error)) {
+    if (!(
+      error instanceof PlannerApiError &&
+      (error.code === 'task_version_conflict' ||
+        error.code === 'task_id_conflict')
+    )) {
       throw error
     }
 
-    const [currentTask, nextTask] = await Promise.all([
-      api.getTask(mutation.taskId),
-      api.getTask(mutation.nextTaskId),
-    ]).catch(() => [null, null] as const)
-    const isAcknowledgedStage = Boolean(
-      currentTask &&
-      nextTask &&
-      nextTask.previousTaskId === currentTask.id &&
-      currentTask.chainId &&
-      nextTask.chainId === currentTask.chainId &&
-      (!mutation.input.chainId ||
-        currentTask.chainId === mutation.input.chainId) &&
-      nextTask.stageIndex === (currentTask.stageIndex ?? 1) + 1 &&
-      currentTask.version >= mutation.expectedVersion + 1,
-    )
-
-    if (currentTask && nextTask && isAcknowledgedStage) {
-      return { currentTask, nextTask }
-    }
-
+    // Вторая вкладка могла завершить запись между чтением и POST.
+    // При недоступности сервера отложим сверку до восстановления связи.
+    const saved = await readSavedStage(api, mutation)
+    if (saved) return saved
     throw error
   }
 }
@@ -462,12 +694,6 @@ function plannerMutationTouchesTask(
 
 function isMissingTaskError(error: unknown): error is PlannerApiError {
   return error instanceof PlannerApiError && error.code === 'task_not_found'
-}
-
-function isTaskVersionConflictError(error: unknown): error is PlannerApiError {
-  return (
-    error instanceof PlannerApiError && error.code === 'task_version_conflict'
-  )
 }
 
 class PlannerOfflineDrainInvalidatedError extends Error {}

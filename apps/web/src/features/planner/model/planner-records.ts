@@ -1,12 +1,15 @@
 import {
   generateUuidV7,
+  getCurrentInstantMs,
   getDisplayedTaskSchedule,
   type LifeSphereRecord,
   makeFixedZoneDateTime,
+  mergeChecklistProgress,
   type TaskNextStageInput,
   type TaskNextStageResponse,
   type TaskRecord,
   type TaskTemplateRecord,
+  toIsoUtc,
 } from '@planner/contracts'
 
 import type { NewLifeSphereInput } from '@/entities/sphere'
@@ -40,6 +43,8 @@ export function toPlannerTask(task: TaskRecord, displayTimeZone: string): Task {
     importance: task.importance,
     linkedTask: task.linkedTask ?? null,
     necessity: task.necessity,
+    ...(task.checklist ? { checklist: task.checklist } : {}),
+    version: task.version,
     note: task.note,
     plannedDate: displayedSchedule.plannedDate,
     plannedEndTime: displayedSchedule.plannedEndTime,
@@ -222,6 +227,9 @@ export function createOptimisticTaskRecord(
     importance: input.importance ?? 'not_important',
     linkedTask: null,
     necessity: input.necessity ?? 'desired',
+    ...(input.checklist?.length
+      ? { checklist: mergeChecklistProgress(input.checklist) }
+      : {}),
     note: input.note.trim(),
     plannedDate: schedule.plannedDate,
     plannedEndTime: schedule.plannedEndTime,
@@ -261,6 +269,7 @@ export function createOptimisticTaskNextStageResult(
     authorUserId?: string | null | undefined
     chainId?: string | undefined
     nextTaskId: string
+    chainTasks?: readonly TaskRecord[] | undefined
     updatedAt?: string | undefined
   },
 ): TaskNextStageResponse {
@@ -282,6 +291,9 @@ export function createOptimisticTaskNextStageResult(
   }
   const nextTask: TaskRecord = {
     ...task,
+    linkedTask: null,
+    sourceWorkspace: null,
+    checklist: undefined,
     authorDisplayName:
       options.authorDisplayName === undefined
         ? task.authorDisplayName
@@ -307,7 +319,14 @@ export function createOptimisticTaskNextStageResult(
     reminderOffsets: undefined,
     routine: null,
     schedule: null,
-    stageIndex: currentStageIndex + 1,
+    stageIndex:
+      (options.chainTasks ?? []).reduce(
+        (last, other) =>
+          !other.deletedAt && other.chainId === chainId
+            ? Math.max(last, other.stageIndex ?? 0)
+            : last,
+        currentStageIndex,
+      ) + 1,
     stageType: input.stageType ?? 'task',
     status: 'todo',
     title: input.title?.trim() || task.title,
@@ -346,6 +365,13 @@ export function createOptimisticUpdatedTaskRecord(
 
   return {
     ...task,
+    ...(input.checklist !== undefined
+      ? {
+          checklist: input.checklist.length
+            ? mergeChecklistProgress(input.checklist, task.checklist)
+            : undefined,
+        }
+      : {}),
     assigneeDisplayName: null,
     assigneeUserId: input.assigneeUserId ?? null,
     dueDate: input.dueDate,
@@ -390,11 +416,12 @@ export function createOptimisticUpdatedTaskRecord(
 export function createOptimisticTaskStatusRecord(
   task: TaskRecord,
   status: TaskStatus,
-  updatedAt = new Date().toISOString(),
+  updatedAt = toIsoUtc(getCurrentInstantMs()),
+  completedAt = updatedAt,
 ): TaskRecord {
   return {
     ...task,
-    completedAt: status === 'done' ? updatedAt : null,
+    completedAt: status === 'done' ? completedAt : null,
     status,
     updatedAt,
     version: task.version + 1,

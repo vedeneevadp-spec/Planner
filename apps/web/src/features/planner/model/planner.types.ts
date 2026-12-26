@@ -23,7 +23,11 @@ import type {
 } from '@/entities/task-template'
 import type { SessionReadiness } from '@/features/session'
 
-import type { PlannerOfflineConflictGroup } from '../lib/offline-planner-conflicts'
+import type { NativeCompletionAction } from '../lib/native-planner-widget'
+import type {
+  PlannerConflictResolution,
+  PlannerOfflineConflictGroup,
+} from '../lib/offline-planner-conflicts'
 
 export interface PlannerState {
   spheres: Sphere[]
@@ -38,7 +42,7 @@ export interface PlannerState {
   loadOfflineConflictGroups: () => Promise<PlannerOfflineConflictGroup[]>
   resolveOfflineConflict: (
     mutationId: string,
-    action: 'retry' | 'discard',
+    action: PlannerConflictResolution,
   ) => Promise<void>
   hasLifeSphereRecords: boolean
   hasLifeSphereReadError: boolean
@@ -74,6 +78,7 @@ export interface PlannerState {
     taskId: string,
     input?: {
       completeCurrent?: boolean
+      onReturnToChecklist?: () => void
       note?: string | undefined
       plannedDate?: string | null | undefined
       stageType?: TaskStageType | undefined
@@ -94,7 +99,11 @@ export interface PlannerState {
     input: LifeSphereUpdateInput,
   ) => Promise<boolean>
   removeSphere: (sphereId: string) => Promise<boolean>
-  setTaskStatus: (taskId: string, status: TaskStatus) => Promise<boolean>
+  setTaskStatus: (
+    taskId: string,
+    status: TaskStatus,
+    action?: NativeCompletionAction,
+  ) => Promise<boolean>
   setTaskPlannedDate: (
     taskId: string,
     plannedDate: string | null,
@@ -109,6 +118,7 @@ export interface PlannerState {
 
 export interface PlannerTaskActionSnackbar {
   chainCompletionTaskId?: string | undefined
+  queuedStage?: boolean
   id: string
   message: string
   undo?:

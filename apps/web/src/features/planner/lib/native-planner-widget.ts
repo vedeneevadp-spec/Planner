@@ -13,6 +13,7 @@ import {
   type NativePlannerWidgetTaskVisualTone,
   type SelfCareDashboardResponse,
   type SelfCareTodayItem,
+  type TaskNextStageInput,
 } from '@planner/contracts'
 
 import type { Sphere } from '@/entities/sphere'
@@ -263,6 +264,12 @@ export async function consumePendingNativePlannerWidgetCompletedTasks(): Promise
   const { taskIds } = await NativePlannerWidget.consumePendingCompletedTasks()
 
   return normalizePendingTaskIds(taskIds)
+}
+
+export type NativeCompletionAction = {
+  expectedVersion?: number
+  mutationId: string
+  completion: NonNullable<TaskNextStageInput['completion']>
 }
 
 export async function readPendingNativePlannerWidgetCompletedTasks(
