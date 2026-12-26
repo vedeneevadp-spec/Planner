@@ -609,6 +609,7 @@ export {
   routineTaskInputSchema,
   routineTaskSchema,
   taskChainSchema,
+  taskCompletionMomentSchema,
   taskCompletionTypeSchema,
   taskDeleteSchema,
   taskIconSchema,
@@ -633,6 +634,7 @@ export {
   taskUpdateInputSchema,
   taskUrgencySchema,
 } from './task.js'
+export * from './task-checklist.js'
 export type { NewTaskTemplateInput, TaskTemplate } from './task-template.js'
 export {
   newTaskTemplateInputSchema,

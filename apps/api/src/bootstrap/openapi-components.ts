@@ -146,6 +146,7 @@ export const openApiInputContracts = {
   TaskPersonalTransferInput: contracts.taskPersonalTransferInputSchema,
   TaskScheduleInput: contracts.taskScheduleInputSchema,
   TaskScheduleUpdateInput: contracts.taskScheduleUpdateInputSchema,
+  TaskChecklistUpdate: contracts.taskChecklistUpdateSchema,
   TaskStatusUpdateInput: contracts.taskStatusUpdateInputSchema,
   UpdateSharedWorkspaceInput: contracts.updateSharedWorkspaceInputSchema,
   UpdateUserProfileInput: contracts.updateUserProfileInputSchema,

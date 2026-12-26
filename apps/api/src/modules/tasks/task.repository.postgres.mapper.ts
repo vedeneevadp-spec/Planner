@@ -1,6 +1,7 @@
 import {
   routineTaskSchema,
   serializeDateOnly,
+  taskChecklistSchema,
   taskRecurrenceSchema,
 } from '@planner/contracts'
 
@@ -68,6 +69,7 @@ export function mapTaskRecord(
     deletedAt: serializeNullableTimestamp(task.deleted_at),
     dueDate: serializeNullableDate(task.due_on),
     id: task.id,
+    ...readTaskChecklist(task.metadata),
     icon: readTaskIcon(task.metadata),
     importance: readTaskImportance(task.metadata),
     linkedTask: readTaskLinkedTask(task.metadata),
@@ -145,6 +147,7 @@ export function mapTaskRecordFromListRow(task: TaskListRow): StoredTaskRecord {
     deletedAt: serializeNullableTimestamp(task.deleted_at),
     dueDate: serializeNullableDate(task.due_on),
     id: task.id,
+    ...readTaskChecklist(task.metadata),
     icon: readTaskIcon(task.metadata),
     importance: readTaskImportance(task.metadata),
     linkedTask: readTaskLinkedTask(task.metadata),
@@ -196,6 +199,7 @@ export function buildTaskMetadata(
   projectName: string,
   input: Pick<
     StoredTaskRecord,
+    | 'checklist'
     | 'icon'
     | 'importance'
     | 'linkedTask'
@@ -210,6 +214,10 @@ export function buildTaskMetadata(
   >,
 ): JsonObject {
   const metadata: JsonObject = {}
+
+  if (input.checklist?.length) {
+    metadata.taskChecklist = input.checklist
+  }
 
   if (projectName) {
     metadata[LEGACY_PROJECT_NAME_KEY] = projectName
@@ -273,6 +281,14 @@ export function mapTaskEventRecord(event: TaskEventRow): StoredTaskEventRecord {
     taskId: event.task_id,
     workspaceId: event.workspace_id,
   }
+}
+
+export function readTaskChecklist(
+  metadata: JsonObject,
+): Pick<StoredTaskRecord, 'checklist'> {
+  if (!metadata.taskChecklist) return {}
+  const result = taskChecklistSchema.safeParse(metadata.taskChecklist)
+  return result.success && result.data.length ? { checklist: result.data } : {}
 }
 
 function readLegacyProjectName(metadata: JsonObject): string {

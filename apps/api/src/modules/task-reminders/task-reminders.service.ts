@@ -31,6 +31,7 @@ export class TaskRemindersService {
             data: {
               path: '/today',
               taskId: reminder.taskId,
+              ...(reminder.hasUncheckedItems ? { canComplete: 'false' } : {}),
               type: 'task-reminder',
               workspaceId: reminder.workspaceId,
               workspaceEpoch: reminder.workspaceEpoch ?? '0',

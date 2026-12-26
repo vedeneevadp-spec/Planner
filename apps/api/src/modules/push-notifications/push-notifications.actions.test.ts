@@ -84,11 +84,20 @@ void test('only compatible Android task reminders use native actions; other vers
   calls.length = 0
   await service.sendNotification(recipient, {
     ...message,
+    data: { ...message.data, canComplete: 'false' },
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.message.androidDataOnly, undefined)
+  assert.equal(calls[0]?.tokens.length, 7)
+
+  calls.length = 0
+  await service.sendNotification(recipient, {
+    ...message,
     data: { type: 'self-care-reminder' },
   })
   assert.equal(calls.length, 1)
-  assert.equal(calls[0]!.message.androidDataOnly, undefined)
-  assert.equal(calls[0]!.tokens.length, 7)
+  assert.equal(calls[0].message.androidDataOnly, undefined)
+  assert.equal(calls[0].tokens.length, 7)
 })
 
 void test('one delivery group failing does not prevent the other group, and revoked tokens are removed', async () => {

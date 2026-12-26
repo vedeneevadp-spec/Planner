@@ -12,6 +12,7 @@ interface DueTaskReminderRow {
   planned_start_time: string
   remind_offset_minutes: number
   task_id: string
+  has_unchecked_items: boolean
   task_title: string
   user_id: string
   workspace_epoch: string
@@ -47,6 +48,7 @@ export class PostgresTaskReminderRepository implements TaskReminderRepository {
           to_char(reminder.planned_start_time, 'HH24:MI') as planned_start_time,
           reminder.remind_offset_minutes,
           reminder.task_id,
+          jsonb_path_exists(task.metadata, '$.taskChecklist[*].items[*] ? (@.checked == false)') as has_unchecked_items,
           task.title as task_title,
           reminder.user_id,
           reminder.workspace_id,
@@ -142,6 +144,7 @@ function mapDueTaskReminder(row: DueTaskReminderRow): DueTaskReminder {
     plannedStartTime: row.planned_start_time,
     remindOffsetMinutes: row.remind_offset_minutes,
     taskId: row.task_id,
+    ...(row.has_unchecked_items ? { hasUncheckedItems: true } : {}),
     taskTitle: row.task_title,
     userId: row.user_id,
     workspaceEpoch: row.workspace_epoch,

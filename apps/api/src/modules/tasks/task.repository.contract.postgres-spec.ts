@@ -1,5 +1,8 @@
+import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { after, before } from 'node:test'
+import { after, before, test } from 'node:test'
+
+import { sql } from 'kysely'
 
 import {
   createDatabaseConnection,
@@ -13,8 +16,12 @@ import {
   seedRepositoryContractProject,
   seedRepositoryContractWorkspace,
 } from '../../testing/repository-contract-fixtures.js'
-import { defineTaskRepositoryContractSuite } from './task.repository.contract.js'
+import {
+  createTaskInput,
+  defineTaskRepositoryContractSuite,
+} from './task.repository.contract.js'
 import { PostgresTaskRepository } from './task.repository.postgres.js'
+import { TaskService } from './task.service.js'
 
 let connection: DatabaseConnection
 
@@ -28,7 +35,7 @@ void after(async () => {
   }
 })
 
-defineTaskRepositoryContractSuite({
+const fixtures = {
   async createHarness() {
     const actorUserId = randomUUID()
     const trackedUserIds = new Set([actorUserId])
@@ -89,18 +96,130 @@ defineTaskRepositoryContractSuite({
     })
 
     return {
+      async secondMember() {
+        const userId = randomUUID()
+        trackedUserIds.add(userId)
+        const member = await seedRepositoryContractWorkspace(connection, {
+          userId,
+          workspaceId: shared.workspaceId,
+          kind: 'shared',
+          role: 'admin',
+          groupRole: 'group_admin',
+          workspaceName: shared.workspaceName,
+        })
+        // Both readers use the production RLS path, including the copy owner.
+        personalContext.auth = createRepositoryContractAuthContext({
+          email: personal.email,
+          userId: actorUserId,
+        })
+        sharedContext.auth = personalContext.auth
+        return {
+          ...sharedContext,
+          actorUserId: userId,
+          auth: createRepositoryContractAuthContext({
+            userId,
+            email: member.email,
+          }),
+          personalWorkspace: null,
+          role: 'admin' as const,
+        }
+      },
       cleanup: () =>
         cleanupRepositoryContractUsers(connection, [...trackedUserIds]),
       personalContext,
       personalWorkspace,
       projectId,
       repository: new PostgresTaskRepository(connection.db),
+      async removeOccurrenceLink(taskId: string) {
+        await connection.db
+          .updateTable('app.tasks')
+          .set({ metadata: sql`metadata - 'taskOccurrence'` })
+          .where('workspace_id', '=', personalContext.workspaceId)
+          .where('id', '=', taskId)
+          .returning('id')
+          .executeTakeFirstOrThrow()
+      },
       sharedContext,
       transferPersonalContext: personalContext,
     }
   },
   name: 'PostgresTaskRepository contract',
-})
+}
+
+defineTaskRepositoryContractSuite(fixtures)
+
+for (const mode of [
+  'newer-copy',
+  'revoked-access',
+  'deleted-newer-copy',
+  'deleted-revoked-access',
+]) {
+  void test(
+    'отложенный статус не перезаписывает личную задачу — ' + mode,
+    async () => {
+      const h = await fixtures.createHarness()
+      const { sharedContext: team, personalContext: owner, repository } = h
+      const service = new TaskService(repository)
+      try {
+        const member = await h.secondMember()
+        const root = await service.createTask(team, createTaskInput())
+        const copy = await service.copyTaskToPersonal(
+          team,
+          root.id,
+          root.version,
+        )
+        const closed = await service.setTaskStatus(
+          member,
+          root.id,
+          'done',
+          root.version,
+        )
+        const deleted = mode.startsWith('deleted-')
+        if (deleted) await service.removeTask(member, root.id, closed.version)
+        // No owner sync yet. A shared member cannot read even a known copy ID.
+        const hidden = await repository.findById(
+          { ...member, workspaceId: owner.workspaceId },
+          copy.id,
+        )
+        assert.equal(hidden, null)
+        const pending = await repository.findById(owner, copy.id)
+        assert.equal(pending?.status, 'todo')
+        const edited = mode.endsWith('newer-copy')
+        if (edited) {
+          await service.setTaskSchedule(
+            owner,
+            copy.id,
+            {
+              plannedDate: '2099-04-04',
+              plannedStartTime: null,
+              plannedEndTime: null,
+            },
+            copy.version,
+          )
+        } else {
+          await connection.pool.query(
+            'delete from app.workspace_members where workspace_id = $1 and user_id = $2',
+            [team.workspaceId, owner.actorUserId],
+          )
+        }
+        const current = await service.getTask(owner, copy.id)
+        assert.equal(current.status, 'todo')
+        assert.equal(current.plannedDate, edited ? '2099-04-04' : null)
+        // An inaccessible source and a visible tombstone have distinct meanings.
+        assert.equal(
+          current.linkedTask?.id,
+          deleted && edited ? undefined : root.id,
+        )
+        assert.equal(
+          (await service.getTask(owner, copy.id)).version,
+          current.version,
+        )
+      } finally {
+        await h.cleanup()
+      }
+    },
+  )
+}
 
 function shouldRunPoolerWriteFallbackContracts(): boolean {
   return process.env.API_DB_WRITE_FALLBACK === 'pooler'

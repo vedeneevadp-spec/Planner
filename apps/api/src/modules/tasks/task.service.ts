@@ -1,21 +1,20 @@
+import { createHash } from 'node:crypto'
+
 import {
-  addDateDays,
-  addDateMonthsClamped,
-  generateUuidV7,
-  getDateDistance,
-  getDateKeyInTimeZone,
   getDayRangeUtc,
-  getIsoWeekday as getIsoWeekdayForDateOnly,
-  getIsoWeekStartDate,
+  mergeChecklistProgress,
+  setChecklistItem,
+  type TaskChecklistUpdate,
   type TaskReadModelFilters,
+  uncheckedItems,
 } from '@planner/contracts'
 
 import { HttpError } from '../../bootstrap/http-error.js'
 import { canWriteWorkspaceContent } from '../../shared/workspace-access.js'
 import { decodeTaskCursor, encodeTaskCursor } from './task.cursor.js'
+import { TaskNotFoundError, TaskVersionConflictError } from './task.errors.js'
 import type {
   CloseTaskChainCommand,
-  CompleteRecurringTaskCommand,
   CreateTaskCommand,
   CreateTaskNextStageCommand,
   DeleteTaskCommand,
@@ -33,6 +32,7 @@ import type {
   UpdateTaskScheduleCommand,
   UpdateTaskStatusCommand,
 } from './task.model.js'
+import { buildNextRecurringOccurrence } from './task.recurrence.js'
 import type { TaskRepository } from './task.repository.js'
 import {
   getClosedTaskCursorPriority,
@@ -59,11 +59,13 @@ export class TaskService {
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  listTasks(context: TaskReadContext, filters?: TaskListFilters) {
+  async listTasks(context: TaskReadContext, filters?: TaskListFilters) {
+    await this.repository.syncLinkedCopies?.(context)
     return this.repository.listByWorkspace(context, filters)
   }
 
-  listTaskPage(context: TaskReadContext, filters?: TaskListFilters) {
+  async listTaskPage(context: TaskReadContext, filters?: TaskListFilters) {
+    await this.repository.syncLinkedCopies?.(context)
     return this.repository.listPageByWorkspace(context, filters)
   }
 
@@ -72,6 +74,7 @@ export class TaskService {
     filters: TaskCursorFilters,
   ): Promise<TaskCursorListResult> {
     const anchor = decodeTaskCursor(filters.cursor, filters)
+    await this.repository.syncLinkedCopies?.(context)
     const result = await this.repository.listCursorPageByWorkspace(context, {
       ...(anchor ? { anchor } : {}),
       ...(filters.contextFilter
@@ -134,6 +137,7 @@ export class TaskService {
     context: TaskReadContext,
     filters: TaskReadModelFilters,
   ) {
+    await this.repository.syncLinkedCopies?.(context)
     // Read the event watermark first. Any mutation committed after this point
     // keeps a larger event id and will be replayed by incremental sync even if
     // it races one of the bounded snapshot queries below.
@@ -248,20 +252,30 @@ export class TaskService {
   }
 
   async getTask(context: TaskReadContext, taskId: string) {
+    await this.repository.syncLinkedCopies?.(context)
     const task = await this.repository.findById(context, taskId)
 
     if (!task) {
+      // После отвязки ссылка на предыдущий этап исчезает, но удалённая
+      // запись по-прежнему занимает ID. Сохраняем прежний ответ для цепочек.
+      const deleted = await this.repository.getDeletedTaskKind(context, taskId)
       throw new HttpError(
         404,
         'task_not_found',
         `Task "${taskId}" was not found.`,
+        deleted === 'stage'
+          ? { deletedStage: true }
+          : deleted === 'task'
+            ? { deletedTask: true }
+            : undefined,
       )
     }
 
     return task
   }
 
-  listTaskEvents(context: TaskReadContext, filters?: TaskEventFilters) {
+  async listTaskEvents(context: TaskReadContext, filters?: TaskEventFilters) {
+    await this.repository.syncLinkedCopies?.(context)
     return this.repository.listEventsByWorkspace(context, filters)
   }
 
@@ -278,7 +292,15 @@ export class TaskService {
 
     assertCanUseTaskReminder(context, reminderOffsets, resolvedInput)
 
-    return this.repository.create({ context, input: resolvedInput })
+    return this.repository.create({
+      context,
+      input: resolvedInput.checklist
+        ? {
+            ...resolvedInput,
+            checklist: mergeChecklistProgress(resolvedInput.checklist),
+          }
+        : resolvedInput,
+    })
   }
 
   copyTaskToPersonal(
@@ -341,6 +363,67 @@ export class TaskService {
     })
   }
 
+  // The offline queue can write before the first read of the owner's workspace.
+  // Refresh linked series before validating any write that could invalidate
+  // their pending history. Standalone schedule edits retain local precedence.
+  private async taskForWrite(
+    context: TaskWriteContext,
+    taskId: string,
+    changesStatus = false,
+  ) {
+    const task = await this.repository.findById(context, taskId)
+    if (
+      !task?.linkedTask ||
+      !this.repository.syncLinkedCopies ||
+      !(changesStatus || task.recurrence || task.routine)
+    )
+      return task
+    await this.repository.syncLinkedCopies(context)
+    return this.repository.findById(context, taskId)
+  }
+
+  async updateChecklist(
+    context: TaskWriteContext,
+    taskId: string,
+    input: TaskChecklistUpdate,
+  ) {
+    assertCanWriteTasks(context)
+    const task = await this.taskForWrite(context, taskId)
+    if (!task) throw new TaskNotFoundError(taskId)
+    assertCanManageSharedTaskStatus(context, task, 'in_progress')
+    const { checklist } = task
+    const item = checklist
+      ?.flatMap((group) => group.items)
+      .find((row) => row.id === input.itemId)
+    if (!checklist || !item) {
+      throw new HttpError(
+        409,
+        'checklist_item_missing',
+        'Список изменился. Откройте задачу заново.',
+      )
+    }
+    const apply = async (updateReceipt?: string) => {
+      assertTaskVersion(task, input.expectedVersion)
+      if (item.checked === input.checked) return task
+      assertChecklistEditable(task)
+      return this.repository.updateChecklist({
+        context,
+        task,
+        updateReceipt,
+        checklist: setChecklistItem(checklist, input.itemId, input.checked),
+      })
+    }
+    return input.mutationId
+      ? this.applyVersionedWrite(
+          context,
+          taskId,
+          input.expectedVersion,
+          input,
+          apply,
+        )
+      : apply()
+  }
+
   updateTask(
     context: TaskWriteContext,
     taskId: string,
@@ -358,7 +441,7 @@ export class TaskService {
 
     assertCanUseTaskReminder(context, reminderOffsets, resolvedInput)
 
-    return this.repository.findById(context, taskId).then((task) => {
+    return this.taskForWrite(context, taskId).then(async (task) => {
       if (!task) {
         throw new HttpError(
           404,
@@ -370,9 +453,29 @@ export class TaskService {
       assertCanManageSharedTask(context, task)
       assertCanManageTaskConfirmation(context, task, input.requiresConfirmation)
 
+      if (resolvedInput.checklist !== undefined) {
+        assertChecklistEditable(task)
+        if (input.expectedVersion === undefined) {
+          throw new HttpError(
+            409,
+            'checklist_version_required',
+            'Обновите задачу перед изменением списка.',
+          )
+        }
+      }
+
       const command: UpdateTaskCommand = {
         context,
-        input: resolvedInput,
+        input:
+          resolvedInput.checklist !== undefined
+            ? {
+                ...resolvedInput,
+                checklist: mergeChecklistProgress(
+                  resolvedInput.checklist,
+                  task.checklist,
+                ),
+              }
+            : resolvedInput,
         taskId,
       }
 
@@ -380,8 +483,53 @@ export class TaskService {
         command.expectedVersion = input.expectedVersion
       }
 
-      return this.repository.update(command)
+      if (!input.mutationId || input.expectedVersion === undefined) {
+        return this.repository.update(command)
+      }
+
+      return this.applyVersionedWrite(
+        context,
+        taskId,
+        input.expectedVersion,
+        input,
+        (updateReceipt) =>
+          this.repository.update({ ...command, updateReceipt }),
+      )
     })
+  }
+
+  // A retry is acknowledged only for the same actor, command and exact
+  // resulting version. A later edit still requires user review.
+  private async applyVersionedWrite(
+    context: TaskWriteContext,
+    taskId: string,
+    version: number,
+    input: unknown,
+    apply: (receipt: string) => Promise<StoredTaskRecord>,
+  ) {
+    const receipt = createHash('sha256')
+      .update(JSON.stringify([context.actorUserId, taskId, input]))
+      .digest('hex')
+    try {
+      return await apply(receipt)
+    } catch (error) {
+      if (error instanceof TaskVersionConflictError) {
+        const saved = await this.repository.findById(context, taskId, receipt)
+        if (saved?.version === version + 1) return saved
+      }
+      throw error
+    }
+  }
+
+  private completionTime(
+    completion: CreateTaskNextStageCommand['input']['completion'],
+  ) {
+    const now = this.now().toISOString()
+    // Canonical UTC milliseconds are ordered lexicographically. A fast client
+    // clock must not advance the series past the server's current day.
+    return completion && completion.instantUtc < now
+      ? completion.instantUtc
+      : now
   }
 
   setTaskStatus(
@@ -389,85 +537,79 @@ export class TaskService {
     taskId: string,
     status: UpdateTaskStatusCommand['status'],
     expectedVersion?: number,
+    confirmedUncheckedIds?: string[],
+    mutationId?: string,
+    completion?: CreateTaskNextStageCommand['input']['completion'],
   ) {
     assertCanWriteTasks(context)
     assertCanUseSharedReviewStatus(context, status)
 
-    return this.repository.findById(context, taskId).then((task) => {
-      if (!task) {
-        throw new HttpError(
-          404,
-          'task_not_found',
-          `Task "${taskId}" was not found.`,
-        )
-      }
-
+    return this.taskForWrite(context, taskId, true).then((task) => {
+      if (!task) throw new TaskNotFoundError(taskId)
       assertCanManageSharedTaskStatus(context, task, status)
       assertCanCompleteConfirmedSharedTask(context, task, status)
 
-      if (status === 'ready_for_review' && task.status === status) {
-        return task
-      }
-
-      if (
-        status === 'done' &&
-        (isActiveTaskStatus(task.status) || task.status === 'done')
-      ) {
-        const nextOccurrence = buildNextRecurringOccurrence(
-          context,
-          task,
-          this.now(),
-        )
-
-        if (nextOccurrence) {
-          const recurringCommand: CompleteRecurringTaskCommand = {
-            context,
-            nextPlannedDate: nextOccurrence.plannedDate,
-            nextTaskInput: nextOccurrence.input,
-            recurrenceSeriesId: nextOccurrence.seriesId,
-            taskId,
-          }
-
-          if (expectedVersion !== undefined) {
-            recurringCommand.expectedVersion = expectedVersion
-          }
-
-          return this.repository.completeRecurring(recurringCommand)
+      const apply = async (updateReceipt?: string) => {
+        // A matching status alone cannot prove which device completed the task.
+        assertTaskVersion(task, expectedVersion)
+        if (
+          task.status === status &&
+          (status === 'done' || status === 'ready_for_review')
+        ) {
+          return task
         }
-      }
-
-      if (
-        expectedVersion !== undefined &&
-        task.version !== expectedVersion &&
-        task.status === status
-      ) {
-        return task
-      }
-
-      const command: UpdateTaskStatusCommand = {
-        context,
-        previousStatus: task.status,
-        taskId,
-        status,
-      }
-
-      if (expectedVersion !== undefined) {
-        command.expectedVersion = expectedVersion
-      }
-
-      return Promise.resolve()
-        .then(() => this.repository.updateStatus(command))
-        .catch(async (error: unknown) => {
-          if (expectedVersion !== undefined && isTaskVersionConflict(error)) {
-            const currentTask = await this.repository.findById(context, taskId)
-
-            if (currentTask?.status === status) {
-              return currentTask
+        const completedAt =
+          status === 'done' ? this.completionTime(completion) : undefined
+        const writeContext =
+          completedAt && completion
+            ? { ...context, clientTimeZone: completion.timeZone }
+            : context
+        if (completedAt) {
+          assertChecklistCompletion(
+            task,
+            expectedVersion,
+            confirmedUncheckedIds,
+          )
+          if (isActiveTaskStatus(task.status)) {
+            const recurrence = buildNextRecurringOccurrence(
+              writeContext,
+              task,
+              completedAt,
+            )
+            if (recurrence) {
+              return this.repository.completeRecurring({
+                ...recurrence,
+                updateReceipt,
+              })
             }
           }
-
-          throw error
+        }
+        const version =
+          expectedVersion ?? (status === 'done' ? task.version : undefined)
+        return this.repository.updateStatus({
+          context: writeContext,
+          completedAt,
+          previousStatus: task.status,
+          taskId,
+          status,
+          updateReceipt,
+          ...(version !== undefined ? { expectedVersion: version } : {}),
         })
+      }
+      if (!mutationId || expectedVersion === undefined) return apply()
+      return this.applyVersionedWrite(
+        context,
+        taskId,
+        expectedVersion,
+        {
+          mutationId,
+          expectedVersion,
+          status,
+          confirmedUncheckedIds,
+          completion,
+        },
+        apply,
+      )
     })
   }
 
@@ -478,7 +620,7 @@ export class TaskService {
   ) {
     assertCanWriteTasks(context)
 
-    return this.repository.findById(context, taskId).then((task) => {
+    return this.taskForWrite(context, taskId, true).then((task) => {
       if (!task) {
         throw new HttpError(
           404,
@@ -491,15 +633,38 @@ export class TaskService {
 
       if (input.completeCurrent) {
         assertCanManageSharedTaskStatus(context, task, 'done')
+        if (task.status !== 'done') {
+          assertChecklistCompletion(
+            task,
+            input.expectedVersion,
+            input.confirmedUncheckedIds,
+          )
+          input = {
+            ...input,
+            expectedVersion: input.expectedVersion ?? task.version,
+          }
+        }
         assertCanCompleteConfirmedSharedTask(context, task, 'done')
       }
 
       const command: CreateTaskNextStageCommand = {
-        context,
+        context:
+          input.completeCurrent && input.completion
+            ? { ...context, clientTimeZone: input.completion.timeZone }
+            : context,
         input,
         taskId,
       }
 
+      if (input.completeCurrent && isActiveTaskStatus(task.status)) {
+        command.completedAt = this.completionTime(input.completion)
+        const recurrence = buildNextRecurringOccurrence(
+          command.context,
+          task,
+          command.completedAt,
+        )
+        if (recurrence) command.recurrence = recurrence
+      }
       return this.repository.createNextStage(command)
     })
   }
@@ -511,7 +676,7 @@ export class TaskService {
   ) {
     assertCanWriteTasks(context)
 
-    return this.repository.findById(context, taskId).then((task) => {
+    return this.taskForWrite(context, taskId, true).then((task) => {
       if (!task) {
         throw new HttpError(
           404,
@@ -539,7 +704,7 @@ export class TaskService {
   ) {
     assertCanWriteTasks(context)
 
-    return this.repository.findById(context, taskId).then((task) => {
+    return this.taskForWrite(context, taskId).then((task) => {
       if (!task) {
         throw new HttpError(
           404,
@@ -570,7 +735,7 @@ export class TaskService {
   ) {
     assertCanWriteTasks(context)
 
-    return this.repository.findById(context, taskId).then((task) => {
+    return this.taskForWrite(context, taskId).then((task) => {
       if (!task) {
         throw new HttpError(
           404,
@@ -599,10 +764,11 @@ export class TaskService {
     taskId: string,
     schedule: UpdateTaskScheduleCommand['schedule'],
     expectedVersion?: number,
+    mutationId?: string,
   ) {
     assertCanWriteTasks(context)
 
-    return this.repository.findById(context, taskId).then((task) => {
+    return this.taskForWrite(context, taskId).then((task) => {
       if (!task) {
         throw new HttpError(
           404,
@@ -623,7 +789,16 @@ export class TaskService {
         command.expectedVersion = expectedVersion
       }
 
-      return this.repository.updateSchedule(command)
+      if (!mutationId || expectedVersion === undefined)
+        return this.repository.updateSchedule(command)
+      return this.applyVersionedWrite(
+        context,
+        taskId,
+        expectedVersion,
+        { mutationId, expectedVersion, schedule },
+        (updateReceipt) =>
+          this.repository.updateSchedule({ ...command, updateReceipt }),
+      )
     })
   }
 
@@ -635,7 +810,7 @@ export class TaskService {
     assertCanWriteTasks(context)
 
     return Promise.resolve().then(async () => {
-      const task = await this.repository.findById(context, taskId)
+      const task = await this.taskForWrite(context, taskId)
 
       if (!task) {
         throw new HttpError(
@@ -661,171 +836,41 @@ export class TaskService {
   }
 }
 
-function buildNextRecurringOccurrence(
-  context: TaskWriteContext,
+function assertChecklistEditable(task: StoredTaskRecord) {
+  if (!isActiveTaskStatus(task.status)) {
+    throw new HttpError(
+      409,
+      'checklist_closed',
+      'Верните задачу в работу, чтобы изменить список.',
+    )
+  }
+}
+
+function assertTaskVersion(task: StoredTaskRecord, version?: number) {
+  if (version !== undefined && task.version !== version) {
+    throw new TaskVersionConflictError(task.id, version, task.version)
+  }
+}
+
+function assertChecklistCompletion(
   task: StoredTaskRecord,
-  now: Date,
-): {
-  input: CompleteRecurringTaskCommand['nextTaskInput']
-  plannedDate: string
-  seriesId: string
-} | null {
-  // Completing a fixed-zone series while travelling must not re-anchor its
-  // wall-clock time or recurrence day to the device's current timezone.
-  const recurrenceTimeZone =
-    task.schedule?.kind === 'fixed_zone_datetime'
-      ? task.schedule.timeZone
-      : context.clientTimeZone
-  const recurrence = getTaskRecurrencePattern(task, recurrenceTimeZone, now)
-
-  if (!recurrence) {
-    return null
+  version?: number,
+  confirmed?: string[],
+) {
+  assertTaskVersion(task, version)
+  const missing = uncheckedItems(task.checklist)
+  if (
+    missing.length &&
+    (version === undefined ||
+      missing.length !== confirmed?.length ||
+      missing.some((item, index) => confirmed[index] !== item.id))
+  ) {
+    throw new HttpError(
+      409,
+      'checklist_incomplete',
+      'В задаче остались неотмеченные пункты. Подтвердите завершение в карточке задачи.',
+    )
   }
-
-  const plannedDate = getNextRecurringDate(
-    getRecurringReferenceDate(task, recurrenceTimeZone, now),
-    recurrence,
-  )
-
-  if (!plannedDate) {
-    return null
-  }
-
-  return {
-    input: {
-      assigneeUserId: task.assigneeUserId,
-      dueDate:
-        task.dueDate !== null && task.dueDate === task.plannedDate
-          ? plannedDate
-          : null,
-      icon: task.icon,
-      id: generateUuidV7(),
-      importance: task.importance,
-      necessity: task.necessity,
-      note: task.note,
-      plannedDate,
-      plannedEndTime: task.plannedEndTime,
-      plannedStartTime: task.plannedStartTime,
-      project: task.project,
-      projectId: task.projectId,
-      recurrence: task.recurrence,
-      remindBeforeStart: task.remindBeforeStart === true,
-      reminderOffsets: task.reminderOffsets,
-      reminderTimeZone: recurrenceTimeZone,
-      resource: task.resource,
-      requiresConfirmation: task.requiresConfirmation,
-      routine: task.routine,
-      sphereId: task.sphereId,
-      title: task.title,
-      urgency: task.urgency,
-    },
-    plannedDate,
-    seriesId: recurrence.seriesId,
-  }
-}
-
-function getTaskRecurrencePattern(
-  task: StoredTaskRecord,
-  timeZone?: string,
-  now = new Date(),
-): NonNullable<StoredTaskRecord['recurrence']> | null {
-  if (task.recurrence) {
-    return task.recurrence.isActive ? task.recurrence : null
-  }
-
-  if (!task.routine) {
-    return null
-  }
-
-  return {
-    daysOfWeek: task.routine.daysOfWeek,
-    endDate: null,
-    frequency: task.routine.frequency,
-    interval: 1,
-    isActive: true,
-    seriesId: task.routine.seriesId,
-    startDate:
-      task.plannedDate ?? getRecurringReferenceDate(task, timeZone, now),
-  }
-}
-
-function getRecurringReferenceDate(
-  task: StoredTaskRecord,
-  timeZone?: string,
-  now = new Date(),
-): string {
-  const completedDate = task.completedAt
-    ? getDateKeyInTimeZone(task.completedAt, timeZone ?? 'UTC')
-    : getDateKeyInTimeZone(now, timeZone ?? 'UTC')
-
-  if (!task.plannedDate) {
-    return completedDate
-  }
-
-  return task.plannedDate > completedDate ? task.plannedDate : completedDate
-}
-
-function getNextRecurringDate(
-  referenceDate: string,
-  recurrence: NonNullable<StoredTaskRecord['recurrence']>,
-): string | null {
-  if (recurrence.frequency === 'daily') {
-    const dateKey = addDateDays(referenceDate, recurrence.interval)
-
-    return isWithinRecurringEndDate(dateKey, recurrence.endDate)
-      ? dateKey
-      : null
-  }
-
-  if (recurrence.frequency === 'monthly') {
-    return getNextMonthlyRecurringDate(referenceDate, recurrence)
-  }
-
-  const scheduledDays = new Set(recurrence.daysOfWeek)
-  const startWeek = getIsoWeekStartDate(recurrence.startDate)
-  const maxLookaheadDays = Math.max(366, recurrence.interval * 371)
-
-  for (let offset = 1; offset <= maxLookaheadDays; offset += 1) {
-    const dateKey = addDateDays(referenceDate, offset)
-    const weekDistance =
-      getDateDistance(startWeek, getIsoWeekStartDate(dateKey)) / 7
-
-    if (
-      dateKey >= recurrence.startDate &&
-      scheduledDays.has(getIsoWeekdayForDateOnly(dateKey)) &&
-      weekDistance % recurrence.interval === 0
-    ) {
-      return isWithinRecurringEndDate(dateKey, recurrence.endDate)
-        ? dateKey
-        : null
-    }
-  }
-
-  return null
-}
-
-function getNextMonthlyRecurringDate(
-  referenceDate: string,
-  recurrence: NonNullable<StoredTaskRecord['recurrence']>,
-): string | null {
-  for (let offset = 0; offset <= 600; offset += recurrence.interval) {
-    const dateKey = addDateMonthsClamped(recurrence.startDate, offset)
-
-    if (dateKey > referenceDate) {
-      return isWithinRecurringEndDate(dateKey, recurrence.endDate)
-        ? dateKey
-        : null
-    }
-  }
-
-  return null
-}
-
-function isWithinRecurringEndDate(
-  dateKey: string,
-  endDate: string | null,
-): boolean {
-  return endDate === null || dateKey <= endDate
 }
 
 function assertCanWriteTasks(context: TaskWriteContext): void {
@@ -1135,10 +1180,6 @@ function canAssigneeChangeSharedTaskStatus(
   }
 
   return false
-}
-
-function isTaskVersionConflict(error: unknown): error is HttpError {
-  return error instanceof HttpError && error.code === 'task_version_conflict'
 }
 
 function assertCanDeleteSharedWorkspaceTask(

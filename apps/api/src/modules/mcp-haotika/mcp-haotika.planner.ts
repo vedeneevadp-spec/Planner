@@ -106,6 +106,7 @@ export class McpPlannerService {
             : context.clientTimeZone
         const fields = taskDetailsUpdateInputSchema.parse({
           ...current,
+          checklist: undefined,
           ...(timeZone !== savedTimeZone
             ? getDisplayedTaskSchedule(current, timeZone)
             : {}),

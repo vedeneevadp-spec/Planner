@@ -1028,12 +1028,37 @@ void describe('buildApiApp', () => {
       url: `/api/v1/tasks/${createdTask.id}/status`,
     })
 
-    assert.equal(statusReplayResponse.statusCode, 200)
-
-    const replayedTask = taskRecordSchema.parse(statusReplayResponse.json())
-
-    assert.equal(replayedTask.status, 'done')
-    assert.equal(replayedTask.version, updatedTask.version)
+    assert.equal(statusReplayResponse.statusCode, 409)
+    assert.equal(
+      apiErrorSchema.parse(statusReplayResponse.json()).error.code,
+      'task_version_conflict',
+    )
+    const unversioned = await app.inject({
+      headers: { 'x-actor-user-id': 'user-1', 'x-workspace-id': 'workspace-1' },
+      method: 'PATCH',
+      payload: { status: 'done' },
+      url: `/api/v1/tasks/${createdTask.id}/status`,
+    })
+    assert.equal(unversioned.statusCode, 200)
+    assert.equal(
+      taskRecordSchema.parse(unversioned.json()).version,
+      updatedTask.version,
+    )
+    for (const completion of [
+      { instantUtc: '2026-12-25', timeZone: 'UTC' },
+      { instantUtc: '2026-12-25T16:57:00.000Z', timeZone: 'Bad/Zone' },
+    ]) {
+      const invalid: { statusCode: number } = await app.inject({
+        headers: {
+          'x-actor-user-id': 'user-1',
+          'x-workspace-id': 'workspace-1',
+        },
+        method: 'PATCH',
+        payload: { status: 'done', completion },
+        url: `/api/v1/tasks/${createdTask.id}/status`,
+      })
+      assert.equal(invalid.statusCode, 400)
+    }
 
     const listResponse = await app.inject({
       headers: {

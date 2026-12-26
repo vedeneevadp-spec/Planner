@@ -47,6 +47,7 @@ export class PushNotificationsService {
     for (const device of devices) {
       const target =
         message.data?.type === 'task-reminder' &&
+        message.data.canComplete !== 'false' &&
         device.platform === 'android' &&
         supportsTaskNotificationActions(device.appVersion)
           ? actionableTokens

@@ -419,6 +419,7 @@ export function createStoredTaskRecord(
     assigneeUserId: normalizedInput.assigneeUserId,
     authorDisplayName: options.authorDisplayName,
     authorUserId: options.authorUserId,
+    ...(input.checklist?.length ? { checklist: input.checklist } : {}),
     chainId: null,
     completionType: null,
     completedAt: null,
@@ -471,11 +472,12 @@ export function applyTaskStatus(
   task: StoredTaskRecord,
   status: TaskStatus,
   now: string = new Date().toISOString(),
+  completedAt = now,
 ): StoredTaskRecord {
   return {
     ...task,
     completionType: status === 'done' ? 'completed' : null,
-    completedAt: status === 'done' ? now : null,
+    completedAt: status === 'done' ? completedAt : null,
     status,
     updatedAt: now,
     version: task.version + 1,
@@ -534,6 +536,9 @@ export function applyTaskUpdate(
 
   return {
     ...task,
+    ...(input.checklist !== undefined
+      ? { checklist: input.checklist.length ? input.checklist : undefined }
+      : {}),
     assigneeUserId: normalizedInput.assigneeUserId,
     assigneeDisplayName: null,
     dueDate: normalizedInput.dueDate,

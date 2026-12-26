@@ -4,6 +4,7 @@ export interface DueTaskReminder {
   plannedStartTime: string
   remindOffsetMinutes: number
   taskId: string
+  hasUncheckedItems?: boolean
   taskTitle: string
   userId: string
   workspaceEpoch?: string

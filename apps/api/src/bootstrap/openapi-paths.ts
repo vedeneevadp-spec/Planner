@@ -1126,6 +1126,28 @@ export function createPaths(): OpenAPIV3.PathsObject {
         tags: ['tasks'],
       },
     },
+    '/api/v1/tasks/{taskId}/checklist': {
+      patch: {
+        operationId: 'updateTaskChecklist',
+        parameters: [
+          taskIdParameter(),
+          parameter('requiredWorkspaceIdHeader'),
+          parameter('actorUserIdHeader'),
+        ],
+        requestBody: jsonRequestBody('TaskChecklistUpdate'),
+        responses: {
+          200: jsonResponse('TaskRecord'),
+          400: errorResponse(),
+          401: errorResponse(),
+          403: errorResponse(),
+          404: errorResponse(),
+          409: errorResponse(),
+        },
+        security: [{ bearerAuth: [] }],
+        summary: 'Update task checklist item',
+        tags: ['tasks'],
+      },
+    },
     '/api/v1/tasks/{taskId}/status': {
       patch: {
         operationId: 'updateTaskStatus',

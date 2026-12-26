@@ -166,6 +166,8 @@ export interface CreateTaskCommand {
 }
 
 export interface UpdateTaskStatusCommand {
+  completedAt?: string | undefined
+  updateReceipt?: string | undefined
   context: TaskWriteContext
   previousStatus?: TaskStatus
   taskId: string
@@ -173,7 +175,15 @@ export interface UpdateTaskStatusCommand {
   expectedVersion?: number
 }
 
+export interface LinkedStatusOptions {
+  recurrence?: CompleteRecurringTaskCommand | undefined
+  stageId?: string
+  undoStageId?: string
+}
+
 export interface CompleteRecurringTaskCommand {
+  completedAt?: string | undefined
+  updateReceipt?: string | undefined
   context: TaskWriteContext
   expectedVersion?: number
   nextPlannedDate: string
@@ -182,7 +192,15 @@ export interface CompleteRecurringTaskCommand {
   taskId: string
 }
 
+export interface UpdateChecklistCommand {
+  updateReceipt?: string | undefined
+  context: TaskWriteContext
+  task: StoredTaskRecord
+  checklist: NonNullable<StoredTaskRecord['checklist']>
+}
+
 export interface UpdateTaskCommand {
+  updateReceipt?: string
   context: TaskWriteContext
   input: TaskUpdateInput
   taskId: string
@@ -190,6 +208,7 @@ export interface UpdateTaskCommand {
 }
 
 export interface UpdateTaskScheduleCommand {
+  updateReceipt?: string
   context: TaskWriteContext
   taskId: string
   schedule: TaskScheduleInput
@@ -203,6 +222,8 @@ export interface DeleteTaskCommand {
 }
 
 export interface CreateTaskNextStageCommand {
+  completedAt?: string | undefined
+  recurrence?: CompleteRecurringTaskCommand
   context: TaskWriteContext
   input: TaskNextStageInput
   taskId: string

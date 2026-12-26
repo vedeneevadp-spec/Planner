@@ -14,6 +14,7 @@ import {
   weeklySphereStatsResponseSchema,
 } from './life-sphere.js'
 import {
+  taskCompletionMomentSchema,
   taskNextStageUndoInputSchema,
   taskScheduleInputSchema,
   taskSchema,
@@ -630,6 +631,7 @@ export const taskEventRecordSchema = z.object({
 export const taskEventListFiltersSchema = z.object({
   afterEventId: z.coerce.number().int().nonnegative().optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
+  taskId: z.uuid().optional(),
 })
 
 export const taskEventListResponseSchema = z.object({
@@ -638,6 +640,9 @@ export const taskEventListResponseSchema = z.object({
 })
 
 export const taskStatusUpdateInputSchema = z.object({
+  completion: taskCompletionMomentSchema.optional(),
+  mutationId: uuidV7Schema.optional(),
+  confirmedUncheckedIds: z.array(uuidV7Schema).max(200).optional(),
   expectedVersion: z.number().int().positive().optional(),
   status: taskStatusSchema,
 })
@@ -647,6 +652,7 @@ export const taskPersonalTransferInputSchema = z.object({
 })
 
 export const taskScheduleUpdateInputSchema = z.object({
+  mutationId: uuidV7Schema.optional(),
   expectedVersion: z.number().int().positive().optional(),
   schedule: taskScheduleInputSchema,
 })

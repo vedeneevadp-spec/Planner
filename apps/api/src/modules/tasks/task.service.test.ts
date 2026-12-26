@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { generateUuidV7 } from '@planner/contracts'
+
 import { HttpError } from '../../bootstrap/http-error.js'
 import type {
   CompleteRecurringTaskCommand,
@@ -767,7 +769,7 @@ void test('TaskService archives recurring tasks without creating the next occurr
   assert.equal(tasks.length, 1)
 })
 
-void test('TaskService treats stale same-status completion as idempotent', async () => {
+void test('TaskService accepts stale completion only with the original mutation ID', async () => {
   const service = new TaskService(new MemoryTaskRepository())
   const task = await service.createTask(PERSONAL_CONTEXT, {
     ...BASE_INPUT,
@@ -784,17 +786,22 @@ void test('TaskService treats stale same-status completion as idempotent', async
     title: 'Повторный replay',
   })
 
+  const mutationId = generateUuidV7()
   const completedTask = await service.setTaskStatus(
     PERSONAL_CONTEXT,
     task.id,
     'done',
     task.version,
+    undefined,
+    mutationId,
   )
   const replayedTask = await service.setTaskStatus(
     PERSONAL_CONTEXT,
     task.id,
     'done',
     task.version,
+    undefined,
+    mutationId,
   )
 
   const tasks = await service.listTasks(PERSONAL_CONTEXT)
@@ -837,12 +844,17 @@ void test('TaskService does not recreate an occurrence that was already complete
     'done',
     secondTask.version,
   )
-  await service.setTaskStatus(
-    PERSONAL_CONTEXT,
-    firstTask.id,
-    'done',
-    firstTask.version,
+  await assert.rejects(
+    service.setTaskStatus(
+      PERSONAL_CONTEXT,
+      firstTask.id,
+      'done',
+      firstTask.version,
+    ),
+    (error: unknown) =>
+      error instanceof HttpError && error.code === 'task_version_conflict',
   )
+  await service.setTaskStatus(PERSONAL_CONTEXT, firstTask.id, 'done')
 
   const tasks = await service.listTasks(PERSONAL_CONTEXT)
 
