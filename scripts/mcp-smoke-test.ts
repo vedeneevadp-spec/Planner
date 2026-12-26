@@ -220,8 +220,8 @@ async function checkPlannerWrites(
     credentials,
     [...READ_SCOPES, 'haotika:tasks.write', 'haotika:shopping.write'].join(' '),
   )
+  assertString(grant.access_token, 'write access_token')
   const accessToken = grant.access_token
-  assertString(accessToken, 'write access_token')
   async function call(name: string, args: JsonObject): Promise<JsonObject> {
     const response = await mcpRequest(
       'tools/call',
