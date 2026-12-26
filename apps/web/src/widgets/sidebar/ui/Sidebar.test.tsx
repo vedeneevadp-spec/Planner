@@ -489,6 +489,13 @@ describe('Sidebar', () => {
       'href',
       '/contacts',
     )
+    expect(moreSheet.getByRole('link', { name: 'Оформление' })).toHaveAttribute(
+      'href',
+      '/more/appearance',
+    )
+    expect(
+      moreSheet.queryByRole('button', { name: /тема/i }),
+    ).not.toBeInTheDocument()
   })
 
   it('requires confirmation before desktop account sign out', () => {

@@ -115,6 +115,70 @@ test('keeps desktop and mobile screens free of blocking accessibility violations
   }
 })
 
+test('«Ещё» показывает две колонки на компьютере и сохраняет тему, выбранную без сети', async ({
+  page,
+  context,
+}) => {
+  await registerUser({ ...createE2eUser('more-appearance-long-address'), page })
+  await page.getByRole('link', { name: 'Ещё', exact: true }).click()
+  const section = (name: string) =>
+    page.getByRole('region', { name, exact: true })
+  const appearanceLink = section('Разделы').getByRole('link', {
+    name: 'Оформление',
+  })
+  await expect(appearanceLink).toHaveAttribute('href', '/more/appearance')
+  await expect(page.getByRole('radio')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /кот|тема/i })).toHaveCount(0)
+  await expect(section('Резервные копии').getByRole('button')).toHaveCount(2)
+  for (const width of [1280, 821, 820, 390, 320]) {
+    await page.setViewportSize({ width, height: width === 320 ? 568 : 844 })
+    const account = await section('Аккаунт').boundingBox()
+    const settings = await section('Настройки').boundingBox()
+    if (!account || !settings) throw new Error('Разделы «Ещё» не видны')
+    if (width > 820) {
+      expect(settings.x).toBeGreaterThan(account.x + account.width)
+    } else {
+      expect(settings.x).toBeCloseTo(account.x)
+      expect(settings.y).toBeGreaterThan(account.y + account.height)
+    }
+    const avatar = await section('Аккаунт')
+      .locator('[data-size="sm"]')
+      .boundingBox()
+    if (!avatar) throw new Error('Аватар не виден')
+    expect(avatar.width).toBeCloseTo(avatar.height)
+    for (const name of ['Аккаунт', 'Настройки', 'Резервные копии', 'Разделы']) {
+      expect(
+        await section(name).evaluate((el) => el.scrollWidth <= el.clientWidth),
+      ).toBe(true)
+    }
+  }
+  await context.setOffline(true)
+  await appearanceLink.click()
+  const appearance = section('Оформление')
+  const dark = appearance.getByRole('radio', { name: 'Тёмная тема' })
+  const light = appearance.getByRole('radio', { name: 'Светлая тема' })
+  await expect(appearance.getByRole('heading', { level: 1 })).toBeFocused()
+  await light.check()
+  await light.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(dark).toBeChecked()
+  await expect(dark).toBeFocused()
+  await context.setOffline(false)
+  await page.reload()
+  await expect(dark).toBeChecked()
+  await expectNoBlockingA11yViolations(page)
+  await appearance.getByRole('button', { name: 'Ещё' }).click()
+  await expect(appearanceLink).toBeFocused()
+  await expect(appearanceLink).toBeInViewport()
+  await expect(page.getByRole('radio')).toHaveCount(0)
+  await appearanceLink.press('Enter')
+  await expect(dark).toBeChecked()
+  await page.goBack()
+  await expect(appearanceLink).toBeFocused()
+  await page.goBack()
+  await expect(page).toHaveURL(/\/today$/)
+})
+
 test('contains keyboard focus in the task composer and returns it to the opener', async ({
   page,
 }) => {

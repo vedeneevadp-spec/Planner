@@ -434,23 +434,6 @@ export function Sidebar({
                         Выйти
                       </button>
                     ) : null}
-
-                    <button
-                      className={cx(
-                        styles.mobileSheetLink,
-                        styles.mobileThemeButton,
-                      )}
-                      type="button"
-                      aria-pressed={isDark}
-                      onClick={toggleTheme}
-                    >
-                      {isDark ? (
-                        <SunIcon size={18} strokeWidth={2.1} />
-                      ) : (
-                        <MoonIcon size={18} strokeWidth={2.1} />
-                      )}
-                      <span>{isDark ? 'Светлая тема' : 'Темная тема'}</span>
-                    </button>
                   </section>
                 ) : null}
 
@@ -495,6 +478,20 @@ export function Sidebar({
                       <span>Профиль</span>
                     </NavLink>
                   ) : null}
+
+                  <NavLink
+                    to="/more/appearance"
+                    className={({ isActive }) =>
+                      cx(
+                        styles.mobileSheetLink,
+                        isActive && styles.mobileSheetLinkActive,
+                      )
+                    }
+                    onClick={closeMobileMoreSheet}
+                  >
+                    <SunIcon size={18} strokeWidth={2.1} />
+                    <span>Оформление</span>
+                  </NavLink>
 
                   <NavLink
                     to="/contacts"

@@ -121,6 +121,7 @@ function HabitsRedirect() {
 const routeElements = {
   admin: <AdminPage />,
   apiKeys: <ApiKeysPage />,
+  appearance: <MorePage section="appearance" />,
   calendar: <CalendarPage />,
   cleaning: <CleaningPage />,
   cleaningSettings: <CleaningSettingsPage />,

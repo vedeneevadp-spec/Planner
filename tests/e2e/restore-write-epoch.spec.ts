@@ -208,16 +208,14 @@ test('rejects delayed browser writes after real restore; reload permits new inte
   expect(freshProfile.status(), await freshProfile.text()).toBe(200)
   await page.goto('/more')
   await expect(
-    page.getByRole('button', { name: 'Сохранить старые изменения привычек' }),
+    page.getByRole('button', { name: 'Скачать копию' }),
   ).toBeVisible()
-  await page
-    .getByRole('button', { name: 'Сохранить старые изменения привычек' })
-    .click()
   await expect(
-    page.getByText(
-      'Несинхронизированных изменений старых привычек на этом устройстве нет.',
-    ),
+    page.getByRole('button', { name: 'Проверить файл' }),
   ).toBeVisible()
+  await expect(
+    page.getByRole('button', { name: 'Сохранить старые изменения привычек' }),
+  ).toHaveCount(0)
   await page.screenshot({
     path: testInfo.outputPath('restore-and-recovery.png'),
     fullPage: true,

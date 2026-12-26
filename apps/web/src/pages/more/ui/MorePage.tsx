@@ -9,6 +9,8 @@ import {
   type ChangeEvent,
   type FormEvent,
   type ReactNode,
+  type Ref,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react'
@@ -21,7 +23,6 @@ import {
   getSessionReadinessConnectionView,
   useCreateSharedWorkspace,
   usePlannerSession,
-  usePlannerTimeZone,
   UserAvatar,
   useSessionAuth,
   WorkspaceParticipantsDialog,
@@ -40,22 +41,12 @@ import {
   type UserBackupTransferProgress,
 } from '@/features/user-backup'
 import { cx } from '@/shared/lib/classnames'
-import { useColorTheme } from '@/shared/lib/theme'
-import {
-  getWinterGreeting,
-  useWinterCatSettings,
-} from '@/shared/lib/winter-cat'
-import { getTodayDate } from '@/shared/time/time.service'
 import {
   BellIcon,
   ChatIcon,
   DownloadIcon,
   EditIcon,
   GearIcon,
-  HeartIcon,
-  LightningIcon,
-  MoonIcon,
-  PlayIcon,
   PlusIcon,
   SunIcon,
   UploadIcon,
@@ -63,15 +54,29 @@ import {
 } from '@/shared/ui/Icon'
 import pageStyles from '@/shared/ui/Page'
 
+import { AppearancePage } from './AppearancePage'
+import { MoreGroup } from './MoreGroup'
 import styles from './MorePage.module.css'
 
-export function MorePage() {
+export function MorePage({
+  section = 'more',
+}: {
+  section?: 'more' | 'appearance'
+}) {
+  const appearanceLink = useRef<HTMLAnchorElement>(null)
+  const previous = useRef(section)
+  useLayoutEffect(() => {
+    if (section === 'more') {
+      if (previous.current === 'appearance') appearanceLink.current?.focus()
+    }
+    previous.current = section
+  }, [section])
+
   const appUpdate = useAppUpdate()
   const queryClient = useQueryClient()
   const { data: session } = usePlannerSession()
   const auth = useSessionAuth()
   const planner = usePlanner()
-  const { isDark, toggleTheme } = useColorTheme()
   const createSharedWorkspace = useCreateSharedWorkspace()
   const backupFileInputRef = useRef<HTMLInputElement>(null)
   const [isWorkspaceActionsOpen, setIsWorkspaceActionsOpen] = useState(false)
@@ -128,7 +133,6 @@ export function MorePage() {
     auth.email ??
     session?.actor.email ??
     (auth.canUseProtectedApi && auth.accessToken ? 'Chaotika session' : null)
-  const themeLabel = isDark ? 'Светлая тема' : 'Темная тема'
   const sharedWorkspaceCount =
     session?.workspaces.filter((workspace) => workspace.kind === 'shared')
       .length ?? 0
@@ -234,46 +238,6 @@ export function MorePage() {
       setBackupStatus(getBackupSaveMessage(result))
     } catch (error) {
       setBackupProgress(null)
-      setBackupError(getUserBackupErrorMessage(error))
-    } finally {
-      setBackupOperation(null)
-    }
-  }
-
-  async function handleExportLegacyHabits() {
-    if (!session) return
-    setBackupOperation('download')
-    setBackupError(null)
-    setBackupStatus(null)
-    try {
-      const { exportLegacyHabitCommands } =
-        await import('@/features/habits/lib/offline-habit-store')
-      const commands = await exportLegacyHabitCommands(
-        session.workspaceId,
-        session.actorUserId,
-      )
-      if (commands.length === 0) {
-        setBackupStatus(
-          'Несинхронизированных изменений старых привычек на этом устройстве нет.',
-        )
-        return
-      }
-      const result = await saveUserBackupFile({
-        fileName: 'chaotika-legacy-habits.json',
-        text: JSON.stringify(
-          {
-            format: 'chaotika.legacy-habits-recovery',
-            version: 1,
-            workspaceId: session.workspaceId,
-            actorUserId: session.actorUserId,
-            commands,
-          },
-          null,
-          2,
-        ),
-      })
-      setBackupStatus(getBackupSaveMessage(result))
-    } catch (error) {
       setBackupError(getUserBackupErrorMessage(error))
     } finally {
       setBackupOperation(null)
@@ -437,6 +401,8 @@ export function MorePage() {
     }
   }
 
+  if (section === 'appearance') return <AppearancePage />
+
   return (
     <section className={cx(pageStyles.page, styles.morePage)}>
       <h1 className={pageStyles.visuallyHidden}>Ещё</h1>
@@ -557,115 +523,166 @@ export function MorePage() {
         ) : null}
       </section>
 
-      {accountLabel ? (
-        <>
-          <p className={styles.sectionLabel}>Аккаунт</p>
-          <section className={styles.accountPanel} aria-label="Аккаунт">
-            {session ? (
-              <UserAvatar
-                avatarUrl={session.actor.avatarUrl}
-                displayName={session.actor.displayName}
-                email={session.actor.email}
-                size="sm"
-              />
-            ) : (
-              <span className={styles.accountIcon} aria-hidden="true">
-                <UserIcon size={18} strokeWidth={2.1} />
-              </span>
-            )}
-            <div className={styles.accountCopy}>
-              <strong>{session?.actor.displayName ?? 'Профиль'}</strong>
-              <span>{accountLabel}</span>
-            </div>
-          </section>
-        </>
-      ) : null}
-
-      {accountLabel ? (
-        <button
-          className={styles.signOutButton}
-          type="button"
-          onClick={handleSignOut}
-        >
-          Выйти
-        </button>
-      ) : null}
-
-      {isBackupsVisible ? (
-        <>
-          <p className={styles.sectionLabel}>Резервные копии</p>
-          <section className={styles.controlList} aria-label="Резервные копии">
-            <button
-              className={styles.listAction}
-              type="button"
-              disabled={isBackupBusy}
-              onClick={() => void handleDownloadBackup()}
-            >
-              <span className={styles.listIcon} aria-hidden="true">
-                <DownloadIcon size={19} strokeWidth={2} />
-              </span>
-              <span className={styles.listText}>{downloadBackupLabel}</span>
-            </button>
-            <button
-              className={styles.listAction}
-              type="button"
-              disabled={isBackupBusy}
-              onClick={handleOpenBackupFilePicker}
-            >
-              <span className={styles.listIcon} aria-hidden="true">
-                <UploadIcon size={19} strokeWidth={2} />
-              </span>
-              <span className={styles.listText}>{previewBackupLabel}</span>
-            </button>
-            <button
-              className={styles.listAction}
-              type="button"
-              disabled={isBackupBusy}
-              onClick={() => void handleExportLegacyHabits()}
-            >
-              <span className={styles.listIcon} aria-hidden="true">
-                <DownloadIcon size={19} strokeWidth={2} />
-              </span>
-              <span className={styles.listText}>
-                Сохранить старые изменения привычек
-              </span>
-            </button>
-            <input
-              ref={backupFileInputRef}
-              className={styles.fileInput}
-              type="file"
-              aria-label="Файл резервной копии"
-              accept=".json,application/json,text/json,text/plain,application/octet-stream,*/*"
-              disabled={isBackupBusy}
-              onChange={(event) => void handlePreviewBackupFile(event)}
-            />
-            {backupRestoreCandidate ? (
+      <div className={styles.columns}>
+        <div className={styles.column}>
+          {accountLabel ? (
+            <MoreGroup title="Аккаунт">
+              <div className={styles.accountPanel}>
+                {session ? (
+                  <UserAvatar
+                    avatarUrl={session.actor.avatarUrl}
+                    displayName={session.actor.displayName}
+                    email={session.actor.email}
+                    size="sm"
+                  />
+                ) : (
+                  <span className={styles.accountIcon} aria-hidden="true">
+                    <UserIcon size={18} strokeWidth={2.1} />
+                  </span>
+                )}
+                <div className={styles.accountCopy}>
+                  <strong>{session?.actor.displayName ?? 'Профиль'}</strong>
+                  <span>{accountLabel}</span>
+                </div>
+              </div>
+              <button
+                className={styles.signOutButton}
+                type="button"
+                onClick={handleSignOut}
+              >
+                Выйти
+              </button>
+            </MoreGroup>
+          ) : null}
+          {isBackupsVisible ? (
+            <MoreGroup title="Резервные копии">
               <button
                 className={styles.listAction}
                 type="button"
                 disabled={isBackupBusy}
-                onClick={() => void handleRestoreBackup()}
+                onClick={() => void handleDownloadBackup()}
+              >
+                <span className={styles.listIcon} aria-hidden="true">
+                  <DownloadIcon size={19} strokeWidth={2} />
+                </span>
+                <span className={styles.listText}>{downloadBackupLabel}</span>
+              </button>
+              <button
+                className={styles.listAction}
+                type="button"
+                disabled={isBackupBusy}
+                onClick={handleOpenBackupFilePicker}
               >
                 <span className={styles.listIcon} aria-hidden="true">
                   <UploadIcon size={19} strokeWidth={2} />
                 </span>
-                <span className={styles.listText}>{restoreBackupLabel}</span>
+                <span className={styles.listText}>{previewBackupLabel}</span>
               </button>
-            ) : null}
-            {backupProgress ? (
-              <BackupProgressView progress={backupProgress} />
-            ) : null}
-            <div className={styles.backupMessages} aria-live="polite">
-              {backupStatus ? (
-                <p className={styles.backupStatus}>{backupStatus}</p>
+              <input
+                ref={backupFileInputRef}
+                hidden
+                type="file"
+                aria-label="Файл резервной копии"
+                accept=".json,application/json,text/json,text/plain,application/octet-stream,*/*"
+                disabled={isBackupBusy}
+                onChange={(event) => void handlePreviewBackupFile(event)}
+              />
+              {backupRestoreCandidate ? (
+                <button
+                  className={styles.listAction}
+                  type="button"
+                  disabled={isBackupBusy}
+                  onClick={() => void handleRestoreBackup()}
+                >
+                  <span className={styles.listIcon} aria-hidden="true">
+                    <UploadIcon size={19} strokeWidth={2} />
+                  </span>
+                  <span className={styles.listText}>{restoreBackupLabel}</span>
+                </button>
               ) : null}
-              {backupError ? (
-                <p className={styles.backupError}>{backupError}</p>
+              {backupProgress ? (
+                <BackupProgressView progress={backupProgress} />
               ) : null}
-            </div>
-          </section>
-        </>
-      ) : null}
+              <div className={styles.backupMessages} aria-live="polite">
+                {backupStatus ? (
+                  <p className={styles.backupStatus}>{backupStatus}</p>
+                ) : null}
+                {backupError ? (
+                  <p className={styles.backupError}>{backupError}</p>
+                ) : null}
+              </div>
+            </MoreGroup>
+          ) : null}
+        </div>
+        <div className={styles.column}>
+          <MoreGroup title="Разделы">
+            {isProfileVisible ? (
+              <MoreActionLink
+                icon={<EditIcon size={19} strokeWidth={2} />}
+                label="Профиль"
+                to="/profile"
+              />
+            ) : null}
+            <MoreActionLink
+              ref={appearanceLink}
+              state="from-more"
+              icon={<SunIcon size={19} strokeWidth={2} />}
+              label="Оформление"
+              to="/more/appearance"
+            />
+            <MoreActionLink
+              icon={<ChatIcon size={19} strokeWidth={2} />}
+              label="Контакты"
+              to="/contacts"
+            />
+            {isAdminVisible ? (
+              <MoreActionLink
+                icon={<GearIcon size={19} strokeWidth={2} />}
+                label="Admin"
+                to="/admin"
+              />
+            ) : null}
+          </MoreGroup>
+          {appUpdate || session ? (
+            <MoreGroup title="Настройки">
+              {appUpdate ? (
+                <button
+                  className={styles.listAction}
+                  type="button"
+                  disabled={appUpdate.busy}
+                  onClick={appUpdate.check}
+                >
+                  <span className={styles.listIcon} aria-hidden="true">
+                    <DownloadIcon size={19} strokeWidth={2} />
+                  </span>
+                  <span>
+                    {appUpdate.checking
+                      ? 'Проверяем обновление…'
+                      : 'Проверить обновление'}
+                    {appUpdate.installedVersion
+                      ? ` · ${appUpdate.installedVersion}`
+                      : ''}
+                  </span>
+                </button>
+              ) : null}
+              {session ? (
+                <MoreActionLink
+                  icon={<BellIcon size={19} strokeWidth={2} />}
+                  label="Уведомления"
+                  to="/notifications/settings"
+                />
+              ) : null}
+              {session ? (
+                <MoreActionLink
+                  icon={<GearIcon size={19} strokeWidth={2} />}
+                  label="API и интеграции"
+                  to="/integrations/api"
+                />
+              ) : null}
+            </MoreGroup>
+          ) : null}
+        </div>
+      </div>
 
       {isWorkspaceParticipantsOpen && isSharedWorkspace ? (
         <WorkspaceParticipantsDialog
@@ -675,118 +692,6 @@ export function MorePage() {
           }}
         />
       ) : null}
-
-      <section className={styles.controlList} aria-label="Настройки">
-        {appUpdate ? (
-          <button
-            className={styles.listAction}
-            type="button"
-            disabled={appUpdate.busy}
-            onClick={appUpdate.check}
-          >
-            <span className={styles.listIcon} aria-hidden="true">
-              <DownloadIcon size={19} strokeWidth={2} />
-            </span>
-            <span>
-              {appUpdate.checking
-                ? 'Проверяем обновление…'
-                : 'Проверить обновление'}
-              {appUpdate.installedVersion
-                ? ` · ${appUpdate.installedVersion}`
-                : ''}
-            </span>
-          </button>
-        ) : null}
-        <button
-          className={styles.listAction}
-          type="button"
-          aria-pressed={isDark}
-          onClick={toggleTheme}
-        >
-          <span className={styles.listIcon} aria-hidden="true">
-            {isDark ? (
-              <SunIcon size={19} strokeWidth={2} />
-            ) : (
-              <MoonIcon size={19} strokeWidth={2} />
-            )}
-          </span>
-          <span>{themeLabel}</span>
-        </button>
-        {session ? (
-          <MoreActionLink
-            icon={<BellIcon size={19} strokeWidth={2} />}
-            label="Уведомления"
-            to="/notifications/settings"
-          />
-        ) : null}
-        {session ? (
-          <MoreActionLink
-            icon={<GearIcon size={19} strokeWidth={2} />}
-            label="API и интеграции"
-            to="/integrations/api"
-          />
-        ) : null}
-      </section>
-
-      {isPersonalWorkspace ? <WinterCatControls /> : null}
-
-      <p className={styles.sectionLabel}>Разделы</p>
-      <section className={styles.controlList} aria-label="Разделы">
-        {isProfileVisible ? (
-          <MoreActionLink
-            icon={<EditIcon size={19} strokeWidth={2} />}
-            label="Профиль"
-            to="/profile"
-          />
-        ) : null}
-        <MoreActionLink
-          icon={<ChatIcon size={19} strokeWidth={2} />}
-          label="Контакты"
-          to="/contacts"
-        />
-        {isAdminVisible ? (
-          <MoreActionLink
-            icon={<GearIcon size={19} strokeWidth={2} />}
-            label="Admin"
-            to="/admin"
-          />
-        ) : null}
-      </section>
-    </section>
-  )
-}
-
-const winterControls = [
-  ['visible', 'Новогодний кот', HeartIcon],
-  ['animated', 'Анимация кота', LightningIcon],
-  ['purr', 'Мурчание кота', PlayIcon],
-] as const
-
-function WinterCatControls() {
-  const todayKey = getTodayDate(usePlannerTimeZone())
-  const settings = useWinterCatSettings()
-  if (!getWinterGreeting(todayKey)) return null
-
-  return (
-    <section className={styles.controlList} aria-label="Новогоднее оформление">
-      {winterControls.map(([key, label, Icon]) =>
-        key === 'visible' || settings.visible ? (
-          <button
-            key={key}
-            className={styles.listAction}
-            type="button"
-            aria-pressed={settings[key]}
-            onClick={() => settings.toggle(key)}
-          >
-            <span className={styles.listIcon} aria-hidden="true">
-              <Icon size={19} />
-            </span>
-            <span>
-              {label} · {settings[key] ? 'Вкл.' : 'Выкл.'}
-            </span>
-          </button>
-        ) : null,
-      )}
     </section>
   )
 }
@@ -806,12 +711,14 @@ interface BackupProgressState extends UserBackupTransferProgress {
 interface MoreActionLinkProps {
   icon: ReactNode
   label: string
+  ref?: Ref<HTMLAnchorElement>
+  state?: string
   to: string
 }
 
-function MoreActionLink({ icon, label, to }: MoreActionLinkProps) {
+function MoreActionLink({ icon, label, ref, state, to }: MoreActionLinkProps) {
   return (
-    <Link className={styles.listAction} to={to}>
+    <Link ref={ref} className={styles.listAction} state={state} to={to}>
       <span className={styles.listIcon} aria-hidden="true">
         {icon}
       </span>
