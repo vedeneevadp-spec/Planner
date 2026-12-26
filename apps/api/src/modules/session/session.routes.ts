@@ -454,7 +454,7 @@ function resolveOptionalSessionContext(request: FastifyRequest) {
   }
 }
 
-function resolveRequiredSessionContext(request: FastifyRequest) {
+export function resolveRequiredSessionContext(request: FastifyRequest) {
   const authContext = getRequestAuth(request)
 
   if (authContext) {

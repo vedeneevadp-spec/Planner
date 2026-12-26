@@ -338,6 +338,16 @@ export {
   newEmojiAssetInputSchema,
   newEmojiSetInputSchema,
 } from './emoji-set.js'
+export {
+  type FeedbackInput,
+  feedbackInputSchema,
+  type FeedbackList,
+  feedbackListSchema,
+  feedbackReceiptSchema,
+  type FeedbackRecord,
+  feedbackRecordSchema,
+  feedbackReplySchema,
+} from './feedback.js'
 export * from './google-auth.js'
 export type {
   Habit,

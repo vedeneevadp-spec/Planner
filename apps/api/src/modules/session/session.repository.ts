@@ -5,6 +5,7 @@ import type {
 } from '@planner/contracts'
 
 import type { AuthenticatedRequestContext } from '../../bootstrap/request-auth.js'
+import type { FeedbackRepository } from '../feedback/feedback.repository.js'
 import type {
   AdminUserRecord,
   ReceivedWorkspaceInvitationRecord,
@@ -24,6 +25,7 @@ import type {
 } from './session.model.js'
 
 export interface SessionRepository {
+  readonly feedback: FeedbackRepository
   resolve(context: SessionContext): Promise<SessionSnapshot>
   deleteUserAccount(
     session: SessionSnapshot,

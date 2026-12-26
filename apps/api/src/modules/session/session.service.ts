@@ -46,6 +46,10 @@ export class SessionService {
     this.profileAvatarStorage = profileAvatarStorage
   }
 
+  get feedback() {
+    return this.repository.feedback
+  }
+
   async resolveSession(
     context: SessionContext,
     options: { fresh?: boolean } = {},

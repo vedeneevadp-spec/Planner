@@ -3,6 +3,7 @@ import type { OpenAPIV3 } from 'openapi-types'
 
 import { authorizationQuerySchema } from '../modules/auth/oauth.routes.js'
 import { dailyPlanQuerySchema } from '../modules/daily-plans/daily-plan.routes.js'
+import { feedbackQuerySchema } from '../modules/feedback/feedback.routes.js'
 import { weeklyStatsQuerySchema } from '../modules/life-spheres/life-sphere.routes.js'
 import { ritualStepDraftDeleteQuerySchema } from '../modules/self-care/self-care.routes.js'
 import { adminUserDeleteQuerySchema } from '../modules/session/session.routes.js'
@@ -298,6 +299,74 @@ export function createPaths(): OpenAPIV3.PathsObject {
         summary: 'Leave the current shared workspace',
         tags: ['session'],
       }),
+    },
+    '/api/v1/feedback': {
+      post: {
+        operationId: 'submitFeedback',
+        tags: ['session'],
+        summary: 'Оставить обращение',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          parameter('requiredWorkspaceIdHeader'),
+          parameter('actorUserIdHeader'),
+        ],
+        requestBody: jsonRequestBody('FeedbackInput'),
+        responses: {
+          200: jsonResponse('FeedbackReceipt'),
+          400: errorResponse(),
+          401: errorResponse(),
+          403: errorResponse(),
+          409: errorResponse(),
+          429: errorResponse(),
+        },
+      },
+    },
+    '/api/v1/admin/feedback': {
+      get: {
+        operationId: 'listFeedback',
+        tags: ['session'],
+        summary: 'Обращения для владельца приложения',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          parameter('requiredWorkspaceIdHeader'),
+          parameter('actorUserIdHeader'),
+          ...contractQueryParameters(feedbackQuerySchema),
+        ],
+        responses: {
+          200: jsonResponse('FeedbackList'),
+          400: errorResponse(),
+          401: errorResponse(),
+          403: errorResponse(),
+        },
+      },
+    },
+    '/api/v1/admin/feedback/{number}/reply': {
+      post: {
+        operationId: 'replyToFeedback',
+        tags: ['session'],
+        summary: 'Ответить автору обращения',
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          parameter('requiredWorkspaceIdHeader'),
+          parameter('actorUserIdHeader'),
+          {
+            name: 'number',
+            in: 'path',
+            required: true,
+            schema: { type: 'integer', minimum: 1, maximum: 2147483647 },
+          },
+        ],
+        requestBody: jsonRequestBody('FeedbackReply'),
+        responses: {
+          204: emptyResponse('Ответ отправлен'),
+          400: errorResponse(),
+          401: errorResponse(),
+          403: errorResponse(),
+          404: errorResponse(),
+          409: errorResponse(),
+          503: errorResponse(),
+        },
+      },
     },
     '/api/v1/admin/users': {
       get: {
