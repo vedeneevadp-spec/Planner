@@ -79,7 +79,7 @@ public class PlannerTaskNotificationJobService extends JobService {
             // Check the durable account again immediately before the mutation.
             if (Thread.currentThread().isInterrupted()) return false;
             if (!entry.belongsTo(PlannerWidgetAuthSessionStore.read(this))) { discard(entry); return true; }
-            client.completeTask(session.accessToken, entry.taskId(), entry.expectedVersion());
+            client.completeTask(session.accessToken, entry);
             discard(entry);
             PlannerTaskNotifications.notifyTaskChanged();
             PlannerWidgetSyncScheduler.schedule(this, true);

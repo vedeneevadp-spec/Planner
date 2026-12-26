@@ -19,18 +19,22 @@ public class PlannerWidgetStorageInstrumentedTest {
         context.getSharedPreferences("CapacitorStorage", Context.MODE_PRIVATE).edit()
             .remove("planner.widget.sync.config")
             .remove("planner.widget.pending-completed-task-ids")
+            .remove("planner.widget.pending.actions")
             .remove("planner.widget.pending.writeEpoch").commit();
     }
 
-    @Test public void staleAcknowledgementCannotRemoveTheSameTaskFromANewGeneration() {
+    @Test public void staleAcknowledgementCannotRemoveTheSameTaskFromANewGeneration() throws Exception {
         String id = "0198a620-1d00-7000-8000-000000000001";
         assertTrue(PlannerWidgetStorage.writeSyncConfig(context,
             new PlannerWidgetSyncConfig("https://example.test", "workspace", "UTC", "0")));
-        assertTrue(PlannerWidgetStorage.storePendingCompletedTaskId(context, id));
+        assertTrue(PlannerWidgetStorage.storePendingCompletedTaskId(context, id, 7));
+        assertTrue(PlannerWidgetStorage.storePendingCompletedTaskId(context, id, 8));
+        assertEquals(7, PlannerWidgetStorage.readPendingActions(context).getJSONObject(id).getInt("expectedVersion"));
         assertTrue(PlannerWidgetStorage.writeSyncConfig(context,
             new PlannerWidgetSyncConfig("https://example.test", "workspace", "UTC", "1")));
         assertTrue(PlannerWidgetStorage.readPendingCompletedTaskIds(context).isEmpty());
-        assertTrue(PlannerWidgetStorage.storePendingCompletedTaskId(context, id));
+        assertTrue(PlannerWidgetStorage.storePendingCompletedTaskId(context, id, 9));
+        assertEquals(9, PlannerWidgetStorage.readPendingActions(context).getJSONObject(id).getInt("expectedVersion"));
         PlannerWidgetStorage.ackPendingCompletedTaskIds(context, Collections.singletonList(id), "0");
         assertEquals(Collections.singletonList(id), PlannerWidgetStorage.readPendingCompletedTaskIds(context));
         PlannerWidgetStorage.ackPendingCompletedTaskIds(context, Collections.singletonList(id), "1");

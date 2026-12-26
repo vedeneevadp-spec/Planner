@@ -15,7 +15,7 @@ public class PlannerWidgetSnapshotFactoryTest {
     @Test
     public void buildSnapshot_mergesFreshPlannerSelfCareAndCleaningData() throws Exception {
         JSONArray tasks = new JSONArray()
-            .put(task("task-today", "План на день", "todo", "2026-08-24", null, null))
+            .put(task("task-today", "План на день", "todo", "2026-08-24", null, null).put("version", 7))
             .put(task("task-overdue", "Просроченная", "in_progress", "2026-08-23", null, null))
             .put(
                 task("task-done", "Уже выполнено", "done", "2026-08-24", null, null)
@@ -64,6 +64,8 @@ public class PlannerWidgetSnapshotFactoryTest {
         assertEquals(1, snapshot.getInt("doneTodayCount"));
         assertEquals(1, snapshot.getInt("overdueCount"));
         assertEquals(4, widgetTasks.length());
+        assertEquals(7, PlannerWidgetContract.parseSnapshot(snapshot.toString()).tasks.get(2).taskVersion);
+        assertEquals(0, PlannerWidgetContract.parseSnapshot(snapshot.toString()).tasks.get(0).taskVersion);
         assertEquals("task-overdue", widgetTasks.getJSONObject(0).getString("id"));
         assertEquals("cleaning:clean-1", widgetTasks.getJSONObject(1).getString("id"));
         assertEquals("task-today", widgetTasks.getJSONObject(2).getString("id"));

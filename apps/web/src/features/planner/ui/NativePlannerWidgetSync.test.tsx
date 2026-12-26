@@ -7,6 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Task } from '@/entities/task'
 import { rememberWorkspaceWriteEpoch } from '@/shared/lib/api-client'
 
+import type { readPendingNativePlannerWidgetCompletedTasks } from '../lib/native-planner-widget'
+import type * as PlannerApi from '../lib/planner-api'
+import { PlannerApiUnavailableError } from '../model/planner-error-policy'
 import { NativePlannerWidgetSync } from './NativePlannerWidgetSync'
 
 interface PlannerStub {
@@ -69,11 +72,12 @@ const mocks = vi.hoisted(() => ({
   persistNativePlannerWidgetSnapshot:
     vi.fn<(snapshot: unknown) => Promise<void>>(),
   readPendingNativePlannerWidgetCompletedTasks:
-    vi.fn<() => Promise<string[]>>(),
+    vi.fn<typeof readPendingNativePlannerWidgetCompletedTasks>(),
   createPlannerApiClient: vi.fn<() => unknown>(),
   createCleaningApiClient: vi.fn<() => unknown>(),
   createSelfCareSyncClient: vi.fn<() => unknown>(),
-  enqueuePlannerOfflineMutation: vi.fn<(input: unknown) => Promise<null>>(),
+  enqueuePlannerOfflineMutation:
+    vi.fn<(input: unknown, options: unknown) => Promise<unknown>>(),
   loadCachedLifeSphereRecords: vi.fn<(workspaceId: string) => Promise<[]>>(),
   loadCachedTaskRecords: vi.fn<(workspaceId: string) => Promise<[]>>(),
   replaceCachedLifeSphereRecords:
@@ -127,13 +131,14 @@ vi.mock('@/features/session', () => ({
   useSessionAuth: () => mocks.useSessionAuth(),
 }))
 
-vi.mock('../lib/planner-api', () => ({
+vi.mock('../lib/planner-api', async (importOriginal) => ({
+  ...(await importOriginal<typeof PlannerApi>()),
   createPlannerApiClient: () => mocks.createPlannerApiClient(),
 }))
 
 vi.mock('../lib/offline-planner-store', () => ({
-  enqueuePlannerOfflineMutation: (input: unknown) =>
-    mocks.enqueuePlannerOfflineMutation(input),
+  enqueuePlannerOfflineMutation: (input: unknown, options: unknown) =>
+    mocks.enqueuePlannerOfflineMutation(input, options),
   isPlannerOfflineStorageAvailable: () => true,
   loadCachedLifeSphereRecords: (workspaceId: string) =>
     mocks.loadCachedLifeSphereRecords(workspaceId),
@@ -547,6 +552,67 @@ describe('NativePlannerWidgetSync', () => {
     expect(mocks.persistNativePlannerWidgetSnapshot).not.toHaveBeenCalled()
   })
 
+  it.each(['fresh', 'offline', 'stale', 'returned-again'])(
+    'проверяет более свежее нажатие виджета при завершённой задаче в кэше (%s)',
+    async (mode) => {
+      const task = {
+        ...createTaskRecord({ id: baseTask.id, title: baseTask.title }),
+        version: 3,
+      }
+      const action = {
+        expectedVersion: 3,
+        mutationId: '01922222-2222-7222-8222-222222222222',
+        completion: { instantUtc: '2026-12-25T20:57:00.000Z', timeZone: 'UTC' },
+      }
+      const getTask =
+        mode === 'offline'
+          ? vi.fn().mockRejectedValue(new PlannerApiUnavailableError())
+          : vi
+              .fn()
+              .mockResolvedValue(
+                mode === 'stale'
+                  ? { ...task, status: 'done', version: 2 }
+                  : { ...task, version: mode === 'returned-again' ? 5 : 3 },
+              )
+      const setTaskStatus = vi
+        .fn()
+        .mockResolvedValue({ ...task, status: 'done', version: 4 })
+      const setActive = vi.fn()
+      mocks.createPlannerApiClient.mockReturnValue({ getTask, setTaskStatus })
+      mocks.usePlanner.mockReturnValue(
+        createPlannerStub({
+          tasks: [{ ...baseTask, status: 'done', version: 2 }],
+          setTaskStatus: setActive,
+        }),
+      )
+      mocks.readPendingNativePlannerWidgetCompletedTasks.mockResolvedValue([
+        { taskId: task.id, action },
+      ])
+      mocks.enqueuePlannerOfflineMutation.mockResolvedValue({ id: 'queued' })
+      renderSync()
+      await waitFor(() => expect(getTask).toHaveBeenCalledWith(task.id))
+      const ack = mocks.ackPendingNativePlannerWidgetCompletedTasks
+      if (mode === 'fresh' || mode === 'returned-again') {
+        await waitFor(() => expect(ack).toHaveBeenCalledWith([task.id], '0'))
+      } else {
+        expect(ack).not.toHaveBeenCalled()
+      }
+      expect(setActive).not.toHaveBeenCalled()
+      if (mode === 'fresh') {
+        expect(setTaskStatus).toHaveBeenCalledExactlyOnceWith(task.id, {
+          ...action,
+          status: 'done',
+        })
+      } else expect(setTaskStatus).not.toHaveBeenCalled()
+      if (mode === 'returned-again') {
+        expect(mocks.enqueuePlannerOfflineMutation).toHaveBeenCalledWith(
+          expect.objectContaining({ expectedVersion: 3, taskId: task.id }),
+          { widgetConflictVersion: 5 },
+        )
+      }
+    },
+  )
+
   it('acknowledges pending ids that are already completed locally', async () => {
     const setTaskStatus = vi.fn()
 
@@ -569,6 +635,91 @@ describe('NativePlannerWidgetSync', () => {
     })
     expect(setTaskStatus).not.toHaveBeenCalled()
   })
+
+  it.each([1, undefined])(
+    'не перезаписывает возврат задачи в личном пространстве из общего, версия %s',
+    async (expectedVersion) => {
+      const task = {
+        ...createTaskRecord({ id: 'new-task', title: 'Показания' }),
+        version: 3,
+      }
+      const setTaskStatus = vi.fn()
+      mocks.createPlannerApiClient.mockReturnValue({
+        getTaskReadModel: vi.fn().mockResolvedValue({ items: [task] }),
+        listLifeSpheres: vi.fn().mockResolvedValue([]),
+        setTaskStatus,
+      })
+      mocks.useSessionFeatureReadiness.mockReturnValue(
+        createSessionFeatureReadinessStub(createSessionStub('shared')),
+      )
+      mocks.usePlanner.mockReturnValue(createPlannerStub())
+      mocks.enqueuePlannerOfflineMutation.mockResolvedValue({ id: 'queued' })
+      mocks.readPendingNativePlannerWidgetCompletedTasks.mockResolvedValue([
+        {
+          taskId: task.id,
+          action: {
+            ...(expectedVersion ? { expectedVersion } : {}),
+            mutationId: '01922222-2222-7222-8222-222222222222',
+            completion: {
+              instantUtc: '2026-12-25T20:57:00.000Z',
+              timeZone: 'UTC',
+            },
+          },
+        },
+      ])
+      renderSync()
+      await waitFor(() =>
+        expect(
+          mocks.ackPendingNativePlannerWidgetCompletedTasks,
+        ).toHaveBeenCalledWith([task.id], '0'),
+      )
+      expect(mocks.enqueuePlannerOfflineMutation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          taskId: task.id,
+          statusValue: 'done',
+          expectedVersion: expectedVersion ?? task.version,
+        }),
+        { widgetConflictVersion: 3 },
+      )
+      expect(setTaskStatus).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each([true, false])(
+    'запрашивает отсутствующую в кэше задачу и подтверждает только сохранённое действие, сеть %s',
+    async (online) => {
+      const task = createTaskRecord({ id: 'new-task', title: 'Показания' })
+      const getTask = online
+        ? vi.fn().mockResolvedValue(task)
+        : vi.fn().mockRejectedValue(new PlannerApiUnavailableError())
+      const setTaskStatus = vi
+        .fn()
+        .mockResolvedValue({ ...task, status: 'done', version: 2 })
+      mocks.createPlannerApiClient.mockReturnValue({ getTask, setTaskStatus })
+      mocks.usePlanner.mockReturnValue(createPlannerStub({ tasks: [] }))
+      mocks.readPendingNativePlannerWidgetCompletedTasks.mockResolvedValue([
+        task.id,
+      ])
+      renderSync()
+      await waitFor(() => expect(getTask).toHaveBeenCalledWith(task.id))
+      if (online) {
+        await waitFor(() =>
+          expect(
+            mocks.ackPendingNativePlannerWidgetCompletedTasks,
+          ).toHaveBeenCalledWith([task.id], '0'),
+        )
+        expect(setTaskStatus).toHaveBeenCalledWith(task.id, {
+          expectedVersion: 1,
+          status: 'done',
+        })
+      } else {
+        expect(setTaskStatus).not.toHaveBeenCalled()
+        expect(
+          mocks.ackPendingNativePlannerWidgetCompletedTasks,
+        ).not.toHaveBeenCalled()
+      }
+    },
+  )
 
   it('builds the widget from personal workspace tasks when a shared workspace is open', async () => {
     const personalTask = createTaskRecord({
@@ -616,55 +767,95 @@ describe('NativePlannerWidgetSync', () => {
     expect(isRecord(supplementalData.selfCare)).toBe(true)
   })
 
-  it('acknowledges personal widget completions while a shared workspace is open', async () => {
-    const personalTask = createTaskRecord({
-      id: 'personal-task',
-      title: 'Personal task',
-      workspaceId: 'personal-workspace',
-    })
-    const completedPersonalTask = {
-      ...personalTask,
-      completedAt: '2026-05-09T10:00:00.000Z',
-      status: 'done' as const,
-      updatedAt: '2026-05-09T10:00:00.000Z',
-      version: 2,
-    }
-    const setTaskStatus = vi.fn().mockResolvedValue(completedPersonalTask)
-
-    mocks.createPlannerApiClient.mockReturnValue({
-      getTaskReadModel: vi.fn().mockResolvedValue({
-        items: [personalTask],
-      }),
-      listLifeSpheres: vi.fn().mockResolvedValue([]),
-      setTaskStatus,
-    })
-    mocks.readPendingNativePlannerWidgetCompletedTasks.mockResolvedValue([
-      'personal-task',
-    ])
-    mocks.useSessionFeatureReadiness.mockReturnValue(
-      createSessionFeatureReadinessStub(createSessionStub('shared')),
-    )
-    mocks.usePlanner.mockReturnValue(
-      createPlannerStub({
-        tasks: [{ ...baseTask, id: 'shared-task', title: 'Shared task' }],
-      }),
-    )
-
-    renderSync()
-
-    await waitFor(() => {
-      expect(setTaskStatus).toHaveBeenCalledWith('personal-task', {
-        expectedVersion: 1,
-        status: 'done',
+  it.each(['online', 'offline', 'unavailable'])(
+    'завершение виджета при открытом общем пространстве, режим %s',
+    async (mode) => {
+      const personalTask = createTaskRecord({
+        id: 'personal-task',
+        title: 'Personal task',
+        workspaceId: 'personal-workspace',
       })
-    })
-    await waitFor(() => {
-      expect(
-        mocks.ackPendingNativePlannerWidgetCompletedTasks,
-      ).toHaveBeenCalledWith(['personal-task'], '0')
-    })
-    expect(mocks.enqueuePlannerOfflineMutation).not.toHaveBeenCalled()
-  })
+      const completedPersonalTask = {
+        ...personalTask,
+        completedAt: '2026-05-09T10:00:00.000Z',
+        status: 'done' as const,
+        updatedAt: '2026-05-09T10:00:00.000Z',
+        version: 2,
+      }
+      const setTaskStatus = vi.fn().mockResolvedValue(completedPersonalTask)
+      if (mode !== 'online')
+        setTaskStatus.mockRejectedValue(new PlannerApiUnavailableError())
+      if (mode === 'offline')
+        mocks.enqueuePlannerOfflineMutation.mockResolvedValue({ id: 'stored' })
+
+      mocks.createPlannerApiClient.mockReturnValue({
+        getTaskReadModel: vi.fn().mockResolvedValue({
+          items: [personalTask],
+        }),
+        listLifeSpheres: vi.fn().mockResolvedValue([]),
+        setTaskStatus,
+      })
+      const action = {
+        mutationId: '01922222-2222-7222-8222-222222222222',
+        completion: {
+          instantUtc: '2026-12-25T20:57:00.000Z',
+          timeZone: 'Europe/Moscow',
+        },
+      }
+      mocks.readPendingNativePlannerWidgetCompletedTasks.mockResolvedValue([
+        { taskId: 'personal-task', action },
+      ])
+      mocks.useSessionFeatureReadiness.mockReturnValue(
+        createSessionFeatureReadinessStub(createSessionStub('shared')),
+      )
+      mocks.usePlanner.mockReturnValue(
+        createPlannerStub({
+          tasks: [{ ...baseTask, id: 'shared-task', title: 'Shared task' }],
+        }),
+      )
+
+      renderSync()
+
+      await waitFor(() => {
+        expect(setTaskStatus).toHaveBeenCalledWith('personal-task', {
+          ...action,
+          expectedVersion: 1,
+          status: 'done',
+        })
+      })
+      if (mode !== 'online') {
+        await waitFor(() =>
+          expect(
+            mocks.enqueuePlannerOfflineMutation.mock.calls[0],
+          ).toMatchObject([
+            {
+              ...action,
+              taskId: 'personal-task',
+              expectedVersion: 1,
+            },
+            {
+              optimisticTask: {
+                completedAt: action.completion.instantUtc,
+                status: 'done',
+              },
+            },
+          ]),
+        )
+        expect(mocks.upsertCachedTaskRecord).not.toHaveBeenCalled()
+      } else expect(mocks.enqueuePlannerOfflineMutation).not.toHaveBeenCalled()
+      if (mode === 'unavailable') {
+        expect(
+          mocks.ackPendingNativePlannerWidgetCompletedTasks,
+        ).not.toHaveBeenCalled()
+      } else {
+        await waitFor(() => {
+          expect(
+            mocks.ackPendingNativePlannerWidgetCompletedTasks,
+          ).toHaveBeenCalledWith(['personal-task'], '0')
+        })
+      }
+    },
+  )
 
   it('completes and acknowledges cleaning tasks queued by the widget', async () => {
     const cleaningApi = {

@@ -165,7 +165,9 @@ final class PlannerWidgetSnapshotFactory {
         String urgency = task.optString("urgency", "not_urgent");
         JSONObject value = new JSONObject();
 
-        value.put("canComplete", true);
+        value.put("canComplete", !PlannerTaskCompletion.hasUncheckedItems(task));
+        int version = task.optInt("version", 0);
+        if (version > 0) value.put("taskVersion", version);
         value.put("color", normalizeColor(sphere == null ? null : nullableString(sphere, "color")));
         value.put("dateBucket", dateBucket);
         value.put(

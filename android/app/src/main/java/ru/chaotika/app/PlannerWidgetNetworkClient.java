@@ -30,12 +30,10 @@ final class PlannerWidgetNetworkClient {
         return getObject("/api/v1/tasks/" + taskId, accessToken);
     }
 
-    JSONObject completeTask(String accessToken, String taskId, int expectedVersion)
+    JSONObject completeTask(String accessToken, PlannerTaskNotification entry)
         throws IOException, JSONException, PlannerWidgetHttpException {
-        JSONObject body = new JSONObject();
-        body.put("status", "done");
-        body.put("expectedVersion", expectedVersion);
-        return requestObject("/api/v1/tasks/" + taskId + "/status", "PATCH", accessToken, body.toString(), null);
+        return requestObject("/api/v1/tasks/" + entry.taskId() + "/status", "PATCH", accessToken,
+            entry.statusBody().toString(), null);
     }
 
     PlannerWidgetRemoteData loadWidgetData(String accessToken, String dateKey)

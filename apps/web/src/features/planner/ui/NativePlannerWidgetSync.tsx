@@ -3,6 +3,7 @@ import type {
   SelfCareDashboardResponse,
   TaskRecord,
 } from '@planner/contracts'
+import { uncheckedItems } from '@planner/contracts'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { useNavigate } from 'react-router'
@@ -35,6 +36,7 @@ import {
   getDeviceTimeZone,
 } from '@/shared/time/time.service'
 
+import type { NativeCompletionAction } from '../lib/native-planner-widget'
 import {
   ackPendingNativePlannerWidgetCompletedTasks,
   addNativePlannerWidgetResumeListener,
@@ -58,13 +60,18 @@ import {
 import {
   createPlannerApiClient,
   type PlannerApiClient,
+  PlannerApiError,
 } from '../lib/planner-api'
 import { usePlanner } from '../lib/usePlanner'
 import {
   PlannerApiUnavailableError,
   shouldKeepOptimisticMutation,
 } from '../model/planner-error-policy'
-import { replaceTaskRecord, toPlannerTask } from '../model/planner-records'
+import {
+  createOptimisticTaskStatusRecord,
+  replaceTaskRecord,
+  toPlannerTask,
+} from '../model/planner-records'
 
 interface NativeCompletionSyncResult {
   didCompleteTask: boolean
@@ -97,12 +104,17 @@ interface NativeWidgetPlannerRef {
   cleaningQueryKey: NativeWidgetCleaningQueryKey
   cleaningToday: CleaningTodayResponse | undefined
   isActivePersonalWorkspace: boolean
+  refreshActive: () => Promise<void>
   isLoading: boolean
   personalApi: PlannerApiClient | null
   personalTaskQueryKey: NativeWidgetTaskQueryKey
   personalWorkspaceId: string | undefined
   selfCareDashboard: SelfCareDashboardResponse | undefined
-  setActiveTaskStatus: (taskId: string, status: TaskStatus) => Promise<boolean>
+  setActiveTaskStatus: (
+    taskId: string,
+    status: TaskStatus,
+    action?: NativeCompletionAction,
+  ) => Promise<boolean>
   spheres: Sphere[]
   taskRecords: TaskRecord[]
   tasks: Task[]
@@ -304,6 +316,7 @@ export function NativePlannerWidgetSync() {
     personalTaskQueryKey,
     personalWorkspaceId,
     selfCareDashboard: selfCareQuery.data,
+    refreshActive: refreshActivePlanner,
     setActiveTaskStatus: activePlanner.setTaskStatus,
     spheres: widgetSpheres,
     taskRecords: isActivePersonalWorkspace ? [] : personalTaskRecords,
@@ -357,6 +370,7 @@ export function NativePlannerWidgetSync() {
       personalTaskQueryKey,
       personalWorkspaceId,
       selfCareDashboard: selfCareQuery.data,
+      refreshActive: refreshActivePlanner,
       setActiveTaskStatus: activePlanner.setTaskStatus,
       spheres: widgetSpheres,
       taskRecords: isActivePersonalWorkspace ? [] : personalTaskRecords,
@@ -365,6 +379,7 @@ export function NativePlannerWidgetSync() {
     }
   }, [
     activePlanner.setTaskStatus,
+    refreshActivePlanner,
     cleaningQuery.data,
     cleaningQueryKey,
     isActivePersonalWorkspace,
@@ -408,6 +423,7 @@ export function NativePlannerWidgetSync() {
     async (
       taskId: string,
       planner: NativeWidgetPlannerRef,
+      action?: NativeCompletionAction,
     ): Promise<boolean> => {
       const cleaningTaskId = getNativePlannerWidgetCleaningTaskId(taskId)
 
@@ -456,37 +472,98 @@ export function NativePlannerWidgetSync() {
         }
       }
 
-      const task = planner.tasks.find((candidate) => candidate.id === taskId)
-
-      if (!task || !isActiveTaskStatus(task.status)) {
-        recordClientEvent('widget_completion_replayed', {
-          activePersonalWorkspace: planner.isActivePersonalWorkspace,
-          reason: task ? 'already_completed' : 'missing_local_task',
-        })
-
-        return true
-      }
-
-      if (planner.isActivePersonalWorkspace) {
-        return planner.setActiveTaskStatus(taskId, 'done')
-      }
-
-      const taskRecord = planner.taskRecords.find(
+      const {
+        personalApi: api,
+        actorUserId,
+        personalWorkspaceId: workspaceId,
+      } = planner
+      if (!actorUserId || !workspaceId) return false
+      const epoch = api?.writeEpoch ?? '0'
+      // Фоновое обновление виджета могло увидеть возврат раньше приложения.
+      // Старый статус «выполнено» не подтверждает более новое нажатие.
+      const expected = action?.expectedVersion ?? 1
+      const cached = planner.tasks.find(
+        (candidate) =>
+          candidate.id === taskId && (candidate.version ?? 1) >= expected,
+      )
+      let record = planner.taskRecords.find(
         (candidate) => candidate.id === taskId,
       )
-
-      if (!taskRecord || !planner.actorUserId || !planner.personalWorkspaceId) {
-        return false
+      if (!cached) {
+        // Фоновая загрузка виджета может опередить кэш приложения.
+        if (!api) return false
+        try {
+          record = await api.getTask(taskId)
+        } catch (error) {
+          return (
+            error instanceof PlannerApiError &&
+            error.status === 404 &&
+            error.code === 'task_not_found' &&
+            plannerRef.current.actorUserId === actorUserId &&
+            plannerRef.current.personalWorkspaceId === workspaceId &&
+            readWorkspaceWriteEpoch(workspaceId) === epoch
+          )
+        }
+        const current = plannerRef.current
+        if (
+          !record ||
+          record.id !== taskId ||
+          record.version < expected ||
+          record.workspaceId !== workspaceId ||
+          current.actorUserId !== actorUserId ||
+          current.personalWorkspaceId !== workspaceId ||
+          readWorkspaceWriteEpoch(workspaceId) !== epoch
+        )
+          return false
       }
+      const task = cached ?? record
+      if (!task) return false
+      if (task.status === 'done' || record?.deletedAt) return true
 
-      return completePersonalWidgetTask({
-        actorUserId: planner.actorUserId,
-        api: planner.personalApi,
+      // Старые клиенты не сохраняли версию. Только у первой версии точно
+      // не было более позднего возврата или изменения с другого устройства.
+      const version = task.version ?? 1
+      if (
+        !isActiveTaskStatus(task.status) ||
+        version !== expected ||
+        ((!cached || !planner.isActivePersonalWorkspace) &&
+          uncheckedItems(task.checklist).length)
+      ) {
+        const saved = await enqueuePlannerOfflineMutation(
+          {
+            ...action,
+            actorUserId,
+            workspaceId,
+            taskId,
+            type: 'task.status.update',
+            statusValue: 'done',
+            expectedVersion: action?.expectedVersion ?? version,
+            possiblySent: false,
+          },
+          { widgetConflictVersion: version },
+        )
+        if (saved && planner.isActivePersonalWorkspace)
+          void planner.refreshActive()
+        return Boolean(saved)
+      }
+      if (cached && planner.isActivePersonalWorkspace) {
+        return action
+          ? planner.setActiveTaskStatus(taskId, 'done', action)
+          : planner.setActiveTaskStatus(taskId, 'done')
+      }
+      if (!record) return false
+      const completed = await completePersonalWidgetTask({
+        action,
+        actorUserId,
+        api,
         queryClient,
         taskQueryKey: planner.personalTaskQueryKey,
-        taskRecord,
-        workspaceId: planner.personalWorkspaceId,
+        taskRecord: record,
+        workspaceId,
       })
+      if (completed && planner.isActivePersonalWorkspace)
+        void planner.refreshActive()
+      return completed
     },
     [queryClient],
   )
@@ -508,23 +585,31 @@ export function NativePlannerWidgetSync() {
 
       completionSyncPromiseRef.current = (async () => {
         const writeEpoch = planner.personalApi?.writeEpoch ?? '0'
-        const taskIds = [
-          ...new Set(
-            await readPendingNativePlannerWidgetCompletedTasks(writeEpoch),
+        const pendingTasks =
+          await readPendingNativePlannerWidgetCompletedTasks(writeEpoch)
+        const actions = new Map(
+          pendingTasks.map((entry) =>
+            typeof entry === 'string'
+              ? ([entry, undefined] as const)
+              : ([entry.taskId, entry.action] as const),
           ),
-        ]
+        )
+        const taskIds = [...actions.keys()]
         const acknowledgedTaskIds: string[] = []
         let didCompleteTask = false
 
-        for (const taskId of taskIds) {
+        const isCurrent = () => {
           const current = plannerRef.current
-          if (
-            !planner.personalWorkspaceId ||
-            current.personalWorkspaceId !== planner.personalWorkspaceId ||
-            current.actorUserId !== planner.actorUserId ||
-            (current.personalApi?.writeEpoch ?? '0') !== writeEpoch ||
-            readWorkspaceWriteEpoch(planner.personalWorkspaceId) !== writeEpoch
-          ) {
+          return (
+            planner.personalWorkspaceId &&
+            current.personalWorkspaceId === planner.personalWorkspaceId &&
+            current.actorUserId === planner.actorUserId &&
+            (current.personalApi?.writeEpoch ?? '0') === writeEpoch &&
+            readWorkspaceWriteEpoch(planner.personalWorkspaceId) === writeEpoch
+          )
+        }
+        for (const taskId of taskIds) {
+          if (!isCurrent()) {
             // A bridge response or a previous command can finish after restore.
             // Never hand the old IDs to a newly created client or acknowledge
             // IDs that may now belong to a newer native queue generation.
@@ -540,7 +625,14 @@ export function NativePlannerWidgetSync() {
             continue
           }
 
-          const didUpdateTask = await completeWidgetTask(taskId, planner)
+          const didUpdateTask = await completeWidgetTask(
+            taskId,
+            planner,
+            actions.get(taskId),
+          )
+
+          if (!isCurrent())
+            return { didCompleteTask, hasPendingCompletions: false }
 
           if (didUpdateTask) {
             didCompleteTask = true
@@ -713,6 +805,11 @@ export function NativePlannerWidgetSync() {
     }
 
     let isDisposed = false
+    function retryPending() {
+      deferredCompletedTaskIdsRef.current.clear()
+      syncFromNativeWidget()
+    }
+    window.addEventListener('online', retryPending)
     const listenerHandlePromise = addNativePlannerWidgetResumeListener(() => {
       if (isDisposed) {
         return
@@ -720,11 +817,12 @@ export function NativePlannerWidgetSync() {
 
       consumePendingRoute()
       void refreshWidgetData()
-      syncFromNativeWidget()
+      retryPending()
     })
 
     return () => {
       isDisposed = true
+      window.removeEventListener('online', retryPending)
       void listenerHandlePromise
         .then((handle) => {
           void handle.remove()
@@ -826,6 +924,7 @@ async function loadPersonalWidgetCleaningToday(
 }
 
 async function completePersonalWidgetTask({
+  action,
   actorUserId,
   api,
   queryClient,
@@ -833,6 +932,7 @@ async function completePersonalWidgetTask({
   taskRecord,
   workspaceId,
 }: {
+  action: NativeCompletionAction | undefined
   actorUserId: string
   api: PlannerApiClient | null
   queryClient: ReturnType<typeof useQueryClient>
@@ -840,64 +940,75 @@ async function completePersonalWidgetTask({
   taskRecord: TaskRecord
   workspaceId: string
 }): Promise<boolean> {
-  const previousTaskRecords =
-    queryClient.getQueryData<TaskRecord[]>(taskQueryKey)
-  const now = new Date().toISOString()
-  const optimisticTask = {
-    ...taskRecord,
-    completedAt: now,
-    status: 'done' as const,
-    updatedAt: now,
-    version: taskRecord.version + 1,
-  }
-
-  queryClient.setQueryData<TaskRecord[]>(taskQueryKey, (current = []) =>
-    replaceTaskRecord(current, optimisticTask),
-  )
-  await upsertCachedTaskRecord(workspaceId, optimisticTask)
-
+  const epoch = api?.writeEpoch ?? '0'
+  let nextTask: TaskRecord
   try {
-    if (!api) {
-      throw new PlannerApiUnavailableError()
-    }
-
-    const nextTask = await api.setTaskStatus(taskRecord.id, {
-      expectedVersion: taskRecord.version,
+    if (!api) throw new PlannerApiUnavailableError()
+    nextTask = await api.setTaskStatus(taskRecord.id, {
+      ...action,
+      expectedVersion: action?.expectedVersion ?? taskRecord.version,
       status: 'done',
     })
-
-    queryClient.setQueryData<TaskRecord[]>(taskQueryKey, (current = []) =>
-      replaceTaskRecord(current, nextTask),
-    )
-    await upsertCachedTaskRecord(workspaceId, nextTask)
-
-    return true
   } catch (error) {
-    if (shouldKeepOptimisticMutation(error)) {
-      await enqueuePlannerOfflineMutation({
+    if (
+      error instanceof PlannerApiError &&
+      error.code === 'task_version_conflict' &&
+      readWorkspaceWriteEpoch(workspaceId) === epoch
+    ) {
+      const queued = await enqueuePlannerOfflineMutation(
+        {
+          ...action,
+          actorUserId,
+          workspaceId,
+          taskId: taskRecord.id,
+          type: 'task.status.update',
+          statusValue: 'done',
+          expectedVersion: action?.expectedVersion ?? taskRecord.version,
+        },
+        { widgetConflictVersion: taskRecord.version },
+      )
+      return Boolean(queued)
+    }
+    if (
+      !shouldKeepOptimisticMutation(error) ||
+      readWorkspaceWriteEpoch(workspaceId) !== epoch
+    )
+      return false
+    // Commit the cached status and the outbox entry together before telling
+    // Android to forget the tap. Either one on its own can lose a completion.
+    const optimisticTask = createOptimisticTaskStatusRecord(
+      taskRecord,
+      'done',
+      undefined,
+      action?.completion.instantUtc,
+    )
+    const queued = await enqueuePlannerOfflineMutation(
+      {
+        ...action,
         actorUserId,
-        expectedVersion: taskRecord.version,
+        expectedVersion: action?.expectedVersion ?? taskRecord.version,
         statusValue: 'done',
         taskId: taskRecord.id,
         type: 'task.status.update',
         workspaceId,
-      })
-      recordClientEvent(
-        'widget_completion_queued',
-        {
-          reason: 'offline_or_auth_deferred',
-        },
-        { level: 'warn' },
-      )
-
-      return true
-    }
-
-    if (previousTaskRecords) {
-      queryClient.setQueryData(taskQueryKey, previousTaskRecords)
-      await replaceCachedTaskRecords(workspaceId, previousTaskRecords)
-    }
-
-    return false
+      },
+      { optimisticTask },
+    )
+    if (!queued) return false
+    recordClientEvent(
+      'widget_completion_queued',
+      { reason: 'offline_or_auth_deferred' },
+      { level: 'warn' },
+    )
+    queryClient.setQueryData<TaskRecord[]>(taskQueryKey, (current = []) =>
+      replaceTaskRecord(current, optimisticTask),
+    )
+    return true
   }
+  if (readWorkspaceWriteEpoch(workspaceId) !== epoch) return false
+  queryClient.setQueryData<TaskRecord[]>(taskQueryKey, (current = []) =>
+    replaceTaskRecord(current, nextTask),
+  )
+  await upsertCachedTaskRecord(workspaceId, nextTask)
+  return true
 }

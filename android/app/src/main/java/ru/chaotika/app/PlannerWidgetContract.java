@@ -163,7 +163,8 @@ final class PlannerWidgetContract {
             parseDateBucket(value.optString("dateBucket", isOverdue ? "overdue" : "today")),
             parseVisualTone(value.optString("visualTone", "default")),
             source,
-            value.optBoolean("canComplete", !"self_care".equals(source))
+            value.optBoolean("canComplete", !"self_care".equals(source)),
+            value.optInt("taskVersion", 0)
         );
     }
 
@@ -326,6 +327,7 @@ final class PlannerWidgetSnapshot {
 final class PlannerWidgetTask {
     final String id;
     final boolean canComplete;
+    final int taskVersion;
     final String color;
     final String dateBucket;
     final String icon;
@@ -345,7 +347,8 @@ final class PlannerWidgetTask {
         String dateBucket,
         String visualTone,
         String source,
-        boolean canComplete
+        boolean canComplete,
+        int taskVersion
     ) {
         this.id = id;
         this.title = title;
@@ -357,5 +360,6 @@ final class PlannerWidgetTask {
         this.visualTone = visualTone;
         this.source = source;
         this.canComplete = canComplete;
+        this.taskVersion = taskVersion;
     }
 }

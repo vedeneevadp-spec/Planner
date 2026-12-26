@@ -114,6 +114,16 @@ describe('native planner widget snapshot', () => {
     capacitorMocks.refresh.mockResolvedValue(undefined)
   })
 
+  it('передаёт версию показанной задачи в снимке виджета', () => {
+    expect(
+      buildNativePlannerWidgetSnapshot(
+        [{ ...baseTask, version: 7 }],
+        [],
+        new Date(2026, 4, 9, 12),
+      ).tasks[0]?.taskVersion,
+    ).toBe(7)
+  })
+
   it('prioritizes overdue, today, tomorrow and unscheduled tasks for the Android widget', () => {
     const snapshot = buildNativePlannerWidgetSnapshot(
       [
@@ -415,6 +425,25 @@ describe('native planner widget snapshot', () => {
     await expect(
       readPendingNativePlannerWidgetCompletedTasks(),
     ).resolves.toEqual(['task-1', 'task-2'])
+  })
+
+  it('сохраняет время нажатия и команду после полуночи, читает старый формат', async () => {
+    const action = {
+      expectedVersion: 7,
+      mutationId: '01922222-2222-7222-8222-222222222222',
+      completion: {
+        instantUtc: '2026-12-25T20:57:00.000Z',
+        timeZone: 'Europe/Moscow',
+      },
+    }
+    capacitorMocks.readPendingCompletedTasks.mockResolvedValue({
+      taskIds: ['old', 'new'],
+      actions: { new: action },
+      writeEpoch: '1',
+    })
+    await expect(
+      readPendingNativePlannerWidgetCompletedTasks('1'),
+    ).resolves.toEqual(['old', { taskId: 'new', action }])
   })
 
   it('does not relabel native completions after restore', async () => {

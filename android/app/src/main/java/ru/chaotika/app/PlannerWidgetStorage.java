@@ -24,6 +24,7 @@ final class PlannerWidgetStorage {
     static final String ACTION_ADD_TASK = "ru.chaotika.app.action.ADD_TASK_FROM_WIDGET";
     static final String ACTION_OPEN_TODAY = "ru.chaotika.app.action.OPEN_TODAY_FROM_WIDGET";
     static final String ACTION_REFRESH_WIDGET = "ru.chaotika.app.action.REFRESH_WIDGET";
+    static final String EXTRA_WIDGET_TASK_VERSION = "ru.chaotika.app.extra.WIDGET_TASK_VERSION";
     static final String EXTRA_WIDGET_TASK_ID = "ru.chaotika.app.extra.WIDGET_TASK_ID";
     static final String EXTRA_WIDGET_ROUTE = "ru.chaotika.app.extra.WIDGET_ROUTE";
     static final String SNAPSHOT_KEY = "planner.widget.today.snapshot";
@@ -36,6 +37,7 @@ final class PlannerWidgetStorage {
     private static final String SHOW_CLEANING_KEY = "planner.widget.show-cleaning";
     private static final String SHOW_SELF_CARE_KEY = "planner.widget.show-self-care";
     private static final String PENDING_COMPLETED_TASK_IDS_KEY = "planner.widget.pending-completed-task-ids";
+    private static final String PENDING_ACTIONS_KEY = "planner.widget.pending.actions";
     private static final String PENDING_ROUTE_KEY = "planner.widget.pending-route";
     private static final String PREFERENCES_NAME = "CapacitorStorage";
     private static final String SYNC_CONFIG_KEY = "planner.widget.sync.config";
@@ -62,6 +64,14 @@ final class PlannerWidgetStorage {
         removePendingCompletedTaskIds(context, pendingTaskIds);
 
         return pendingTaskIds;
+    }
+
+    static synchronized JSONObject readPendingActions(Context context) {
+        try {
+            return new JSONObject(getPreferences(context).getString(PENDING_ACTIONS_KEY, "{}"));
+        } catch (JSONException exception) {
+            return new JSONObject();
+        }
     }
 
     static synchronized List<String> readPendingCompletedTaskIds(Context context) {
@@ -95,9 +105,11 @@ final class PlannerWidgetStorage {
         Set<String> storedTaskIds = preferences.getStringSet(PENDING_COMPLETED_TASK_IDS_KEY, Collections.emptySet());
         Set<String> nextTaskIds = new LinkedHashSet<>(storedTaskIds);
 
+        JSONObject actions = readPendingActions(context);
         for (String taskId : completedTaskIds) {
             if (isSupportedTaskId(taskId)) {
                 nextTaskIds.remove(taskId);
+                actions.remove(taskId);
             }
         }
 
@@ -108,9 +120,10 @@ final class PlannerWidgetStorage {
         SharedPreferences.Editor editor = preferences.edit();
 
         if (nextTaskIds.isEmpty()) {
-            editor.remove(PENDING_COMPLETED_TASK_IDS_KEY);
+            editor.remove(PENDING_COMPLETED_TASK_IDS_KEY).remove(PENDING_ACTIONS_KEY);
         } else {
-            editor.putStringSet(PENDING_COMPLETED_TASK_IDS_KEY, nextTaskIds);
+            editor.putStringSet(PENDING_COMPLETED_TASK_IDS_KEY, nextTaskIds)
+                .putString(PENDING_ACTIONS_KEY, actions.toString());
         }
 
         editor.apply();
@@ -244,7 +257,7 @@ final class PlannerWidgetStorage {
         return getPreferences(context).getString("planner.widget.pending.writeEpoch", "0");
     }
 
-    static synchronized boolean storePendingCompletedTaskId(Context context, String taskId) {
+    static synchronized boolean storePendingCompletedTaskId(Context context, String taskId, int taskVersion) {
         if (!isSupportedTaskId(taskId)) {
             return false;
         }
@@ -256,12 +269,19 @@ final class PlannerWidgetStorage {
 
         PlannerWidgetSyncConfig config = readSyncConfig(context);
         String epoch = config == null ? "0" : config.writeEpoch;
-        if (!epoch.equals(readPendingWriteEpoch(context))) pendingTaskIds.clear();
-        pendingTaskIds.add(taskId);
-        preferences.edit().putStringSet(PENDING_COMPLETED_TASK_IDS_KEY, pendingTaskIds)
+        boolean sameEpoch = epoch.equals(readPendingWriteEpoch(context));
+        if (!sameEpoch) pendingTaskIds.clear();
+        if (!pendingTaskIds.add(taskId)) return true;
+        JSONObject actions = sameEpoch ? readPendingActions(context) : new JSONObject();
+        try {
+            JSONObject action = PlannerTaskCompletion.capture(System.currentTimeMillis(),
+                config == null ? null : config.timeZone);
+            if (taskVersion > 0) action.put("expectedVersion", taskVersion);
+            actions.put(taskId, action);
+        } catch (JSONException exception) { return false; }
+        return preferences.edit().putStringSet(PENDING_COMPLETED_TASK_IDS_KEY, pendingTaskIds)
+            .putString(PENDING_ACTIONS_KEY, actions.toString())
             .putString("planner.widget.pending.writeEpoch", epoch).commit();
-
-        return true;
     }
 
     static void storePendingRouteFromIntent(Context context, Intent intent) {

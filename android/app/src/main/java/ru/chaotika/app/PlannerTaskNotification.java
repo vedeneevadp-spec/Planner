@@ -80,6 +80,20 @@ final class PlannerTaskNotification {
         } catch (JSONException exception) { throw new IllegalStateException(exception); }
     }
 
+    PlannerTaskNotification completedAt(long timestamp, String timeZone) {
+        JSONObject next = withState(PENDING, 0).toJson();
+        try {
+            next.put("action", PlannerTaskCompletion.capture(timestamp, timeZone));
+            return parse(next.toString());
+        } catch (JSONException exception) { throw new IllegalStateException(exception); }
+    }
+
+    JSONObject statusBody() throws JSONException {
+        JSONObject action = toJson().optJSONObject("action");
+        JSONObject body = action == null ? new JSONObject() : action;
+        return body.put("status", "done").put("expectedVersion", expectedVersion());
+    }
+
     PlannerTaskNotification withExpectedVersion(int version) {
         JSONObject next = toJson();
         try {
