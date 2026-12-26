@@ -133,7 +133,7 @@
     ]
   },
   "dependencies": {
-    "nodemailer": "^10.6.10",
+    "nodemailer": "^10.6.11",
     "pg": "^8.23.1"
   },
   "overrides": {
@@ -146,9 +146,9 @@
     "xcode": {
       "uuid": "11.1.1"
     },
-    "glob": "15.0.9",
+    "glob": "15.0.10",
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.21"
+      "minimatch": "11.0.22"
     }
   },
   "devDependencies": {
