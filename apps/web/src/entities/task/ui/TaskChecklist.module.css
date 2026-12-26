@@ -1,0 +1,405 @@
+.editor,
+.view {
+  container-type: inline-size;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+  padding: 0.75rem 0 0;
+  color: var(--text);
+  font-size: 0.94rem;
+}
+.editor {
+  flex: none;
+  grid-column: 1 / -1;
+}
+.editor[data-empty] {
+  border: 0;
+  padding-block: 0;
+}
+.editor[data-empty] > .link {
+  background: var(--accent-muted);
+  padding-inline: 0.8rem;
+}
+.editor button,
+.heading,
+.heading h3,
+.groupHeader,
+.row,
+.tools,
+.check,
+.undo,
+.badge {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.editor button {
+  justify-content: center;
+  flex: none;
+  min-height: 2.25rem;
+  padding: 0 0.5rem;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 999px;
+  color: var(--text-soft);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.87rem;
+}
+.editor button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.editor button:enabled:hover,
+.editor button[aria-expanded='true']:last-child {
+  background: var(--accent-muted-strong);
+  color: var(--accent-strong);
+}
+.editor :is(input, button):focus-visible,
+.check input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.editor .link,
+.editor .addGroup,
+.heading,
+.heading h3 svg,
+.editor .groupHeader button,
+.groupHeader {
+  color: var(--accent-strong);
+}
+.heading {
+  flex-wrap: wrap;
+  margin-bottom: 0.6rem;
+  font-size: 0.85rem;
+}
+.heading h3 {
+  margin: 0 auto 0 0;
+  font: inherit;
+  font-weight: 650;
+  font-size: 1rem;
+  color: var(--text);
+}
+.count,
+.undo {
+  font-size: 0.8rem;
+  font-weight: 400;
+  color: var(--text-soft);
+}
+.limit {
+  margin: 0.35rem 0.3rem 0.65rem;
+  font-size: 0.88rem;
+  color: var(--text-soft);
+  line-height: 1.35;
+}
+.count b {
+  display: none;
+}
+.emptyHint {
+  color: var(--text-soft);
+  font-size: 0.83rem;
+  margin: 0.55rem 0.35rem;
+  line-height: 1.4;
+}
+.row input[data-checked]:not(:focus) {
+  color: var(--text-soft);
+  text-decoration: line-through;
+}
+.checkedMark {
+  display: inline-grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--success-bg);
+  color: var(--success);
+  width: 1.35rem;
+  height: 1.35rem;
+}
+.checkedMark svg {
+  width: 0.95rem;
+}
+.editor .addGroup {
+  padding-inline: 0.8rem;
+  background: var(--accent-muted);
+}
+.groups {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 0.75rem;
+}
+.group {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--field-bg-muted);
+  padding: 0 0.5rem;
+}
+.group:last-child:nth-child(odd) {
+  grid-column: 1/-1;
+}
+.groupHeader {
+  background: var(--accent-muted);
+  border-radius: 12px 12px 0 0;
+  margin: 0 -0.5rem;
+  padding: 0.2rem 0.28rem;
+  gap: 0;
+}
+.groupHeader button:first-child[aria-expanded='false'] svg {
+  transform: rotate(-90deg);
+}
+.editor input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  padding: 0.45rem 0.25rem;
+  font: inherit;
+  font-size: 0.95rem;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-radius: 6px;
+  scroll-margin-block: 4.5rem;
+}
+.groupHeader input {
+  font-weight: 650;
+}
+.editor input::placeholder {
+  color: var(--text-soft);
+}
+.row {
+  min-height: 2.65rem;
+  gap: 0.1rem;
+  border-bottom: 1px solid var(--line);
+}
+.row button {
+  padding-inline: 0.3rem;
+}
+.row button:first-child {
+  cursor: grab;
+}
+.group .link {
+  min-height: 2.65rem;
+}
+.tools {
+  padding: 0.35rem 0;
+  flex-wrap: wrap;
+}
+.tools button {
+  background: var(--field-bg-strong);
+  font-size: 0.8rem;
+  padding: 0.3rem 0.6rem;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.editor .danger {
+  color: var(--danger);
+}
+.undo {
+  position: sticky;
+  bottom: calc(0.65rem + var(--safe-area-bottom));
+  z-index: 1;
+  margin-top: 0.35rem;
+  padding: 0.22rem 0.3rem 0.22rem 0.8rem;
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--surface-overlay);
+  box-shadow: var(--shadow);
+  gap: 0.12rem;
+}
+.undo span {
+  margin-right: auto;
+  overflow-wrap: anywhere;
+}
+.undo .link {
+  font-weight: 650;
+}
+.badge {
+  display: inline-flex;
+  flex: none;
+  padding: 0.24rem 0.58rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  background: var(--accent-muted);
+  color: var(--accent-strong);
+  white-space: nowrap;
+  line-height: 1.25;
+}
+.badge svg {
+  width: 15px;
+  height: 15px;
+}
+.heading progress {
+  width: 5rem;
+  height: 0.46rem;
+  appearance: none;
+  border: 0;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--line);
+}
+.heading progress::-webkit-progress-bar {
+  background: var(--line);
+}
+.heading progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 5px;
+}
+.heading progress::-moz-progress-bar {
+  background: var(--accent);
+}
+.view .groupHeader {
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 0.65rem 0.8rem;
+  gap: 0.7rem;
+  overflow-wrap: anywhere;
+}
+.view .groupHeader span {
+  flex: none;
+  white-space: nowrap;
+  font-size: 0.83rem;
+}
+.check {
+  align-items: flex-start;
+  min-height: 2.8rem;
+  gap: 0.65rem;
+  padding: 0.65rem 0.4rem;
+  line-height: 1.5;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+.check + .check {
+  border-top: 1px solid var(--line);
+}
+.check input {
+  flex: none;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: 0.13rem 0 0;
+  accent-color: var(--accent);
+  cursor: inherit;
+}
+.check input:checked + span {
+  color: var(--text-soft);
+  text-decoration: line-through;
+}
+.check:has(input:disabled) {
+  cursor: default;
+}
+.overlay {
+  grid-template-columns: minmax(0, 1fr);
+  overflow: auto;
+  z-index: 300;
+  overflow-wrap: anywhere;
+}
+.overlay > div {
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--surface-elevated);
+}
+.promptActions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+.promptActions button {
+  min-width: 0;
+  min-height: 2.75rem;
+  white-space: normal;
+  cursor: pointer;
+}
+.promptActions [data-destructive] {
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-color: var(--danger-border-strong);
+}
+@media (max-width: 560px) {
+  .promptActions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .overlay {
+    padding-block: calc(1rem + var(--safe-area-top))
+      calc(1rem + var(--safe-area-bottom));
+  }
+}
+.warning {
+  max-height: 48dvh;
+  overflow: auto;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.warning ul {
+  padding-left: 1.35rem;
+  margin: 0.7rem 0;
+}
+@container (max-width:555px) {
+  .groups {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .heading {
+    gap: 0.16rem;
+  }
+  .heading h3 {
+    font-size: 0.95rem;
+  }
+  .editor .addGroup {
+    padding-inline: 0.55rem;
+    font-size: 0.83rem;
+    gap: 0.15rem;
+  }
+  .editor input {
+    font-size: 1rem;
+  }
+  .editor .groupHeader button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .editor .row button {
+    min-width: 40px;
+    min-height: 44px;
+  }
+  .editor .heading button,
+  .editor .tools button,
+  .editor .link {
+    min-height: 44px;
+  }
+  .heading button:last-child {
+    min-width: 44px;
+  }
+}
+@container (max-width:372px) {
+  .count > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .count b {
+    display: inline-grid;
+    place-items: center;
+    min-width: 1.4rem;
+    padding-inline: 0.28rem;
+    border-radius: 999px;
+    background: var(--accent-muted);
+    color: var(--accent-strong);
+    font-weight: 600;
+  }
+}
+@container (max-width: 320px) {
+  .editor .addGroup {
+    padding-inline: 0.4rem;
+  }
+  .editor .addGroup svg {
+    display: none;
+  }
+  .editor .addGroup span {
+    max-width: 5rem;
+    line-height: 1.1;
+    white-space: normal;
+  }
+}

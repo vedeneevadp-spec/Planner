@@ -1,3 +1,5 @@
+import { mergeChecklistProgress } from '@planner/contracts'
+
 import {
   addDateDays,
   addDateMonthsClamped,
@@ -72,6 +74,9 @@ export function buildRecurringGhostTasks(
       return [
         {
           ...task,
+          ...(task.checklist
+            ? { checklist: mergeChecklistProgress(task.checklist) }
+            : {}),
           completedAt: null,
           dueDate: task.dueDate === task.plannedDate ? dateKey : null,
           id: `${task.id}:recurring:${dateKey}`,

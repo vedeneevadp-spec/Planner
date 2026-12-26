@@ -1,4 +1,7 @@
-import type { TaskScheduleInput } from '@planner/contracts'
+import {
+  mergeChecklistProgress,
+  type TaskScheduleInput,
+} from '@planner/contracts'
 
 import { isBeforeDate } from '@/shared/lib/date'
 import { addDateDays, getDateKeyInTimeZone } from '@/shared/time/time.service'
@@ -278,6 +281,9 @@ export function addTask(
     importance: input.importance ?? 'not_important',
     necessity: input.necessity ?? 'desired',
     title: input.title.trim(),
+    ...(input.checklist?.length
+      ? { checklist: mergeChecklistProgress(input.checklist) }
+      : {}),
     note: input.note.trim(),
     project: input.project.trim(),
     projectId: input.projectId,
