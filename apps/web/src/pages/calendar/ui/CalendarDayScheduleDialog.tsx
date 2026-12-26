@@ -7,7 +7,7 @@ import {
   type TaskStatus,
   type TaskUpdateInput,
 } from '@/entities/task'
-import { TaskEditDialog } from '@/entities/task/ui'
+import { TaskChecklistView, TaskEditDialog } from '@/entities/task/ui'
 import { cx } from '@/shared/lib/classnames'
 import { formatShortDate, formatTimeRange } from '@/shared/lib/date'
 import {
@@ -24,6 +24,7 @@ import { TimePicker } from '@/shared/ui/TimePicker'
 import styles from './CalendarPage.module.css'
 
 interface CalendarDayScheduleDialogProps {
+  canCheckItem?: ((task: Task) => boolean) | undefined
   isTaskPending: (taskId: string) => boolean
   onClose: () => void
   onRemove: (taskId: string) => void
@@ -65,6 +66,7 @@ function formatTaskCount(value: number): string {
 }
 
 function CalendarDayScheduleTask({
+  canCheckItem,
   isTaskPending,
   onRemove,
   onSetPlannedDate,
@@ -254,6 +256,12 @@ function CalendarDayScheduleTask({
         ) : null}
       </div>
 
+      {task.checklist?.length ? (
+        <TaskChecklistView
+          task={task}
+          editable={!isPending && Boolean(canCheckItem?.(task))}
+        />
+      ) : null}
       <form className={styles.scheduleForm} onSubmit={handleSubmit}>
         <TimePicker
           className={styles.field}
@@ -314,6 +322,7 @@ function CalendarDayScheduleTask({
 }
 
 export function CalendarDayScheduleDialog({
+  canCheckItem,
   isTaskPending,
   onClose,
   onRemove,
@@ -363,6 +372,7 @@ export function CalendarDayScheduleDialog({
               task={task}
               todayKey={todayKey}
               spheres={spheres}
+              canCheckItem={canCheckItem}
               isTaskPending={isTaskPending}
               uploadedIcons={uploadedIcons}
               onRemove={onRemove}

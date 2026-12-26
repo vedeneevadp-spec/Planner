@@ -21,6 +21,7 @@ import {
 } from '@/shared/time/time.service'
 
 export interface TaskComposerDraft {
+  resumeExisting?: boolean
   dueDate?: string | null | undefined
   icon?: string | undefined
   isImportant?: boolean | undefined

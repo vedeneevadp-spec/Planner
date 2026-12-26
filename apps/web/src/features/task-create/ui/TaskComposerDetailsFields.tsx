@@ -3,6 +3,9 @@ import { useState } from 'react'
 import type { Sphere } from '@/entities/sphere'
 import { SpherePicker } from '@/entities/sphere'
 import {
+  getResourceFromValue,
+  getTaskNecessityLabel,
+  getTaskRecurrenceLabel,
   type ResourceValue,
   type RoutineTaskFormState,
   type TaskNecessity,
@@ -17,9 +20,14 @@ import {
   TaskNecessityPicker,
   TaskRecurrenceFields,
   TaskReminderPicker,
+  TaskResourceMeter,
 } from '@/entities/task/ui'
 import { cx } from '@/shared/lib/classnames'
-import type { UploadedIconAsset } from '@/shared/ui/Icon'
+import {
+  canRenderIconValue,
+  IconMark,
+  type UploadedIconAsset,
+} from '@/shared/ui/Icon'
 import { SelectPicker } from '@/shared/ui/SelectPicker'
 import { TimePicker } from '@/shared/ui/TimePicker'
 
@@ -35,6 +43,7 @@ interface WorkspaceUserOption {
 }
 
 interface TaskComposerDetailsFieldsProps {
+  compact?: boolean
   assigneeUserId: string
   canUseRecurrence: boolean
   confirmationFieldId: string
@@ -71,6 +80,7 @@ interface TaskComposerDetailsFieldsProps {
 }
 
 export function TaskComposerDetailsFields({
+  compact = false,
   assigneeUserId,
   canUseRecurrence,
   confirmationFieldId,
@@ -104,11 +114,117 @@ export function TaskComposerDetailsFields({
   onRoutineFormChange,
 }: TaskComposerDetailsFieldsProps) {
   const [isIconPickerOpen, setIsIconPickerOpen] = useState(false)
+  const [expanded, setExpanded] = useState('')
+  const sphere = spheres.find((s) => s.id === projectId)
+  const meter = getResourceFromValue(resource)
+  const options = [
+    {
+      key: 'sphere',
+      label: 'Сфера',
+      text: sphere?.name ?? getEmptyProjectLabel(),
+    },
+    {
+      key: 'recurrence',
+      label: 'Повтор',
+      text: recurrenceForm.isEnabled
+        ? getTaskRecurrenceLabel(recurrenceForm)
+        : 'Без повтора',
+    },
+    {
+      key: 'necessity',
+      label: 'Обязательность',
+      text: getTaskNecessityLabel(necessity),
+    },
+    {
+      key: 'resource',
+      label: 'Ресурс',
+      text: meter ? <TaskResourceMeter value={meter} /> : 'Ресурс',
+    },
+  ]
   const showMobileFinish = showTimeFields && Boolean(plannedStartTime)
 
+  const timing = (
+    <>
+      {' '}
+      {showMobileFinish ? (
+        <section
+          className={cx(styles.columnSection, styles.mobileFinishSection)}
+        >
+          <TimePicker
+            className={styles.field}
+            label="Финиш"
+            value={plannedEndTime}
+            disabled={!plannedDate || !plannedStartTime}
+            onChange={onPlannedEndTimeChange}
+          />
+        </section>
+      ) : null}
+      {isReminderAvailable ? (
+        <section
+          className={cx(
+            styles.columnSection,
+            styles.reminderSection,
+            showMobileFinish && styles.reminderWithFinish,
+          )}
+        >
+          <TaskReminderPicker
+            className={styles.field}
+            value={reminderOffsets}
+            onChange={onReminderOffsetsChange}
+          />
+        </section>
+      ) : null}
+    </>
+  )
   return (
     <div className={styles.columnPanel}>
-      <section className={cx(styles.columnSection, styles.projectSection)}>
+      {compact && timing}
+      {compact && (
+        <div
+          className={styles.summary}
+          role="group"
+          aria-label="Параметры задачи"
+        >
+          {options.map(({ key, label, text }) => (
+            <button
+              key={key}
+              type="button"
+              aria-expanded={key === expanded}
+              title={label}
+              onClick={() => setExpanded(expanded === key ? '' : key)}
+            >
+              {key === 'sphere' &&
+                sphere &&
+                canRenderIconValue(sphere.icon, uploadedIcons) && (
+                  <IconMark
+                    value={sphere.icon}
+                    uploadedIcons={uploadedIcons}
+                    className={styles.summaryIcon}
+                  />
+                )}
+              {text}
+              <svg
+                viewBox="0 0 16 16"
+                width="14"
+                height="14"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4 6l4 4 4-4"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          ))}
+        </div>
+      )}
+      <section
+        hidden={compact && expanded !== 'sphere'}
+        className={cx(styles.columnSection, styles.projectSection)}
+      >
         <div className={styles.projectIconRow}>
           <SpherePicker
             className={styles.fieldProject}
@@ -129,36 +245,7 @@ export function TaskComposerDetailsFields({
         </div>
       </section>
 
-      {showMobileFinish ? (
-        <section
-          className={cx(styles.columnSection, styles.mobileFinishSection)}
-        >
-          <TimePicker
-            className={styles.field}
-            label="Финиш"
-            value={plannedEndTime}
-            disabled={!plannedDate || !plannedStartTime}
-            onChange={onPlannedEndTimeChange}
-          />
-        </section>
-      ) : null}
-
-      {isReminderAvailable ? (
-        <section
-          className={cx(
-            styles.columnSection,
-            styles.reminderSection,
-            showMobileFinish && styles.reminderWithFinish,
-          )}
-        >
-          <TaskReminderPicker
-            className={styles.field}
-            value={reminderOffsets}
-            onChange={onReminderOffsetsChange}
-          />
-        </section>
-      ) : null}
-
+      {!compact && timing}
       {isSharedWorkspace ? (
         <section className={cx(styles.columnSection, styles.assigneeSection)}>
           <SelectPicker
@@ -205,7 +292,10 @@ export function TaskComposerDetailsFields({
         </section>
       ) : null}
 
-      <section className={cx(styles.columnSection, styles.necessitySection)}>
+      <section
+        hidden={compact && expanded !== 'necessity'}
+        className={cx(styles.columnSection, styles.necessitySection)}
+      >
         <TaskNecessityPicker
           className={styles.fieldNecessity}
           value={necessity}
@@ -224,7 +314,10 @@ export function TaskComposerDetailsFields({
       ) : null}
 
       {canUseRecurrence ? (
-        <section className={cx(styles.columnSection, styles.recurrenceSection)}>
+        <section
+          hidden={compact && expanded !== 'recurrence'}
+          className={cx(styles.columnSection, styles.recurrenceSection)}
+        >
           <TaskRecurrenceFields
             value={recurrenceForm}
             onChange={onRecurrenceChange}
@@ -232,7 +325,10 @@ export function TaskComposerDetailsFields({
         </section>
       ) : null}
 
-      <section className={cx(styles.columnSection, styles.resourceSection)}>
+      <section
+        hidden={compact && expanded !== 'resource'}
+        className={cx(styles.columnSection, styles.resourceSection)}
+      >
         <ResourcePicker
           className={styles.fieldResource}
           value={resource}

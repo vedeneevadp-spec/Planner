@@ -1,4 +1,11 @@
-import { lazy, type PointerEvent, Suspense, useRef, useState } from 'react'
+import {
+  lazy,
+  type PointerEvent,
+  Suspense,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 
 import { usePlannerTimeZone } from '@/features/session'
 import { addDateDays, getTodayDate } from '@/shared/time/time.service'
@@ -42,6 +49,7 @@ function PlannerTaskActionSnackbarContent({
 }) {
   const [nextStageTaskId, setNextStageTaskId] = useState<string | null>(null)
   const [swipeOffset, setSwipeOffset] = useState(0)
+  const noticeRef = useRef<HTMLDivElement>(null)
   const swipeStartRef = useRef<{
     pointerId: number
     x: number
@@ -54,6 +62,28 @@ function PlannerTaskActionSnackbarContent({
   const nextStageTask = nextStageTaskId
     ? (planner.tasks.find((task) => task.id === nextStageTaskId) ?? null)
     : null
+
+  // На телефоне действия переносятся на несколько строк. Оставляем последнюю
+  // задачу доступной для прокрутки, пока уведомление остаётся на экране.
+  useLayoutEffect(() => {
+    const notice = noticeRef.current
+    if (!notice) return
+    const style = document.documentElement.style
+    const measure = () => {
+      const inset = window.innerHeight - notice.getBoundingClientRect().top
+      style.setProperty('--task-notification-inset', Math.ceil(inset) + 'px')
+    }
+    measure()
+    const observer =
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+    observer?.observe(notice)
+    window.addEventListener('resize', measure)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', measure)
+      style.removeProperty('--task-notification-inset')
+    }
+  }, [])
 
   function handleSnackbarPointerDown(
     event: PointerEvent<HTMLDivElement>,
@@ -131,7 +161,9 @@ function PlannerTaskActionSnackbarContent({
   return (
     <>
       <div
+        ref={noticeRef}
         className={styles.snackbar}
+        data-task-notification=""
         role="status"
         aria-live="polite"
         style={snackbarSwipeStyle}

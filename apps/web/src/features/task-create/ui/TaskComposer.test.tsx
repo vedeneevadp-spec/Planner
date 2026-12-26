@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setTimeWithKeyboard } from '@/test/set-time'
 
 const mocks = vi.hoisted(() => ({
+  workspaceId: 'workspace-1',
   addTask: vi.fn(),
   createHabit: vi.fn(),
 }))
@@ -47,7 +48,7 @@ vi.mock('@/features/session', () => ({
     data: {
       actorUserId: 'user-1',
       workspace: { kind: 'personal' },
-      workspaceId: 'workspace-1',
+      workspaceId: mocks.workspaceId,
     },
   }),
   usePlannerTimeZone: () => 'Asia/Novosibirsk',
@@ -241,6 +242,63 @@ describe('TaskComposer', () => {
       ),
     )
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['Escape', 'фон', 'Закрыть', 'Отмена'])(
+    'повторное открытие через верхнюю кнопку после действия «%s»',
+    (action) => {
+      const open = (requestId: string) => (
+        <TaskComposer
+          initialPlannedDate={null}
+          openDraft={{ requestId, resumeExisting: true }}
+        />
+      )
+      const { rerender } = render(open('first'))
+      fireEvent.change(screen.getByRole('textbox', { name: 'Задача' }), {
+        target: { value: 'Показания' },
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Добавить список' }))
+      fireEvent.change(screen.getByLabelText('Пункт 1'), {
+        target: { value: 'Газ' },
+      })
+      if (action === 'Escape') fireEvent.keyDown(window, { key: 'Escape' })
+      else
+        fireEvent.click(
+          screen.getByRole('button', {
+            name: action === 'фон' ? 'Закрыть окно создания задачи' : action,
+          }),
+        )
+      expect(screen.queryByRole('dialog')).toBeNull()
+      rerender(open('second'))
+      expect(screen.getByRole('textbox', { name: 'Задача' })).toHaveValue(
+        action === 'Отмена' ? '' : 'Показания',
+      )
+      if (action === 'Отмена')
+        expect(screen.queryByLabelText('Пункт 1')).toBeNull()
+      else expect(screen.getByLabelText('Пункт 1')).toHaveValue('Газ')
+      expect(mocks.addTask).not.toHaveBeenCalled()
+    },
+  )
+
+  it('не открывает личный черновик в другом пространстве', () => {
+    const form = (requestId: string) => (
+      <TaskComposer
+        initialPlannedDate={null}
+        openDraft={{ requestId, resumeExisting: true }}
+      />
+    )
+    const { rerender } = render(form('personal'))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Задача' }), {
+      target: { value: 'Личный черновик' },
+    })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    try {
+      mocks.workspaceId = 'workspace-2'
+      rerender(form('other'))
+      expect(screen.getByRole('textbox', { name: 'Задача' })).toHaveValue('')
+    } finally {
+      mocks.workspaceId = 'workspace-1'
+    }
   })
 
   it('dismisses an imported draft with Escape without creating a task', () => {

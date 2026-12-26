@@ -1,4 +1,4 @@
-import type { WorkspaceUserRecord } from '@planner/contracts'
+import type { TaskChecklist, WorkspaceUserRecord } from '@planner/contracts'
 import { type FormEvent, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
@@ -14,6 +14,8 @@ import { ModalSurface } from '@/shared/ui/PlannerDialog/ModalSurface'
 import { SelectPicker } from '@/shared/ui/SelectPicker'
 import { TimePicker } from '@/shared/ui/TimePicker'
 
+import { cleanChecklist } from '../model/checklist'
+import { isActiveTaskStatus } from '../model/planner'
 import {
   buildRoutineTaskFromForm,
   createRoutineTaskFormFromRoutine,
@@ -36,6 +38,10 @@ import {
 } from '../model/task-recurrence'
 import { RoutineTaskFields } from './RoutineTaskFields'
 import styles from './TaskCard.module.css'
+import {
+  type ChecklistEditorHandle,
+  TaskChecklistEditor,
+} from './TaskChecklistEditor'
 import {
   ResourcePicker,
   TaskIconPickerDialog,
@@ -118,6 +124,13 @@ export function TaskEditDialog({
   const [recurrenceForm, setRecurrenceForm] = useState<TaskRecurrenceFormState>(
     () => createTaskRecurrenceFormFromRecurrence(task.recurrence),
   )
+  const [initialTask] = useState(task)
+  const [checklist, setChecklist] = useState<TaskChecklist>(
+    task.checklist ?? [],
+  )
+  const canEditChecklist = isActiveTaskStatus(initialTask.status)
+  const checklistRef = useRef<ChecklistEditorHandle>(null)
+  const isStale = task.version !== initialTask.version
   const [note, setNote] = useState(task.note)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const canManageConfirmation =
@@ -186,13 +199,13 @@ export function TaskEditDialog({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
-    if (submissionLockRef.current || isPending) {
+    if (submissionLockRef.current || isPending || isStale) {
       return
     }
 
     const normalizedTitle = title.trim()
 
-    if (!normalizedTitle) {
+    if (!normalizedTitle || checklistRef.current?.validate() === false) {
       return
     }
 
@@ -215,6 +228,13 @@ export function TaskEditDialog({
           : []
       isUpdated = await onUpdate(task.id, {
         assigneeUserId: isSharedWorkspace ? assigneeUserId || null : null,
+        ...(canEditChecklist &&
+        (checklist.length || initialTask.checklist?.length)
+          ? {
+              checklist: cleanChecklist(checklist),
+              expectedVersion: initialTask.version,
+            }
+          : {}),
         dueDate,
         icon,
         importance: isImportant ? 'important' : 'not_important',
@@ -296,7 +316,7 @@ export function TaskEditDialog({
             type="submit"
             aria-label={isSubmitting ? 'Сохраняем…' : 'Сохранить'}
             aria-busy={isSubmitting || undefined}
-            disabled={isSubmitPending || !title.trim()}
+            disabled={isSubmitPending || isStale || !title.trim()}
           >
             {isSubmitting ? (
               <span className={styles.submitSpinner} aria-hidden="true" />
@@ -331,6 +351,15 @@ export function TaskEditDialog({
                 </div>
               </section>
 
+              {canEditChecklist && (
+                <TaskChecklistEditor
+                  ref={checklistRef}
+                  className={styles.checklist}
+                  value={checklist}
+                  onChange={setChecklist}
+                  disabled={isSubmitPending || isStale}
+                />
+              )}
               <section
                 className={cx(styles.editorSection, styles.scheduleSection)}
               >
@@ -568,12 +597,17 @@ export function TaskEditDialog({
             />
           ) : null}
 
+          {isStale && !isSubmitPending && (
+            <p role="alert">
+              Задача изменилась. Откройте её заново перед сохранением.
+            </p>
+          )}
           <div className={styles.editorActions}>
             <button
               className={cx(styles.primaryButton, styles.footerPrimaryButton)}
               type="submit"
               aria-busy={isSubmitting || undefined}
-              disabled={isSubmitPending || !title.trim()}
+              disabled={isSubmitPending || isStale || !title.trim()}
             >
               <span className={styles.buttonIconStrong} aria-hidden="true">
                 {isSubmitting ? (

@@ -1,5 +1,6 @@
 import {
   type LifeSphereRecord,
+  type TaskNextStageInput,
   type TaskNextStageUndoInput,
   type TaskRecord,
   type TaskStageType,
@@ -79,12 +80,16 @@ interface UpdateSphereMutationVariables {
 }
 
 export interface ScheduleMutationVariables {
+  mutationId: string
   expectedVersion: number
   schedule: TaskScheduleInput
   taskId: string
 }
 
 export interface StatusMutationVariables {
+  mutationId: string
+  completion?: TaskNextStageInput['completion']
+  confirmedUncheckedIds?: string[] | undefined
   expectedVersion: number
   status: TaskStatus
   taskId: string
@@ -107,6 +112,8 @@ export interface TransferTaskToPersonalMutationVariables {
 }
 
 export interface CreateNextTaskStageMutationVariables {
+  completion?: TaskNextStageInput['completion']
+  confirmedUncheckedIds?: string[] | undefined
   chainId: string
   completeCurrent: boolean
   expectedVersion: number
@@ -400,6 +407,8 @@ export function usePlannerMutations({
     mutationFn: ({
       chainId,
       completeCurrent,
+      completion,
+      confirmedUncheckedIds,
       expectedVersion,
       nextTaskId,
       note,
@@ -411,6 +420,8 @@ export function usePlannerMutations({
       requirePlannerApi(plannerApi).createNextTaskStage(taskId, {
         chainId,
         completeCurrent,
+        completion,
+        confirmedUncheckedIds,
         expectedVersion,
         nextTaskId,
         ...(note !== undefined ? { note } : {}),
@@ -527,15 +538,25 @@ export function usePlannerMutations({
 
   const setTaskStatusMutation = useMutation({
     mutationFn: ({
+      mutationId,
       expectedVersion,
+      completion,
+      confirmedUncheckedIds,
       status,
       taskId,
     }: StatusMutationVariables) =>
       requirePlannerApi(plannerApi).setTaskStatus(taskId, {
+        mutationId,
         expectedVersion,
+        completion,
+        confirmedUncheckedIds,
         status,
       }),
-    onMutate: async ({ status, taskId }): Promise<PlannerMutationContext> => {
+    onMutate: async ({
+      status,
+      taskId,
+      completion,
+    }): Promise<PlannerMutationContext> => {
       setMutationErrorMessage(null)
       await queryClient.cancelQueries({ queryKey: taskQueryKey })
 
@@ -543,7 +564,12 @@ export function usePlannerMutations({
         queryClient.getQueryData<TaskRecord[]>(taskQueryKey) ?? []
       setPlannerTaskQueryData(queryClient, taskQueryKey, (current = []) =>
         updateTaskRecord(current, taskId, (task) =>
-          createOptimisticTaskStatusRecord(task, status),
+          createOptimisticTaskStatusRecord(
+            task,
+            status,
+            undefined,
+            completion?.instantUtc,
+          ),
         ),
       )
 
@@ -572,11 +598,13 @@ export function usePlannerMutations({
   const setTaskScheduleMutation = useMutation({
     mutationFn: ({
       expectedVersion,
+      mutationId,
       schedule,
       taskId,
     }: ScheduleMutationVariables) =>
       requirePlannerApi(plannerApi).setTaskSchedule(taskId, {
         expectedVersion,
+        mutationId,
         schedule,
       }),
     onMutate: async ({ schedule, taskId }): Promise<PlannerMutationContext> => {

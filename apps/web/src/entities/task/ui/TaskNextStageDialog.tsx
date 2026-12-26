@@ -7,6 +7,7 @@ import styles from './TaskCard.module.css'
 
 interface TaskNextStageDialogProps {
   completeCurrent?: boolean | undefined
+  recurring?: boolean
   defaultPlannedDate?: string | undefined
   defaultTitle: string
   isPending?: boolean | undefined
@@ -18,6 +19,7 @@ interface TaskNextStageDialogProps {
 
 export function TaskNextStageDialog({
   completeCurrent = false,
+  recurring = false,
   defaultPlannedDate = '',
   defaultTitle,
   isPending = false,
@@ -116,6 +118,11 @@ export function TaskNextStageDialog({
           </button>
         </div>
 
+        {recurring && (
+          <p className={styles.stageRecurrence}>
+            Расписание исходной задачи сохранится. Новый этап будет разовым.
+          </p>
+        )}
         <label className={styles.field} htmlFor={titleInputId}>
           <span>Название</span>
           <input

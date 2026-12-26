@@ -147,7 +147,15 @@ describe('PlannerProvider', () => {
             type: 'task.update',
             taskId: 'task-1',
             expectedVersion: 4,
-            input: { title: 'Мой заголовок', note: 'Не потерять заметку' },
+            editedFields: ['note', 'checklist'],
+            input: {
+              title: 'Мой заголовок',
+              note: 'Не потерять заметку',
+              checklist: [
+                { title: 'Дом 1', items: [{ title: 'Газ', checked: true }] },
+              ],
+              expectedVersion: 4,
+            },
           },
         ],
       },
@@ -170,7 +178,10 @@ describe('PlannerProvider', () => {
       screen.queryByText(/Версия на сервере изменилась/),
     ).not.toBeInTheDocument()
     fireEvent.click(screen.getByText('Сохранённые данные'))
-    expect(screen.getByText(/Не потерять заметку/)).toBeInTheDocument()
+    const saved = screen.getByText(/Не потерять заметку/)
+    expect(saved).toHaveTextContent('Дом 1')
+    expect(saved).toHaveTextContent('Газ')
+    expect(saved).not.toHaveTextContent(/expectedVersion|Мой заголовок/)
     fireEvent.click(screen.getByRole('button', { name: 'Удалить из очереди…' }))
     expect(resolveOfflineConflict).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: 'Отмена' }))
@@ -179,10 +190,16 @@ describe('PlannerProvider', () => {
     fireEvent.click(
       screen.getByRole('button', { name: 'Удалить группу окончательно' }),
     )
-    expect(resolveOfflineConflict).toHaveBeenCalledWith(
-      'refused-command',
-      'discard',
-    )
+    expect(resolveOfflineConflict).toHaveBeenCalledWith('refused-command', {
+      type: 'discard',
+      snapshot: [
+        {
+          id: 'refused-command',
+          status: 'conflicted',
+          updatedAt: '2026-09-14T00:00:00.000Z',
+        },
+      ],
+    })
   })
 
   beforeEach(() => {

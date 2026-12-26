@@ -215,6 +215,12 @@
 .columnSection + .columnSection {
   border-top: 1px solid var(--line);
 }
+.columnPanel .checklist {
+  margin: 0 0.9rem 0.75rem;
+}
+.checklist + .noteSection {
+  padding-top: 0;
+}
 
 .composerMain,
 .composerMainTimeline {
@@ -671,6 +677,10 @@
   .columnSection + .columnSection {
     border-top: 0;
   }
+  .columnPanel .checklist {
+    margin: 0;
+    order: 1;
+  }
 
   .titleSection {
     order: 1;
@@ -721,7 +731,7 @@
   }
 
   .noteSection {
-    order: 12;
+    order: 1;
   }
 
   .visualSection {
@@ -808,11 +818,203 @@
 }
 
 @media (max-width: 340px) {
+  .scheduleSection .composerMainTimeline,
+  .scheduleSection .composerMainPair {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  }
+  .scheduleSection input[type='date'] {
+    padding-inline: 0.45rem;
+  }
   .scheduleActions {
     column-gap: 0.3rem;
   }
 
   .dateShortcut {
     padding-inline: 0.4rem;
+  }
+}
+
+/* Список занимает всю ширину. Параметры раскрываются теми же полями,
+   что и при создании обычной задачи. */
+.panel[data-checklist] {
+  --control-height: 2.65rem;
+  --hero-control-height: 2.8rem;
+  width: min(760px, 100%);
+  background: var(--surface-elevated);
+  gap: 0.75rem;
+  padding-inline: clamp(0.85rem, 3vw, 1.4rem);
+}
+.panel[data-checklist] .modalHeader h2 {
+  font-size: clamp(1.2rem, 4vw, 1.45rem);
+}
+.panel[data-checklist] .formColumns {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.62rem;
+}
+.panel[data-checklist] .columnPanel {
+  display: contents;
+}
+.panel[data-checklist] .columnSection {
+  grid-column: 1/-1;
+  order: 5;
+  border: 0;
+  padding: 0;
+}
+.panel[data-checklist] .columnSection[hidden] {
+  display: none;
+}
+.panel[data-checklist] .titleSection {
+  order: 1;
+}
+.panel[data-checklist] .scheduleSection {
+  order: 2;
+}
+.panel[data-checklist] .mobileFinishSection {
+  order: 3;
+  grid-column: 1;
+}
+.panel[data-checklist] .reminderWithFinish {
+  order: 3;
+  grid-column: 2;
+}
+.panel[data-checklist] .reminderSection {
+  order: 3;
+}
+.panel[data-checklist] .noteSection {
+  order: 6;
+}
+.panel[data-checklist] .checklist {
+  margin: 0;
+  order: 7;
+}
+.panel[data-checklist] .field {
+  gap: 0.28rem;
+}
+.panel[data-checklist] .titleField input {
+  border-radius: 12px;
+  padding: 0.6rem 0.8rem;
+  font-size: 1.04rem;
+  font-weight: 550;
+}
+.panel .notePanel > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.panel .notePanel textarea::placeholder {
+  color: var(--text-soft);
+  opacity: 1;
+}
+.panel .notePanel textarea {
+  min-height: 2.1rem;
+  padding: 0.42rem 0.35rem;
+  background: transparent;
+  border-radius: 6px;
+  border-color: transparent;
+  field-sizing: content;
+  font-size: 0.92rem;
+}
+.panel .notePanel textarea:focus,
+.panel .notePanel textarea:not(:placeholder-shown) {
+  min-height: 3.6rem;
+  border-color: var(--accent-border-strong);
+}
+.panel[data-checklist] .formScroller {
+  gap: 0.7rem;
+}
+.summary,
+.panel[data-checklist] .scheduleActions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.summary {
+  grid-column: 1/-1;
+  order: 4;
+}
+.summary button,
+.panel[data-checklist] .scheduleActions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.2rem;
+  padding: 0.32rem 0.68rem;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  cursor: pointer;
+  font-size: 0.84rem;
+  gap: 0.35rem;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.summary button {
+  color: var(--accent-strong);
+  border-color: transparent;
+  background: var(--accent-muted);
+}
+.summary button:hover,
+.summary button[aria-expanded='true'],
+.panel[data-checklist] .dateShortcut[aria-pressed='true'] {
+  background: var(--accent-muted-strong);
+  border-color: var(--accent-border-strong);
+}
+.summary button[aria-expanded='true'] > svg {
+  transform: rotate(180deg);
+}
+.summaryIcon {
+  width: 1.3rem;
+  height: 1.3rem;
+}
+.panel[data-checklist] .footer {
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--line);
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+.panel[data-checklist] .footer button {
+  min-height: 2.65rem;
+  padding: 0.58rem clamp(0.68rem, 3vw, 1rem);
+  font-size: 0.92rem;
+  cursor: pointer;
+}
+.cancel {
+  color: var(--text);
+  background: var(--field-bg-muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+@media (max-width: 560px) {
+  .panel[data-checklist] .scheduleActions button {
+    padding-inline: 0.52rem;
+    gap: 0.2rem;
+    font-size: 0.81rem;
+  }
+  .panel[data-checklist] .modalHeader {
+    position: sticky;
+    top: var(--safe-area-top);
+    min-height: 3.5rem;
+    margin-inline: -0.8rem;
+    padding-inline: 3.6rem;
+    border-radius: 1.15rem 1.15rem 0 0;
+    background: var(--surface-elevated);
+  }
+  .panel[data-checklist] .closeButton {
+    left: 0.75rem;
+  }
+  .panel[data-checklist] .mobileHeaderSubmit {
+    right: 0.75rem;
+  }
+  .panel[data-checklist] {
+    padding-top: 0;
+  }
+  .panel[data-checklist] .mobileHeaderSubmit,
+  .panel[data-checklist] .closeButton {
+    width: 2.75rem;
+    height: 2.75rem;
   }
 }

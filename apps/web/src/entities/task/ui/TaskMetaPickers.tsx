@@ -1,4 +1,4 @@
-import { useEffect, useId } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import { cx } from '@/shared/lib/classnames'
@@ -342,6 +342,7 @@ export function TaskImportanceToggle({
   onChange: (isImportant: boolean) => void
 }) {
   const label = isImportant ? 'Убрать важность' : 'Пометить как важное'
+  const [iconReady, setIconReady] = useState(false)
 
   return (
     <button
@@ -357,7 +358,14 @@ export function TaskImportanceToggle({
       onClick={() => onChange(!isImportant)}
     >
       <span className={styles.importanceToggleIcon} aria-hidden="true">
-        <img src={IMPORTANT_ICON_SRC} alt="" />
+        {!iconReady && <span>!</span>}
+        <img
+          src={IMPORTANT_ICON_SRC}
+          alt=""
+          hidden={!iconReady}
+          onLoad={() => setIconReady(true)}
+          onError={() => setIconReady(false)}
+        />
       </span>
     </button>
   )

@@ -1,13 +1,25 @@
 import {
   generateUuidV7,
+  getCurrentInstantMs,
+  setChecklistItem,
+  taskChecklistSchema,
   type TaskNextStageInput,
   type TaskNextStageResponse,
   type TaskNextStageUndoInput,
   type TaskRecord,
   type TaskStageType,
+  toIsoUtc,
+  uncheckedItems,
 } from '@planner/contracts'
 import { useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 
 import type {
   LifeSphereUpdateInput,
@@ -32,6 +44,7 @@ import {
   useSessionFeatureReadiness,
 } from '@/features/session'
 
+import type { NativeCompletionAction } from '../lib/native-planner-widget'
 import {
   enqueuePlannerOfflineMutation,
   getPlannerDataLastSuccessfulSyncAt,
@@ -39,6 +52,7 @@ import {
   type PlannerDataSyncScope,
   type PlannerOfflineMutationInput,
 } from '../lib/offline-planner-store'
+import { changedTaskFields } from '../lib/offline-task-edits'
 import {
   createPlannerApiClient,
   isUnauthorizedPlannerApiError,
@@ -112,16 +126,47 @@ const EMPTY_PLANNER_SYNC_FRESHNESS: PlannerSyncFreshnessByScope = {
   tasks: null,
 }
 
-export function usePlannerState(): PlannerState {
+export function usePlannerState(
+  confirmIncomplete?: (task: TaskRecord) => Promise<boolean>,
+): PlannerState & {
+  updateChecklist: (
+    taskId: string,
+    itemId: string,
+    checked: boolean,
+  ) => Promise<boolean>
+} {
+  const checklistWrites = useRef(new Map<string, Promise<boolean>>())
+
+  async function confirmCompletion(
+    task: TaskRecord,
+    onReturnToChecklist?: () => void,
+  ) {
+    const missing = uncheckedItems(task.checklist)
+    if (!missing.length || task.status === 'done') return {}
+    if (!(await confirmIncomplete?.(task))) {
+      onReturnToChecklist?.()
+      return null
+    }
+    if (getCachedTaskRecord(task.id)?.version !== task.version) {
+      setMutationErrorMessage(
+        'Список изменился. Проверьте оставшиеся пункты ещё раз.',
+      )
+      return null
+    }
+    return { confirmedUncheckedIds: missing.map((item) => item.id) }
+  }
+
   const plannerTimeZone = usePlannerTimeZone()
   const { accessToken, isAuthEnabled, recoverSession, sessionVersion } =
     useSessionAuth()
   const { apiConfig, getReadiness, session, sessionQuery } =
     useSessionFeatureReadiness()
   const actorUserId = session?.actorUserId
-  const fireTaskCompletionConfetti = useTaskCompletionConfetti()
   const isTaskCompletionConfettiEnabled =
     session?.workspaceSettings.taskCompletionConfettiEnabled ?? true
+  const fireTaskCompletionConfetti = useTaskCompletionConfetti(
+    Boolean(session) && isTaskCompletionConfettiEnabled,
+  )
   const workspaceId = session?.workspaceId
   const queryClient = useQueryClient()
   const [syncFreshness, setSyncFreshness] =
@@ -262,6 +307,11 @@ export function usePlannerState(): PlannerState {
     tasks: tasksQuery.data,
     workspaceId,
   })
+  // Discard a provisional notice permanently. Hiding it only while the panel
+  // is open would bring it back even after the user discarded the stage.
+  if (conflictedMutationCount > 0 && taskActionSnackbar?.queuedStage) {
+    setTaskActionSnackbar(null)
+  }
   const {
     closeTaskChainMutation,
     createLifeSphereMutation,
@@ -561,7 +611,56 @@ export function usePlannerState(): PlannerState {
     return runMutation(() => removeLifeSphereMutation.mutateAsync(sphereId))
   }
 
+  // A cached session can open the composer while the first /session is
+  // still loading. Only a new task may wait for that session. Queued edits
+  // keep their original epoch and must never be restamped after a restore.
+  const currentCreator = useRef<typeof saveNewTask | null>(null)
+  useLayoutEffect(() => {
+    currentCreator.current = saveNewTask
+    return () => {
+      currentCreator.current = null
+    }
+  })
   async function addTask(input: NewTaskInput): Promise<boolean> {
+    if (
+      !isBrowserOfflineNow() &&
+      sessionQuery.dataUpdatedAt === 0 &&
+      sessionQuery.isFetching
+    ) {
+      const result = await sessionQuery.refetch({ cancelRefetch: false })
+      if (
+        !currentCreator.current ||
+        result.data?.actorUserId !== actorUserId ||
+        result.data?.workspaceId !== workspaceId ||
+        currentWorkspaceIdRef.current !== workspaceId ||
+        (result.error &&
+          !isBrowserOfflineNow() &&
+          !isRetryablePlannerConnectionError(result.error))
+      ) {
+        setMutationErrorMessage(
+          'Не удалось проверить рабочее пространство. Ввод сохранён в форме. Попробуйте ещё раз.',
+        )
+        return false
+      }
+      return currentCreator.current(input, actorUserId, workspaceId)
+    }
+    return saveNewTask(input, actorUserId, workspaceId)
+  }
+
+  async function saveNewTask(
+    input: NewTaskInput,
+    requestedActor: string | undefined,
+    requestedWorkspace: string | undefined,
+  ): Promise<boolean> {
+    if (requestedActor !== actorUserId || requestedWorkspace !== workspaceId)
+      return false
+    if (
+      input.checklist &&
+      !taskChecklistSchema.safeParse(input.checklist).success
+    ) {
+      setMutationErrorMessage('Проверьте названия групп и пунктов списка.')
+      return false
+    }
     const taskId = input.id ?? generateUuidV7()
     const inputWithId = {
       ...input,
@@ -629,8 +728,33 @@ export function usePlannerState(): PlannerState {
       return false
     }
 
-    const input = prepareTaskUpdateInput(task, requestedInput, plannerTimeZone)
+    if (
+      requestedInput.checklist &&
+      !taskChecklistSchema.safeParse(requestedInput.checklist).success
+    ) {
+      setMutationErrorMessage('Проверьте названия групп и пунктов списка.')
+      return false
+    }
+    if (
+      requestedInput.expectedVersion !== undefined &&
+      requestedInput.expectedVersion !== task.version
+    ) {
+      setMutationErrorMessage(
+        'Задача изменилась. Откройте её заново перед сохранением.',
+      )
+      return false
+    }
 
+    const input = {
+      ...prepareTaskUpdateInput(task, requestedInput, plannerTimeZone),
+      // Direct writes and offline retries must share the same operation identity.
+      mutationId: generateUuidV7(),
+    }
+
+    const editedFields = changedTaskFields(task, input)
+    const baseChecklist = editedFields?.includes('checklist')
+      ? (task.checklist ?? [])
+      : undefined
     return runTaskMutation(taskId, async () => {
       if (actorUserId && workspaceId) {
         const queuedResult = await enqueueOptimisticTaskMutation(
@@ -640,6 +764,8 @@ export function usePlannerState(): PlannerState {
             input,
             taskId,
             type: 'task.update',
+            editedFields,
+            baseChecklist,
             workspaceId,
           },
           { optimisticTask: createOptimisticUpdatedTaskRecord(task, input) },
@@ -676,6 +802,8 @@ export function usePlannerState(): PlannerState {
             input,
             taskId,
             type: 'task.update',
+            editedFields,
+            baseChecklist,
             workspaceId,
           })
         },
@@ -725,12 +853,15 @@ export function usePlannerState(): PlannerState {
     taskId: string,
     input: {
       completeCurrent?: boolean
+      onReturnToChecklist?: () => void
       note?: string | undefined
       plannedDate?: string | null | undefined
       stageType?: TaskStageType | undefined
       title?: string | undefined
     } = {},
   ): Promise<TaskNextStageResponse | null> {
+    const pending = checklistWrites.current.get(taskId)
+    if (pending && !(await pending)) return null
     const task = getCachedTaskRecord(taskId)
 
     if (!task) {
@@ -750,19 +881,33 @@ export function usePlannerState(): PlannerState {
     setTaskPending(taskId, true)
 
     try {
+      const confirmation = input.completeCurrent
+        ? await confirmCompletion(task, input.onReturnToChecklist)
+        : {}
+      if (!confirmation) return null
       const nextTaskId = generateUuidV7()
       const chainId = task.chainId ?? generateUuidV7()
       const nextStageInput = {
+        ...confirmation,
+        ...(input.completeCurrent
+          ? {
+              completion: {
+                instantUtc: toIsoUtc(getCurrentInstantMs()),
+                timeZone: plannerTimeZone,
+              },
+            }
+          : {}),
         chainId,
         completeCurrent: input.completeCurrent === true,
         expectedVersion: task.version,
         nextTaskId,
-        ...(input.note !== undefined ? { note: input.note } : {}),
+        // Этап должен наследовать поля на момент создания даже после сверки.
+        note: input.note ?? task.note,
         plannedDate: input.plannedDate ?? null,
         ...(input.stageType !== undefined
           ? { stageType: input.stageType }
           : {}),
-        ...(input.title !== undefined ? { title: input.title } : {}),
+        title: input.title ?? task.title,
       } satisfies TaskNextStageInput
       const optimisticResult = createOptimisticTaskNextStageResult(
         task,
@@ -771,6 +916,7 @@ export function usePlannerState(): PlannerState {
           authorDisplayName: session?.actor.displayName ?? null,
           authorUserId: actorUserId ?? null,
           nextTaskId,
+          chainTasks: queryClient.getQueryData<TaskRecord[]>(taskQueryKey),
         },
       )
 
@@ -797,10 +943,10 @@ export function usePlannerState(): PlannerState {
           if (queuedResult) {
             setTaskActionSnackbar({
               id: generateUuidV7(),
-              message:
-                input.completeCurrent === true
-                  ? 'Выполнено, следующий этап создан'
-                  : 'Следующий этап создан',
+              queuedStage: true,
+              message: isBrowserOfflineNow()
+                ? 'Следующий этап сохранён на устройстве'
+                : 'Следующий этап создан',
             })
 
             if (
@@ -982,10 +1128,78 @@ export function usePlannerState(): PlannerState {
     }
   }
 
+  // Быстрые нажатия даже по разным строкам одной задачи должны получить
+  // последовательные версии после локальной записи предыдущей команды.
+  function updateChecklist(taskId: string, itemId: string, checked: boolean) {
+    const writes = checklistWrites.current
+    const previous = writes.get(taskId)
+    const write = (previous ?? Promise.resolve(true))
+      .then(async () => {
+        const task = getCachedTaskRecord(taskId)
+        if (
+          !task?.checklist ||
+          !actorUserId ||
+          !workspaceId ||
+          !isActiveTaskStatus(task.status)
+        )
+          return false
+        const group = task.checklist.find((group) =>
+          group.items.some((item) => item.id === itemId),
+        )
+        const item = group?.items.find((row) => row.id === itemId)
+        if (!group || !item) return false
+        if (item.checked === checked) return true
+        const input = { itemId, checked, expectedVersion: task.version }
+        const optimisticTask = {
+          ...task,
+          checklist: setChecklistItem(task.checklist, itemId, checked),
+          updatedAt: toIsoUtc(getCurrentInstantMs()),
+          version: task.version + 1,
+        }
+        return runTaskMutation(taskId, async () => {
+          const queued = await enqueueOptimisticTaskMutation(
+            {
+              actorUserId,
+              workspaceId,
+              taskId,
+              type: 'task.checklist.update',
+              label: { task: task.title, group: group.title, item: item.title },
+              ...input,
+            },
+            { optimisticTask },
+          )
+          if (queued !== null) return queued
+          if (!plannerApi || isBrowserOfflineNow()) {
+            setMutationErrorMessage(
+              'Не удалось сохранить отметку на устройстве. Повторите попытку.',
+            )
+            return false
+          }
+          return runMutation(async () => {
+            const updated = await plannerApi.updateChecklist(taskId, {
+              ...input,
+              mutationId: generateUuidV7(),
+            })
+            setPlannerTaskQueryData(queryClient, taskQueryKey, (current) =>
+              replaceTaskRecord(current, updated),
+            )
+          })
+        })
+      })
+      .finally(() => {
+        if (writes.get(taskId) === write) writes.delete(taskId)
+      })
+    writes.set(taskId, write)
+    return write
+  }
+
   async function setTaskStatus(
     taskId: string,
     status: TaskStatus,
+    action?: NativeCompletionAction,
   ): Promise<boolean> {
+    const pending = checklistWrites.current.get(taskId)
+    if (pending && !(await pending)) return false
     const task = getCachedTaskRecord(taskId)
 
     if (!task) {
@@ -995,21 +1209,41 @@ export function usePlannerState(): PlannerState {
     }
 
     return runTaskMutation(taskId, async () => {
+      const confirmation =
+        status === 'done' ? await confirmCompletion(task) : {}
+      if (!confirmation) return false
       const didCompleteTask =
         isActiveTaskStatus(task.status) && status === 'done'
+      const completion = didCompleteTask
+        ? (action?.completion ?? {
+            instantUtc: toIsoUtc(getCurrentInstantMs()),
+            timeZone: plannerTimeZone,
+          })
+        : undefined
       const queuedResult =
         actorUserId && workspaceId
           ? await enqueueOptimisticTaskMutation(
               {
                 actorUserId,
-                expectedVersion: task.version,
+                ...confirmation,
+                ...(action && {
+                  mutationId: action.mutationId,
+                  possiblySent: false,
+                }),
+                completion,
+                expectedVersion: action?.expectedVersion ?? task.version,
                 statusValue: status,
                 taskId,
                 type: 'task.status.update',
                 workspaceId,
               },
               {
-                optimisticTask: createOptimisticTaskStatusRecord(task, status),
+                optimisticTask: createOptimisticTaskStatusRecord(
+                  task,
+                  status,
+                  undefined,
+                  completion?.instantUtc,
+                ),
               },
             )
           : null
@@ -1023,10 +1257,14 @@ export function usePlannerState(): PlannerState {
         )
         didUpdate = false
       } else {
+        const mutationId = action?.mutationId ?? generateUuidV7()
         didUpdate = await runMutation(
           () =>
             setTaskStatusMutation.mutateAsync({
-              expectedVersion: task.version,
+              mutationId,
+              ...confirmation,
+              completion,
+              expectedVersion: action?.expectedVersion ?? task.version,
               status,
               taskId,
             }),
@@ -1037,7 +1275,11 @@ export function usePlannerState(): PlannerState {
 
             await enqueuePlannerOfflineMutation({
               actorUserId,
-              expectedVersion: task.version,
+              mutationId,
+              possiblySent: true,
+              ...confirmation,
+              completion,
+              expectedVersion: action?.expectedVersion ?? task.version,
               statusValue: status,
               taskId,
               type: 'task.status.update',
@@ -1085,59 +1327,7 @@ export function usePlannerState(): PlannerState {
         ? (displayedTask.plannedStartTime ?? null)
         : null,
     }
-
-    return runTaskMutation(taskId, async () => {
-      if (actorUserId && workspaceId) {
-        const queuedResult = await enqueueOptimisticTaskMutation(
-          {
-            actorUserId,
-            expectedVersion: task.version,
-            schedule,
-            taskId,
-            type: 'task.schedule.update',
-            workspaceId,
-          },
-          {
-            optimisticTask: createOptimisticTaskScheduleRecord(task, schedule),
-          },
-        )
-
-        if (queuedResult !== null) {
-          return queuedResult
-        }
-      }
-
-      if (isBrowserOfflineNow()) {
-        setMutationErrorMessage(
-          'Не удалось сохранить расписание на устройстве. Проверьте доступное место и повторите.',
-        )
-
-        return false
-      }
-
-      return runMutation(
-        () =>
-          setTaskScheduleMutation.mutateAsync({
-            expectedVersion: task.version,
-            schedule,
-            taskId,
-          }),
-        async () => {
-          if (!actorUserId || !workspaceId) {
-            throw new Error('Planner session is not ready.')
-          }
-
-          await enqueuePlannerOfflineMutation({
-            actorUserId,
-            expectedVersion: task.version,
-            schedule,
-            taskId,
-            type: 'task.schedule.update',
-            workspaceId,
-          })
-        },
-      )
-    })
+    return saveTaskSchedule(task, schedule)
   }
 
   async function setTaskSchedule(
@@ -1151,13 +1341,19 @@ export function usePlannerState(): PlannerState {
 
       return false
     }
+    return saveTaskSchedule(task, schedule)
+  }
 
+  function saveTaskSchedule(task: TaskRecord, schedule: TaskScheduleInput) {
+    const taskId = task.id
+    const mutationId = generateUuidV7()
     return runTaskMutation(taskId, async () => {
       if (actorUserId && workspaceId) {
         const queuedResult = await enqueueOptimisticTaskMutation(
           {
             actorUserId,
             expectedVersion: task.version,
+            mutationId,
             schedule,
             taskId,
             type: 'task.schedule.update',
@@ -1185,6 +1381,7 @@ export function usePlannerState(): PlannerState {
         () =>
           setTaskScheduleMutation.mutateAsync({
             expectedVersion: task.version,
+            mutationId,
             schedule,
             taskId,
           }),
@@ -1196,6 +1393,7 @@ export function usePlannerState(): PlannerState {
           await enqueuePlannerOfflineMutation({
             actorUserId,
             expectedVersion: task.version,
+            mutationId,
             schedule,
             taskId,
             type: 'task.schedule.update',
@@ -1287,7 +1485,10 @@ export function usePlannerState(): PlannerState {
       }
     }
 
-    await invalidatePlannerQueries()
+    await Promise.all([
+      invalidatePlannerQueries(),
+      refreshQueuedMutationCount(),
+    ])
   }
 
   const debugErrorDetails =
@@ -1460,6 +1661,7 @@ export function usePlannerState(): PlannerState {
     taskTemplates,
     taskReadModelCoverage,
     undoNextTaskStage,
+    updateChecklist,
     updateSphere,
     updateTask,
   }

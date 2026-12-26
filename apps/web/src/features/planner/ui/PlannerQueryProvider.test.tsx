@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { useSessionAuth } from '@/features/session'
 
-import { PlannerQueryProvider } from './PlannerProvider'
+import { PlannerQueryProvider } from './PlannerRoot'
 
 vi.mock('@/features/session', () => ({
   useSessionAuth: vi.fn(),

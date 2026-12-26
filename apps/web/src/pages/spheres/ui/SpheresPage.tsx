@@ -189,6 +189,7 @@ export function SpheresPage() {
         ? {
             plannedDate: null,
             requestId: createTaskRequestId,
+            resumeExisting: true,
           }
         : null,
     [createTaskRequestId],

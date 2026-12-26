@@ -3,7 +3,7 @@ import type {
   WorkspaceRole,
   WorkspaceUserRecord,
 } from '@planner/contracts'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import type { Sphere } from '@/entities/sphere'
@@ -28,6 +28,7 @@ import {
 } from '../model/task-meta'
 import { getTaskRecurrenceLabel } from '../model/task-recurrence'
 import styles from './TaskCard.module.css'
+import { TaskChecklistBadge, TaskChecklistView } from './TaskChecklistView'
 import { TaskEditDialog } from './TaskEditDialog'
 import { TaskResourceMeter } from './TaskMetaPickers'
 import { TaskNextStageDialog } from './TaskNextStageDialog'
@@ -86,8 +87,10 @@ function getTaskStageLabel(task: Task, chainTasks: Task[]): string | null {
     return null
   }
 
-  return chainTasks.length > 1
-    ? `${task.stageIndex}/${chainTasks.length}`
+  // В ранее сохранённых цепочках встречаются пропуски и одинаковые номера.
+  const position = chainTasks.findIndex((candidate) => candidate.id === task.id)
+  return chainTasks.length > 1 && position >= 0
+    ? `${position + 1}/${chainTasks.length}`
     : `Этап ${task.stageIndex}`
 }
 
@@ -106,6 +109,8 @@ function getTaskStatusLabel(status: TaskStatus): string {
   }
 }
 
+type StageDraft = { title: string; plannedDate: string | null }
+
 interface TaskCardProps {
   allTasks?: Task[] | undefined
   currentActorUserId?: string | undefined
@@ -122,12 +127,17 @@ interface TaskCardProps {
   tone?: 'default' | 'warning' | 'success'
   isPending?: boolean | undefined
   openViewer?: boolean | undefined
+  stageDraft?: {
+    value: StageDraft | null
+    change: (draft: StageDraft | null) => void
+  }
   uploadedIcons?: UploadedIconAsset[] | undefined
   onCreateNextStage?:
     | ((
         taskId: string,
         input: {
           completeCurrent: boolean
+          onReturnToChecklist?: () => void
           plannedDate?: string | null | undefined
           title: string
         },
@@ -160,6 +170,7 @@ export function TaskCard({
   tone = 'default',
   isPending = false,
   openViewer = false,
+  stageDraft,
   uploadedIcons = [],
   onCreateNextStage,
   onCopyToPersonal,
@@ -173,13 +184,21 @@ export function TaskCard({
 }: TaskCardProps) {
   const [isEditing, setIsEditing] = useState(false)
   const [isViewing, setIsViewing] = useState(openViewer)
+  const [localDraft, setLocalDraft] = useState<StageDraft | null>(null)
+  const draft = stageDraft?.value ?? localDraft
+  const setDraft = stageDraft?.change ?? setLocalDraft
   const [isActionMenuOpen, setIsActionMenuOpen] = useState(false)
   const [nextStageRequest, setNextStageRequest] = useState<{
     completeCurrent: boolean
   } | null>(null)
   const actionMenuRef = useRef<HTMLDivElement | null>(null)
+  const realignMenu = useRef<(() => void) | null>(null)
   const isCompactView = variant === 'compact'
   const isDetailView = variant === 'detail'
+  const checklistReady = Boolean(
+    task.checklist?.length &&
+    task.checklist.every((group) => group.items.every((item) => item.checked)),
+  )
   const rawProjectTitle = sphere?.name ?? task.project
   const projectTitle = rawProjectTitle.trim()
   const hasProject =
@@ -255,6 +274,7 @@ export function TaskCard({
           styles.button,
           styles.iconButton,
           isCompactView && styles.compactCompleteButton,
+          checklistReady && styles.checklistReady,
         )}
         type="button"
         disabled={isPending}
@@ -264,13 +284,107 @@ export function TaskCard({
             : 'Завершить задачу'
         }
         title={
-          task.requiresConfirmation ? 'Подтвердить выполнение' : 'Завершить'
+          task.requiresConfirmation
+            ? 'Подтвердить выполнение'
+            : checklistReady
+              ? 'Все пункты отмечены. Завершить задачу'
+              : 'Завершить'
         }
-        onClick={() => onSetStatus(task.id, 'done')}
+        onClick={() => {
+          if (!isDetailView && task.checklist?.length && !checklistReady) {
+            setIsViewing(true)
+          }
+          onSetStatus(task.id, 'done')
+        }}
       >
         <CheckIcon size={isCompactView ? 16 : 18} />
       </button>
     ) : null
+
+  useLayoutEffect(() => {
+    const anchor = actionMenuRef.current
+    const menu = anchor?.querySelector<HTMLElement>('[role="menu"]')
+    if (!isActionMenuOpen || !anchor || !menu) return
+    // Keep the menu in the card's focus scope while escaping clipping and
+    // stacking contexts. Older webviews retain the absolute-position fallback.
+    const inTopLayer = typeof menu.showPopover === 'function'
+    if (inTopLayer) {
+      menu.popover = 'manual'
+      menu.showPopover()
+    }
+    const notification = document.querySelector<HTMLElement>(
+      '[data-task-notification]',
+    )
+    let anchorTop: number
+    function positionMenu() {
+      if (!menu || !anchor) return
+      const bounds = anchor.getBoundingClientRect()
+      anchorTop = bounds.top
+      const notice = notification?.getBoundingClientRect()
+      const gap = 6
+      const top = 8
+      const left = Math.max(8, bounds.right - menu.offsetWidth)
+      const bottom =
+        notice && notice.right > left && notice.left < bounds.right
+          ? notice.top - gap
+          : window.innerHeight - 8
+      const above = Math.min(bounds.top - gap, bottom) - top
+      const below = bottom - bounds.bottom - gap
+      const up = below < menu.scrollHeight + 2 && above > below
+      menu.style.maxHeight = Math.max(44, up ? above : below) + 'px'
+      const y = up
+        ? Math.min(bounds.top - gap, bottom) - menu.offsetHeight
+        : bounds.bottom + gap
+      if (inTopLayer) {
+        menu.style.left = left + 'px'
+        menu.style.top = y + 'px'
+      } else {
+        menu.style.top = y - bounds.top + 'px'
+      }
+    }
+    positionMenu()
+    // A banner or a newly synced section can push the trigger out of view
+    // without resizing it. Scrolling already updates anchorTop on its own.
+    realignMenu.current = () => {
+      if (anchor.getBoundingClientRect().top === anchorTop) return
+      anchor.scrollIntoView?.({
+        block: 'nearest',
+        inline: 'nearest',
+        behavior: 'instant',
+      })
+      positionMenu()
+    }
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(positionMenu)
+        : null
+    observer?.observe(anchor)
+    if (notification) observer?.observe(notification)
+    // A top-layer menu is not clipped by the list that contains its trigger.
+    const visibility =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver((entries) => {
+            if (entries.at(-1)?.isIntersecting === false) {
+              setIsActionMenuOpen(false)
+            }
+          })
+        : null
+    visibility?.observe(anchor)
+    window.addEventListener('resize', positionMenu)
+    window.addEventListener('scroll', positionMenu, true)
+    return () => {
+      realignMenu.current = null
+      observer?.disconnect()
+      visibility?.disconnect()
+      window.removeEventListener('resize', positionMenu)
+      window.removeEventListener('scroll', positionMenu, true)
+      menu.hidePopover?.()
+    }
+  }, [isActionMenuOpen])
+
+  useLayoutEffect(() => {
+    realignMenu.current?.()
+  })
 
   useEffect(() => {
     if (!isActionMenuOpen) {
@@ -289,8 +403,12 @@ export function TaskCard({
     }
 
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        event.preventDefault()
         setIsActionMenuOpen(false)
+        actionMenuRef.current
+          ?.querySelector('button')
+          ?.focus({ preventScroll: true })
       }
     }
 
@@ -313,25 +431,11 @@ export function TaskCard({
     }
   }, [isActionMenuOpen, onActionMenuOpenChange, task.id])
 
-  useEffect(() => {
-    if (!isViewing) {
-      return
-    }
-
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        setIsViewing(false)
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [isViewing])
-
   function runMenuAction(action: () => void) {
+    // Nested dialogs return focus to the trigger, not a removed menu item.
+    actionMenuRef.current
+      ?.querySelector('button')
+      ?.focus({ preventScroll: true })
     setIsActionMenuOpen(false)
     action()
   }
@@ -361,6 +465,7 @@ export function TaskCard({
         {isCompactView ? (
           <div className={styles.compactRow}>
             <h4 className={styles.compactTitle}>{task.title}</h4>
+            <TaskChecklistBadge task={task} />
             {completeTaskButton ? (
               <div className={styles.quickActions}>{completeTaskButton}</div>
             ) : null}
@@ -670,6 +775,7 @@ export function TaskCard({
             ) : null}
 
             <div className={styles.meta}>
+              {!isDetailView && <TaskChecklistBadge task={task} />}
               {task.necessity !== DEFAULT_TASK_NECESSITY || isDetailView ? (
                 <span
                   className={cx(
@@ -747,6 +853,22 @@ export function TaskCard({
               ) : null}
             </div>
 
+            {isDetailView && (
+              <TaskChecklistView
+                task={task}
+                editable={isActiveTask && canManageWorkStatus && !isPending}
+              />
+            )}
+            {isDetailView && draft && hasCompleteAndNextStageAction && (
+              <button
+                type="button"
+                className={cx(styles.button, styles.resumeStage)}
+                disabled={isPending}
+                onClick={() => setNextStageRequest({ completeCurrent: true })}
+              >
+                Продолжить создание этапа «{draft.title}»
+              </button>
+            )}
             {isDetailView && chainTasks.length > 0 ? (
               <section className={styles.chainSection}>
                 <div className={styles.chainSectionHeader}>
@@ -754,7 +876,7 @@ export function TaskCard({
                   <span>{chainTasks.length}</span>
                 </div>
                 <ol className={styles.chainList}>
-                  {chainTasks.map((chainTask) => (
+                  {chainTasks.map((chainTask, index) => (
                     <li
                       key={chainTask.id}
                       className={cx(
@@ -762,9 +884,7 @@ export function TaskCard({
                         chainTask.id === task.id && styles.chainItemCurrent,
                       )}
                     >
-                      <span className={styles.chainIndex}>
-                        {chainTask.stageIndex ?? '•'}
-                      </span>
+                      <span className={styles.chainIndex}>{index + 1}</span>
                       <span className={styles.chainBody}>
                         <span className={styles.chainTitle}>
                           {chainTask.title}
@@ -800,9 +920,18 @@ export function TaskCard({
       {nextStageRequest ? (
         <TaskNextStageDialog
           completeCurrent={nextStageRequest.completeCurrent}
-          defaultTitle={task.title}
+          recurring={task.recurrence?.isActive ?? Boolean(task.routine)}
+          defaultTitle={
+            nextStageRequest.completeCurrent && draft ? draft.title : task.title
+          }
+          defaultPlannedDate={
+            nextStageRequest.completeCurrent ? (draft?.plannedDate ?? '') : ''
+          }
           isPending={isPending}
-          onClose={() => setNextStageRequest(null)}
+          onClose={() => {
+            if (nextStageRequest.completeCurrent) setDraft(null)
+            setNextStageRequest(null)
+          }}
           todayKey={todayKey}
           tomorrowKey={tomorrowKey}
           onSubmit={(input) =>
@@ -810,6 +939,13 @@ export function TaskCard({
               completeCurrent: nextStageRequest.completeCurrent,
               plannedDate: input.plannedDate,
               title: input.title,
+              ...(nextStageRequest.completeCurrent && {
+                onReturnToChecklist: () => {
+                  setDraft(input)
+                  setNextStageRequest(null)
+                  if (!isDetailView) setIsViewing(true)
+                },
+              }),
             })
           }
         />
@@ -822,6 +958,20 @@ export function TaskCard({
               role="dialog"
               aria-modal="true"
               aria-label="Карточка задачи"
+              onKeyDown={(event) => {
+                // React also bubbles key events from the editor and stage portals.
+                if (
+                  event.key === 'Escape' &&
+                  !event.defaultPrevented &&
+                  event.target instanceof Node &&
+                  event.currentTarget.contains(event.target) &&
+                  !event.currentTarget.querySelector('[role="menu"]')
+                ) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setIsViewing(false)
+                }
+              }}
             >
               <button
                 className={styles.viewerBackdrop}
@@ -853,6 +1003,7 @@ export function TaskCard({
                   todayKey={todayKey}
                   tomorrowKey={tomorrowKey}
                   variant="detail"
+                  stageDraft={{ value: draft, change: setDraft }}
                   tone={tone}
                   isPending={isPending}
                   uploadedIcons={uploadedIcons}

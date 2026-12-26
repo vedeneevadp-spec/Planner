@@ -116,6 +116,16 @@ test('rejects delayed browser writes after real restore; reload permits new inte
   expect(secondOldRestore.status()).toBe(409)
   const session = await page.request.get(`${base}/api/v1/session`, { headers })
   expect(session.headers()['x-workspace-epoch']).toBe('1')
+  // The cached session can render the composer before the new epoch arrives.
+  let allowSession!: () => void
+  const sessionGate = new Promise<void>((resolve) => {
+    allowSession = resolve
+  })
+  await page.route('**/api/v1/session', async (route) => {
+    const reply = await route.fetch()
+    await sessionGate
+    await route.fulfill({ response: reply })
+  })
   await page.reload()
   await page.getByRole('button', { name: 'Новая задача', exact: true }).click()
   await page
@@ -129,7 +139,18 @@ test('rejects delayed browser writes after real restore; reload permits new inte
   await page
     .getByRole('button', { name: 'Добавить задачу', exact: true })
     .click()
+  try {
+    await expect(
+      page
+        .getByRole('dialog', { name: 'Новая задача' })
+        .getByRole('button', { name: 'Сохраняем…' })
+        .first(),
+    ).toBeVisible({ timeout: 3000 })
+  } finally {
+    allowSession()
+  }
   const freshResponse = await fresh
+  await page.unroute('**/api/v1/session')
   expect(freshResponse.status(), await freshResponse.text()).toBe(201)
   expect(
     (await freshResponse.request().allHeaders())['x-workspace-epoch'],
