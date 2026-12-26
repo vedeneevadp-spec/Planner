@@ -14,6 +14,7 @@ const e2eClientAddresses = [
   '192.0.2.15',
   '192.0.2.16',
   '192.0.2.17',
+  '192.0.2.20',
 ]
 const authRateLimitedActions = [
   'password-reset-confirm',
