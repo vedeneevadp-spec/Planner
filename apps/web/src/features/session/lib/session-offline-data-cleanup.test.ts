@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import {
+  readReplyDraft,
+  writeReplyDraft,
+} from '@/features/feedback/offline-storage'
+
 const mocks = vi.hoisted(() => ({
   broadcast: vi.fn(),
   clearCleaning: vi.fn(),
@@ -62,6 +67,24 @@ describe('clearSessionOfflineWorkspaceData', () => {
       workspaceId: 'workspace-current',
       workspaces: [{ id: 'workspace-current' }, { id: 'workspace-other' }],
     })
+  })
+
+  it('при выходе удаляет только ответы текущего владельца, даже без рабочего пространства', async () => {
+    mocks.getCachedSession.mockReturnValue(null)
+    mocks.getSelectedWorkspaceId.mockReturnValue(null)
+    writeReplyDraft('owner', 1, 'Один')
+    writeReplyDraft('owner', 2, 'Два')
+    writeReplyDraft('owner-2', 1, 'Другой владелец')
+    expect(readReplyDraft('owner', 2)).toBe('Два')
+    expect(await clearSessionOfflineWorkspaceData('owner')).toEqual({
+      failures: [],
+      workspaceIds: [],
+    })
+    expect(readReplyDraft('owner', 1)).toBe('')
+    expect(readReplyDraft('owner', 2)).toBe('')
+    expect(readReplyDraft('owner-2', 1)).toBe('Другой владелец')
+    await clearSessionOfflineWorkspaceData(null)
+    expect(readReplyDraft('owner-2', 1)).toBe('')
   })
 
   it('purges every current-account workspace from every offline domain', async () => {

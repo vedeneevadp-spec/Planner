@@ -23,6 +23,7 @@ import {
   CloseIcon,
   EditIcon,
   GearIcon,
+  MailIcon,
   MoonIcon,
   SunIcon,
   UserIcon,
@@ -491,6 +492,20 @@ export function Sidebar({
                   >
                     <SunIcon size={18} strokeWidth={2.1} />
                     <span>Оформление</span>
+                  </NavLink>
+
+                  <NavLink
+                    to="/more/feedback"
+                    className={({ isActive }) =>
+                      cx(
+                        styles.mobileSheetLink,
+                        isActive && styles.mobileSheetLinkActive,
+                      )
+                    }
+                    onClick={closeMobileMoreSheet}
+                  >
+                    <MailIcon size={18} strokeWidth={2.1} />
+                    <span>Обратная связь</span>
                   </NavLink>
 
                   <NavLink

@@ -696,6 +696,16 @@
   .sectionTabs {
     border-radius: 18px;
   }
+  .ownerTabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ownerTabs .sectionTab {
+    padding-inline: 0.25rem;
+    min-height: 2.75rem;
+    font-size: clamp(0.875rem, 3.8vw, 1rem);
+    overflow-wrap: anywhere;
+  }
 }
 
 .reviewSummary {
@@ -787,4 +797,84 @@
   .reviewCancel {
     margin-left: 0;
   }
+}
+
+.inboxHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+}
+.inboxHeader h3,
+.feedbackCard p {
+  margin: 0;
+}
+.feedbackCard {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 0.65rem;
+  padding-block: 1rem 0.25rem;
+}
+.feedbackCard p {
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+.feedbackCard small {
+  color: var(--text-soft);
+  line-height: 1.45;
+}
+.feedbackCard [role='status'] {
+  background: var(--surface-muted);
+  border-radius: 16px;
+  padding: 0.75rem;
+}
+.feedbackCard button,
+.inboxHeader button {
+  min-height: 2.75rem;
+}
+
+.feedbackCard .fieldError {
+  color: var(--danger);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+.feedbackCard :focus-visible,
+.ownerTabs .sectionTab:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+@media (max-width: 820px) {
+  .inboxHeader > .secondaryButton {
+    width: auto;
+    min-width: 0;
+  }
+}
+
+.delivery,
+.delivery form {
+  display: grid;
+  min-width: 0;
+  gap: 0.65rem;
+}
+.delivery {
+  padding: 0.9rem;
+  background: var(--surface-muted);
+  border-radius: 16px;
+  overflow-wrap: anywhere;
+}
+.delivery label {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-height: 44px;
+  cursor: pointer;
+}
+.delivery input {
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  accent-color: var(--accent-fill);
 }

@@ -47,6 +47,7 @@ import {
   DownloadIcon,
   EditIcon,
   GearIcon,
+  MailIcon,
   PlusIcon,
   SunIcon,
   UploadIcon,
@@ -55,19 +56,22 @@ import {
 import pageStyles from '@/shared/ui/Page'
 
 import { AppearancePage } from './AppearancePage'
+import { FeedbackPage } from './FeedbackPage'
 import { MoreGroup } from './MoreGroup'
 import styles from './MorePage.module.css'
 
 export function MorePage({
   section = 'more',
 }: {
-  section?: 'more' | 'appearance'
+  section?: 'more' | 'appearance' | 'feedback'
 }) {
   const appearanceLink = useRef<HTMLAnchorElement>(null)
+  const feedbackLink = useRef<HTMLAnchorElement>(null)
   const previous = useRef(section)
   useLayoutEffect(() => {
     if (section === 'more') {
       if (previous.current === 'appearance') appearanceLink.current?.focus()
+      if (previous.current === 'feedback') feedbackLink.current?.focus()
     }
     previous.current = section
   }, [section])
@@ -401,6 +405,7 @@ export function MorePage({
     }
   }
 
+  if (section === 'feedback') return <FeedbackPage />
   if (section === 'appearance') return <AppearancePage />
 
   return (
@@ -629,6 +634,13 @@ export function MorePage({
               icon={<SunIcon size={19} strokeWidth={2} />}
               label="Оформление"
               to="/more/appearance"
+            />
+            <MoreActionLink
+              ref={feedbackLink}
+              state="from-more"
+              icon={<MailIcon size={19} strokeWidth={2} />}
+              label="Обратная связь"
+              to="/more/feedback"
             />
             <MoreActionLink
               icon={<ChatIcon size={19} strokeWidth={2} />}

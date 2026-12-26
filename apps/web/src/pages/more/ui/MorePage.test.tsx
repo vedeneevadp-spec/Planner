@@ -466,6 +466,16 @@ describe('MorePage', () => {
       'API и интеграции',
     ])
     const sections = within(screen.getByRole('region', { name: 'Разделы' }))
+    expect(
+      sections.getByRole('link', { name: 'Обратная связь' }),
+    ).toHaveAttribute('href', '/more/feedback')
+    const links = sections.getAllByRole('link').map((link) => link.textContent)
+    const index = links.indexOf('Оформление')
+    expect(links.slice(index, index + 3)).toEqual([
+      'Оформление',
+      'Обратная связь',
+      'Контакты',
+    ])
     expect(sections.getByRole('link', { name: 'Оформление' })).toHaveAttribute(
       'href',
       '/more/appearance',

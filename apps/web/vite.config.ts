@@ -6,6 +6,8 @@ import { visualizer } from 'rollup-plugin-visualizer'
 import type { PluginOption } from 'vite'
 import { defineConfig } from 'vitest/config'
 
+import manifest from '../../package.json' with { type: 'json' }
+
 const appRoot = fileURLToPath(new URL('.', import.meta.url))
 const srcPath = fileURLToPath(new URL('./src', import.meta.url))
 const contractsPath = fileURLToPath(
@@ -19,6 +21,7 @@ const selfCareContractsPath = path.join(contractsPath, 'self-care.ts')
 // These re-exports need no initialization until a page uses them. In particular,
 // importing the session provider must not pull in the profile and admin screens.
 const sideEffectFreeModules = new Set([
+  path.join(contractsPath, 'feedback.ts'),
   shoppingContractsPath,
   integrationContractsPath,
   googleAuthContractsPath,
@@ -31,6 +34,7 @@ const sideEffectFreeModules = new Set([
 
 export default defineConfig({
   root: appRoot,
+  define: { __PLANNER_VERSION__: JSON.stringify(manifest.version) },
   plugins: [
     react(),
     ...(shouldAnalyzeBundle

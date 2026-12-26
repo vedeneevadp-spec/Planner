@@ -51,6 +51,7 @@ import {
   validateIconFile,
 } from '../lib/icon-upload'
 import styles from './AdminPage.module.css'
+import { FeedbackInbox } from './FeedbackInbox'
 import { InactivityFilters, InactivityReview } from './InactivityReview'
 
 interface DraftIconItem {
@@ -61,10 +62,11 @@ interface DraftIconItem {
   value: string
 }
 
-type AdminSection = 'users' | 'icons' | 'settings'
+type AdminSection = 'users' | 'icons' | 'settings' | 'feedback'
 
 const ADMIN_SECTIONS: Array<{ id: AdminSection; label: string }> = [
   { id: 'users', label: 'Пользователи' },
+  { id: 'feedback', label: 'Обращения' },
   { id: 'icons', label: 'Иконки' },
   { id: 'settings', label: 'Настройки' },
 ]
@@ -190,7 +192,10 @@ export function AdminPage() {
       return
     }
 
-    if (!isOwner && activeSection === 'users') {
+    if (
+      !isOwner &&
+      (activeSection === 'users' || activeSection === 'feedback')
+    ) {
       setActiveSection('icons')
     }
   }, [activeSection, canManage, isOwner])
@@ -492,11 +497,13 @@ export function AdminPage() {
       <PageHeader kicker="Admin" />
 
       <div
-        className={styles.sectionTabs}
+        className={cx(styles.sectionTabs, isOwner && styles.ownerTabs)}
         role="tablist"
         aria-label="Разделы админки"
       >
-        {ADMIN_SECTIONS.map((section) => (
+        {ADMIN_SECTIONS.filter(
+          (section) => section.id !== 'feedback' || isOwner,
+        ).map((section) => (
           <button
             key={section.id}
             aria-selected={activeSection === section.id}
@@ -513,6 +520,13 @@ export function AdminPage() {
         ))}
       </div>
 
+      {isOwner && session ? (
+        <FeedbackInbox
+          key={session.actorUserId}
+          owner={session.actorUserId}
+          active={activeSection === 'feedback'}
+        />
+      ) : null}
       {activeSection === 'users' ? (
         <section className={styles.section}>
           <div className={cx(styles.sectionHeader, styles.userSectionHeader)}>
