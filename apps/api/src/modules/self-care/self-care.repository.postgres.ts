@@ -378,6 +378,7 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
                 command.input.scheduleRule,
               ),
               command.context.actorUserId,
+              command.context.clientTimeZone,
             )
           }
 

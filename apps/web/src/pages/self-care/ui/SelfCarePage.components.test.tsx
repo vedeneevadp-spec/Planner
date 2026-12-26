@@ -281,6 +281,14 @@ describe('Self-care tab states', () => {
     expect(
       screen.getByRole('heading', { name: 'Сегодня спокойно' }),
     ).toBeInTheDocument()
+    const panel = screen
+      .getByRole('heading', { name: 'Сегодня спокойно' })
+      .closest('section')!
+    fireEvent.error(panel.querySelector('img')!)
+    expect(panel.querySelector('img')).toBeNull()
+    expect(
+      screen.getByRole('button', { name: 'Добавить заботу' }),
+    ).toBeEnabled()
   })
 })
 

@@ -14,6 +14,19 @@ import {
 
 const ISO_WEEKDAYS = [1, 2, 3, 4, 5, 6, 7]
 
+// Дата без времени относится к календарю правила. В старых правилах
+// без часового пояса используем календарь планировщика.
+export function getSelfCareStartDate(
+  createdAt: string,
+  rule: SelfCareScheduleRule,
+  plannerTimeZone?: string,
+): string {
+  return (
+    rule.startDate ??
+    getDateKeyInTimeZone(createdAt, rule.timezone ?? plannerTimeZone ?? 'UTC')
+  )
+}
+
 export function generateSelfCareOccurrenceDates(input: {
   completions: SelfCareCompletion[]
   plannerTimeZone?: string | undefined
@@ -22,7 +35,11 @@ export function generateSelfCareOccurrenceDates(input: {
   rule: SelfCareScheduleRule
   to: string
 }): string[] {
-  const start = input.rule.startDate ?? input.item.createdAt.slice(0, 10)
+  const start = getSelfCareStartDate(
+    input.item.createdAt,
+    input.rule,
+    input.plannerTimeZone,
+  )
   const boundedFrom = maxDateKey(input.from, start)
   const boundedTo = input.rule.endDate
     ? minDateKey(input.to, input.rule.endDate)

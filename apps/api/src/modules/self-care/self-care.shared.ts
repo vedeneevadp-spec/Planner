@@ -69,6 +69,7 @@ import {
   generateSelfCareOccurrenceDates,
   getFlexibleGoalPeriod,
   getFlexibleGoalProgress,
+  getSelfCareStartDate,
   isCompletionProgressStatus,
 } from './self-care.recurrence.js'
 
@@ -235,7 +236,14 @@ export function generateSelfCareOccurrencesForRange(input: {
     ),
     from: input.from,
     item,
-    rule: scheduleRule,
+    // Раньше правила без даты отсчитывали интервалы от дня создания
+    // в UTC. Сдвиг на местный день добавил бы вторую серию дат при чтении.
+    rule: scheduleRule.startDate
+      ? scheduleRule
+      : {
+          ...scheduleRule,
+          startDate: getDateKeyInTimeZone(item.createdAt, 'UTC'),
+        },
     to: input.to,
   })
 
@@ -291,6 +299,7 @@ export function buildDashboardResponse(input: {
       (rule) =>
         isFlexibleGoalRuleActiveOnDate({
           date,
+          plannerTimeZone,
           item: itemById.get(rule.itemId) ?? null,
           rule,
         }) && !flexibleGoalBlockedItemIds.has(rule.itemId),
@@ -1044,6 +1053,7 @@ function buildFlexibleProgressForRule(
 
 function isFlexibleGoalRuleActiveOnDate(input: {
   date: string
+  plannerTimeZone?: string | undefined
   item: SelfCareItem | null
   rule: SelfCareScheduleRule
 }): boolean {
@@ -1060,7 +1070,11 @@ function isFlexibleGoalRuleActiveOnDate(input: {
     return false
   }
 
-  const startDate = rule.startDate ?? item.createdAt.slice(0, 10)
+  const startDate = getSelfCareStartDate(
+    item.createdAt,
+    rule,
+    input.plannerTimeZone,
+  )
 
   if (date < startDate || (rule.endDate && date > rule.endDate)) {
     return false
@@ -1381,7 +1395,11 @@ export function shouldDeactivateCompletedFlexibleGoal(input: {
     return false
   }
 
-  const startDate = scheduleRule.startDate ?? item.createdAt.slice(0, 10)
+  const startDate = getSelfCareStartDate(
+    item.createdAt,
+    scheduleRule,
+    input.plannerTimeZone,
+  )
   const plannerTimeZone =
     input.plannerTimeZone ?? scheduleRule.timezone ?? 'UTC'
   const completionDate = getDateKeyInTimeZone(

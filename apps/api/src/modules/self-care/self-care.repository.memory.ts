@@ -63,6 +63,7 @@ import {
   dispatchSelfCareOfflineCommand,
   fingerprintSelfCareCommandRequest,
 } from './self-care.offline-command.js'
+import { withScheduleStart } from './self-care.records.js'
 import type { SelfCareRepository } from './self-care.repository.js'
 import { reconcileSelfCareSchedule } from './self-care.schedule-reconciliation.js'
 import {
@@ -263,13 +264,17 @@ export class MemorySelfCareRepository implements SelfCareRepository {
         ) ?? null)
       : null
     const nextRule = command.input.scheduleRule
-      ? createScheduleRuleRecord(
-          nextItem.id,
-          {
-            ...command.input.scheduleRule,
-            id: existingRule?.id ?? command.input.scheduleRule.id,
-          },
-          now,
+      ? withScheduleStart(
+          createScheduleRuleRecord(
+            nextItem.id,
+            {
+              ...command.input.scheduleRule,
+              id: existingRule?.id ?? command.input.scheduleRule.id,
+            },
+            now,
+          ),
+          existingRule?.startDate,
+          command.context.clientTimeZone,
         )
       : null
     const nextSteps = command.input.steps

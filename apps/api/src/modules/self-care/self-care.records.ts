@@ -33,7 +33,10 @@ import {
   type SelfCareSettings,
 } from '@planner/contracts'
 
-import { normalizeDaysOfWeek } from './self-care.recurrence.js'
+import {
+  getSelfCareStartDate,
+  normalizeDaysOfWeek,
+} from './self-care.recurrence.js'
 import type { CreateSelfCareRecordsResult } from './self-care.shared.js'
 const DEFAULT_MINIMUM_TITLES = [
   'вода',
@@ -111,12 +114,33 @@ export function createSelfCareRecords(
       ? createProcedureDetailsRecord(itemId, input.procedureDetails, now)
       : null,
     scheduleRule: input.scheduleRule
-      ? createScheduleRuleRecord(itemId, input.scheduleRule, now)
+      ? withScheduleStart(
+          createScheduleRuleRecord(itemId, input.scheduleRule, now),
+          undefined,
+          context.clientTimeZone,
+        )
       : inferDefaultScheduleRule(item, now, context.clientTimeZone),
     steps: input.steps.map((step, index) =>
       createRitualStepRecord(itemId, step, index, now),
     ),
   }
+}
+
+// Сохраняем местный день один раз. При правке без новой даты сохраняем
+// прежний отсчёт, включая null у правил из старых версий.
+export function withScheduleStart(
+  rule: SelfCareScheduleRule,
+  previousStart: string | null | undefined,
+  plannerTimeZone?: string,
+): SelfCareScheduleRule {
+  if (rule.startDate || (rule.repeatKind === 'none' && !rule.flexiblePeriod))
+    return rule
+  const startDate =
+    previousStart === undefined
+      ? getSelfCareStartDate(rule.createdAt, rule, plannerTimeZone)
+      : previousStart
+  if (startDate && rule.endDate && startDate > rule.endDate) return rule
+  return { ...rule, startDate }
 }
 
 export function createScheduleRuleRecord(

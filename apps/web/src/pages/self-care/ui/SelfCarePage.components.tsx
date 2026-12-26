@@ -2,7 +2,7 @@ import type {
   SelfCareListResponse,
   SelfCareTodayItem,
 } from '@planner/contracts'
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 
 import type {
   useSelfCareDashboard,
@@ -353,6 +353,7 @@ function SelfCareTodayClearState({
   onShowPlan: () => void
   tomorrowCount: number | null
 }) {
+  const [artworkFailed, setArtworkFailed] = useState(false)
   const nextAction =
     tomorrowCount && tomorrowCount > 0
       ? { label: 'Открыть план', onClick: onShowPlan }
@@ -407,22 +408,29 @@ function SelfCareTodayClearState({
           </div>
         </div>
 
-        <div className={styles.clearStateArtwork} aria-hidden="true">
-          <img
-            className={cx(styles.clearStateImage, styles.clearStateImageLight)}
-            src="/self-care/today-clear-light.webp"
-            alt=""
-            loading="lazy"
-            decoding="async"
-          />
-          <img
-            className={cx(styles.clearStateImage, styles.clearStateImageDark)}
-            src="/self-care/today-clear-dark.webp"
-            alt=""
-            loading="lazy"
-            decoding="async"
-          />
-        </div>
+        {!artworkFailed && (
+          <div className={styles.clearStateArtwork} aria-hidden="true">
+            <img
+              className={cx(
+                styles.clearStateImage,
+                styles.clearStateImageLight,
+              )}
+              onError={() => setArtworkFailed(true)}
+              src="/self-care/today-clear-light.webp"
+              alt=""
+              loading="lazy"
+              decoding="async"
+            />
+            <img
+              className={cx(styles.clearStateImage, styles.clearStateImageDark)}
+              onError={() => setArtworkFailed(true)}
+              src="/self-care/today-clear-dark.webp"
+              alt=""
+              loading="lazy"
+              decoding="async"
+            />
+          </div>
+        )}
       </section>
     </div>
   )
