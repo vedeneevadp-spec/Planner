@@ -53,6 +53,7 @@ export function SelectPicker<Value extends string = string>(
     placeholder = 'Выбрать',
   } = props
   const labelId = useId()
+  const valueId = useId()
   const [isOpen, setIsOpen] = useState(false)
   const [focusedValue, setFocusedValue] = useState<string>('')
   const menuRef = useRef<HTMLDivElement>(null)
@@ -198,13 +199,16 @@ export function SelectPicker<Value extends string = string>(
         aria-expanded={isOpen}
         aria-haspopup="listbox"
         aria-label={ariaLabel}
-        aria-labelledby={label ? labelId : undefined}
+        aria-labelledby={label ? labelId + ' ' + valueId : undefined}
         onClick={() => {
           setIsOpen((current) => !current)
         }}
       >
         <span className={styles.value}>
-          <span className={cx(!hasDisplayValue && styles.placeholder)}>
+          <span
+            id={valueId}
+            className={cx(!hasDisplayValue && styles.placeholder)}
+          >
             {displayLabel}
           </span>
           {displayDescription ? <small>{displayDescription}</small> : null}

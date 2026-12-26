@@ -194,7 +194,7 @@ describe('WorkspaceParticipantsDialog', () => {
 
     const dialog = screen.getByRole('dialog', { name: 'Family' })
     const rolePicker = within(dialog).getAllByRole('button', {
-      name: 'Групповая роль',
+      name: 'Групповая роль Member',
     })[1]
 
     if (!rolePicker) {

@@ -27,7 +27,7 @@ describe('TaskRecurrenceFields', () => {
       ...value,
       isEnabled: true,
     })
-    expect(screen.queryByRole('button', { name: 'Тип повтора' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /^Тип повтора / })).toBeNull()
 
     cleanup()
     onChange.mockClear()
@@ -58,7 +58,7 @@ describe('TaskRecurrenceFields', () => {
 
     render(<TaskRecurrenceFields value={value} onChange={onChange} />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Тип повтора' }))
+    fireEvent.click(screen.getByRole('button', { name: /^Тип повтора / }))
     fireEvent.click(screen.getByRole('option', { name: 'Будни' }))
 
     expect(onChange).toHaveBeenCalledWith({
@@ -72,7 +72,7 @@ describe('TaskRecurrenceFields', () => {
 
     render(<TaskRecurrenceFields value={value} onChange={onChange} />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Тип повтора' }))
+    fireEvent.click(screen.getByRole('button', { name: /^Тип повтора / }))
     fireEvent.click(screen.getByRole('option', { name: 'Месяцы' }))
 
     expect(onChange).toHaveBeenCalledWith({

@@ -198,7 +198,9 @@ describe('TaskEditDialog', () => {
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Исполнитель' }))
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Исполнитель Без исполнителя' }),
+    )
     fireEvent.click(screen.getByRole('option', { name: 'Alex' }))
     fireEvent.click(screen.getByLabelText('Требуется подтверждение'))
     const saveButtons = screen.getAllByRole('button', { name: 'Сохранить' })
