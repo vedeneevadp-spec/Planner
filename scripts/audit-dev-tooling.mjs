@@ -7,6 +7,7 @@ import {
   isAllowedEslintToolingVulnerability,
   isAllowedLegacyMinimatchToolingVulnerability,
   isAllowedPicomatchReDoSToolingVulnerability,
+  isAllowedPlistBinaryToolingVulnerability,
 } from './audit-dev-tooling-policy.mjs'
 import { assertValidNpmAuditResult } from './audit-prod-policy.mjs'
 
@@ -47,6 +48,11 @@ const unexpected = vulnerabilities.filter(
       vulnerability,
       audit,
       packageLock,
+    ) &&
+    !isAllowedPlistBinaryToolingVulnerability(
+      vulnerability,
+      audit,
+      packageLock,
     ),
 )
 
@@ -74,14 +80,27 @@ if (critical.length > 0) {
 
 assertCapacitorAssetsIsDevOnly()
 
-const eslintException = getDevToolingAuditExceptionSummary()
+const reviews = getDevToolingAuditExceptionSummary()
 
 console.log(
   [
-    'Only the known dev-only @capacitor/assets and ESLint audit chains remain.',
+    `Reviewed dev-only audit findings: ${vulnerabilities.map(({ name }) => name).join(', ')}.`,
     'Production npm audit has no exceptions.',
-    `Legacy minimatch 3.1.5 review expires at ${eslintException.legacyMinimatchExpiresAt}.`,
-    `picomatch 4.0.7 ReDoS review expires at ${eslintException.picomatchReDoSExpiresAt}.`,
+    ...(audit.vulnerabilities.minimatch
+      ? [
+          `Legacy minimatch 3.1.5 review expires at ${reviews.legacyMinimatchExpiresAt}.`,
+        ]
+      : []),
+    ...(audit.vulnerabilities.picomatch
+      ? [
+          `picomatch 4.0.7 ReDoS review expires at ${reviews.picomatchReDoSExpiresAt}.`,
+        ]
+      : []),
+    ...(audit.vulnerabilities.plist
+      ? [
+          `plist 3.1.0 XML-only review (GHSA-rwwr-mcmf-whxp) expires at ${reviews.plistBinaryExpiresAt}.`,
+        ]
+      : []),
   ].join(' '),
 )
 
