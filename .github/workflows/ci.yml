@@ -61,6 +61,17 @@ jobs:
           npm install -g "npm@${npm_version}"
       - run: npm ci
       - run: npm run db:migrate
+      - name: Verify read-only backups under RLS
+        env:
+          BACKUP_DATABASE_URL: postgres://planner_backup:planner_backup@127.0.0.1:5432/planner_ci
+        run: |
+          docker exec -i "${{ job.services.postgres.id }}" psql -X -U planner -d planner_ci -v ON_ERROR_STOP=1 <<'SQL'
+          create role planner_backup login noinherit password 'planner_backup';
+          grant usage on schema app to planner_backup;
+          grant select on all tables in schema app to planner_backup;
+          grant select on all sequences in schema app to planner_backup;
+          SQL
+          npm run backup:database:check
       - run: npm run db:security:check
       - run: npm run db:runtime-role:setup
         env:
