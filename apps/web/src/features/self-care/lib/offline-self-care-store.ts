@@ -121,7 +121,10 @@ export interface EnqueueSelfCareOfflineMutationInput {
   actorUserId: string
   clientTimeZone?: string | undefined
   command: SelfCareOfflineCommand
-  dependsOn?: readonly string[] | undefined
+  dependsOn?:
+    | readonly string[]
+    | ((current: readonly SelfCareOfflineMutationRecord[]) => readonly string[])
+    | undefined
   expectedWriteGeneration?: number | undefined
   occurredAt: string
   operationId: string
@@ -619,6 +622,12 @@ export async function enqueueSelfCareOfflineMutation(
           input.workspaceId,
           input.actorUserId,
         )
+        // Подтверждение предыдущей команды может прийти до блокировки очереди.
+        // Вычисляем зависимости по тому же снимку, что и номер новой команды.
+        const dependencies =
+          typeof input.dependsOn === 'function'
+            ? input.dependsOn(existing)
+            : input.dependsOn
         const now = new Date().toISOString()
         const record: SelfCareOfflineMutationRecord = {
           actorUserId: input.actorUserId,
@@ -630,7 +639,7 @@ export async function enqueueSelfCareOfflineMutation(
           command: input.command,
           conflict: null,
           createdAt: now,
-          dependsOn: [...(input.dependsOn ?? [])],
+          dependsOn: [...(dependencies ?? [])],
           id: input.operationId,
           lastError: null,
           occurredAt: input.occurredAt,

@@ -1,18 +1,16 @@
 import AxeBuilder from '@axe-core/playwright'
-import { expect, test } from '@playwright/test'
+import { getCurrentInstantMs, selfCareItemSchema } from '@planner/contracts'
+import { expect, type Page, test } from '@playwright/test'
 
 test.use({ extraHTTPHeaders: { 'x-forwarded-for': '192.0.2.14' } })
 
-test('pauses recurring care, resumes it from All care and syncs an offline pause', async ({
-  page,
-  context,
-}, testInfo) => {
-  const errors: string[] = []
-  page.on('pageerror', (error) => errors.push(error.message))
+async function createDailyCare(page: Page) {
   await page.goto('/today')
   await page.getByRole('tab', { name: 'Регистрация' }).click()
   await page.getByLabel('Имя').fill('Проверка паузы')
-  await page.getByLabel('Email').fill(`care-pause-${Date.now()}@example.test`)
+  await page
+    .getByLabel('Email')
+    .fill(`care-pause-${getCurrentInstantMs()}@example.test`)
   await page.getByLabel('Пароль', { exact: true }).fill('e2e-password')
   await page.getByLabel('Подтвердите пароль').fill('e2e-password')
   await page.getByRole('button', { name: 'Создать аккаунт' }).click()
@@ -53,6 +51,84 @@ test('pauses recurring care, resumes it from All care and syncs an offline pause
   await expect(
     page.getByRole('heading', { name: 'Йога', exact: true }),
   ).toBeVisible()
+  return {
+    apiUrl,
+    headers,
+    item: selfCareItemSchema.parse(await created.json()),
+  }
+}
+
+test('сверка офлайн-паузы помещается на телефоне и сохраняет новое название', async ({
+  page,
+  context,
+}) => {
+  const { apiUrl, headers, item } = await createDailyCare(page)
+  await page.setViewportSize({ width: 390, height: 844 })
+  const changed = await page.request.patch(apiUrl + '/' + item.id, {
+    headers,
+    data: { title: 'Утренняя йога', expectedVersion: item.version },
+  })
+  expect(changed.ok()).toBe(true)
+  await context.setOffline(true)
+  await page.getByRole('button', { name: 'Поставить на паузу: «Йога»' }).click()
+  await expect(
+    page.getByText('Изменения сохранены на устройстве'),
+  ).toBeVisible()
+  await context.setOffline(false)
+  const banner = page
+    .getByRole('alert')
+    .filter({ hasText: 'Нужно сверить изменения' })
+  await expect(banner).toBeVisible()
+  const review = banner.getByRole('button', { name: 'Сверить и отправить' })
+  const keep = banner.getByRole('button', { name: 'Оставить серверные' })
+  for (const width of [320, 360, 390, 1280]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect(banner.getByRole('button')).toHaveCount(2)
+    expect(
+      await banner.evaluate((el) => {
+        const text = el.querySelector('span')!.getBoundingClientRect()
+        const bounds = el.getBoundingClientRect()
+        return (
+          el.scrollWidth <= el.clientWidth &&
+          Array.from(el.querySelectorAll('button')).every((button) => {
+            const box = button.getBoundingClientRect()
+            return (
+              box.height >= 44 &&
+              box.right <= bounds.right &&
+              box.left >= bounds.left &&
+              (box.top >= text.bottom || box.left >= text.right)
+            )
+          })
+        )
+      }),
+    ).toBe(true)
+  }
+  await page.setViewportSize({ width: 320, height: 568 })
+  await review.focus()
+  await page.keyboard.press('Tab')
+  await expect(keep).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  const sent = page.waitForResponse(
+    (r) => r.url().endsWith('/self-care/commands') && r.ok(),
+  )
+  await page.keyboard.press('Enter')
+  await sent
+  await expect(banner).toBeHidden()
+  await page.reload()
+  await page.getByRole('button', { name: 'Все заботы', exact: true }).click()
+  await expect(page.getByText('На паузе', { exact: true })).toBeVisible()
+  await expect(
+    page.getByRole('heading', { name: 'Утренняя йога' }),
+  ).toBeVisible()
+})
+
+test('pauses recurring care, resumes it from All care and syncs an offline pause', async ({
+  page,
+  context,
+}, testInfo) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  await createDailyCare(page)
   await page
     .getByRole('button', { name: 'Поставить на паузу: «Йога»', exact: true })
     .click()

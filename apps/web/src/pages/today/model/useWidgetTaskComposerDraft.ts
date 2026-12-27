@@ -25,6 +25,7 @@ export function useWidgetTaskComposerDraft(
         ? {
             plannedDate: null,
             requestId: createTaskRequestId,
+            resumeExisting: true,
           }
         : null,
     [createTaskRequestId, enabled],

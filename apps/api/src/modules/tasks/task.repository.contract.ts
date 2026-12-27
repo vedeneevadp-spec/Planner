@@ -4,6 +4,7 @@ import { describe, test } from 'node:test'
 
 import {
   addDateDays,
+  generateUuidV7,
   getDateKeyInTimeZone,
   getDayRangeUtc,
   type NewTaskInput,
@@ -12,9 +13,13 @@ import {
 
 import type { StoredTaskRecord, TaskWriteContext } from './task.model.js'
 import type { TaskRepository } from './task.repository.js'
+import { TaskService } from './task.service.js'
 
 export interface TaskRepositoryContractHarness {
   cleanup: () => Promise<void>
+  secondMember: () => Promise<TaskWriteContext>
+  // Persistent stores may contain occurrences created before taskOccurrence.
+  removeOccurrenceLink?: (taskId: string) => Promise<void>
   personalContext: TaskWriteContext
   personalWorkspace: {
     id: string
@@ -31,6 +36,634 @@ export function defineTaskRepositoryContractSuite(input: {
   name: string
 }): void {
   void describe(input.name, () => {
+    void test('принимает только собственный повтор отметки или смены статуса в точной версии', async () => {
+      const harness = await input.createHarness()
+      const { repository, personalContext: context } = harness
+      const service = new TaskService(repository)
+      const conflict = (error: unknown) =>
+        hasHttpErrorCode(error, 'task_version_conflict')
+      const item = { id: generateUuidV7(), title: 'Газ', checked: false }
+      try {
+        const task = await service.createTask(
+          context,
+          createTaskInput({
+            checklist: [{ id: generateUuidV7(), title: 'Дом', items: [item] }],
+          }),
+        )
+        const mark = {
+          itemId: item.id,
+          checked: true,
+          expectedVersion: task.version,
+          mutationId: generateUuidV7(),
+        }
+        const marked = await service.updateChecklist(context, task.id, mark)
+        await assert.rejects(
+          service.updateChecklist(context, task.id, {
+            ...mark,
+            mutationId: generateUuidV7(),
+          }),
+          conflict,
+        )
+        await assert.rejects(
+          service.updateChecklist(context, task.id, {
+            ...mark,
+            checked: false,
+          }),
+          conflict,
+        )
+        assert.equal(
+          (await service.updateChecklist(context, task.id, mark)).version,
+          marked.version,
+        )
+        const doneId = generateUuidV7()
+        const finish = (id: string, ids?: string[]) =>
+          service.setTaskStatus(
+            context,
+            task.id,
+            'done',
+            marked.version,
+            ids,
+            id,
+          )
+        const done = await finish(doneId)
+        await assert.rejects(finish(generateUuidV7()), conflict)
+        await assert.rejects(finish(doneId, [item.id]), conflict)
+        assert.equal((await finish(doneId)).version, done.version)
+        await assert.rejects(
+          service.updateChecklist(context, task.id, mark),
+          conflict,
+        )
+        const undoId = generateUuidV7()
+        const reopen = (id: string) =>
+          service.setTaskStatus(
+            context,
+            task.id,
+            'todo',
+            done.version,
+            undefined,
+            id,
+          )
+        const reopened = await reopen(undoId)
+        assert.equal((await reopen(undoId)).version, reopened.version)
+        await assert.rejects(reopen(generateUuidV7()), conflict)
+        await assert.rejects(finish(doneId), conflict)
+        assert.equal(reopened.version, task.version + 3)
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('сохраняет отметки при правках и требует подтверждения для конкретной версии списка', async () => {
+      const harness = await input.createHarness()
+      const { repository, personalContext: context } = harness
+      const service = new TaskService(repository)
+      const gas = { id: generateUuidV7(), title: 'Газ', checked: true }
+      const light = { id: generateUuidV7(), title: 'Свет', checked: false }
+      const group = {
+        id: generateUuidV7(),
+        title: 'Дом 1',
+        items: [gas, light],
+      }
+      const base = {
+        plannedDate: '2099-01-10',
+        plannedStartTime: '10:00',
+        plannedEndTime: '10:30',
+      }
+      try {
+        const task = await service.createTask(
+          context,
+          createTaskInput({ ...base, checklist: [group] }),
+        )
+        assert.equal(task.checklist?.[0]?.items[0]?.checked, false)
+        const change = {
+          mutationId: generateUuidV7(),
+          expectedVersion: task.version,
+          itemId: gas.id,
+          checked: true,
+        }
+        const marked = await service.updateChecklist(context, task.id, change)
+        assert.equal(marked.version, task.version + 1)
+        assert.equal(marked.status, 'todo')
+        assert.deepEqual(marked.checklist, [group])
+        assert.equal(
+          (await service.updateChecklist(context, task.id, change)).version,
+          marked.version,
+        )
+        await assert.rejects(
+          service.updateChecklist(context, task.id, {
+            ...change,
+            itemId: light.id,
+          }),
+          (error) => hasHttpErrorCode(error, 'task_version_conflict'),
+        )
+        const edited = await service.updateTask(
+          context,
+          task.id,
+          createTaskUpdateInput({ ...base, title: 'Изменено старым клиентом' }),
+        )
+        assert.deepEqual(edited.checklist, [group])
+        const fromList = (await service.listTasks(context)).find(
+          (row) => row.id === task.id,
+        )
+        assert.deepEqual(fromList?.checklist, [group])
+        assert.equal(fromList?.plannedStartTime, task.plannedStartTime)
+        const reordered = {
+          ...group,
+          title: 'Новый дом',
+          items: [light, { ...gas, title: 'Газовый счётчик', checked: false }],
+        }
+        const current = await service.updateTask(
+          context,
+          task.id,
+          createTaskUpdateInput({
+            ...base,
+            checklist: [reordered],
+            expectedVersion: edited.version,
+          }),
+        )
+        assert.deepEqual(
+          current.checklist?.[0]?.items.map((item) => item.checked),
+          [false, true],
+        )
+        await assert.rejects(
+          service.setTaskStatus(context, task.id, 'done', current.version),
+          (error) => hasHttpErrorCode(error, 'checklist_incomplete'),
+        )
+        await assert.rejects(
+          service.setTaskStatus(context, task.id, 'done', current.version, [
+            gas.id,
+          ]),
+          (error) => hasHttpErrorCode(error, 'checklist_incomplete'),
+        )
+        await assert.rejects(
+          service.setTaskStatus(context, task.id, 'done', edited.version, [
+            light.id,
+          ]),
+          (error) => hasHttpErrorCode(error, 'task_version_conflict'),
+        )
+        await assert.rejects(
+          service.createNextTaskStage(context, task.id, {
+            completeCurrent: true,
+            plannedDate: null,
+            expectedVersion: current.version,
+          }),
+          (error) => hasHttpErrorCode(error, 'checklist_incomplete'),
+        )
+        const done = await service.setTaskStatus(
+          context,
+          task.id,
+          'done',
+          current.version,
+          [light.id],
+        )
+        assert.deepEqual(done.checklist, current.checklist)
+        await assert.rejects(
+          service.updateChecklist(context, task.id, {
+            ...change,
+            expectedVersion: done.version,
+            itemId: light.id,
+          }),
+          (error) => hasHttpErrorCode(error, 'checklist_closed'),
+        )
+        const reopened = await service.setTaskStatus(
+          context,
+          task.id,
+          'todo',
+          done.version,
+        )
+        assert.deepEqual(reopened.checklist, current.checklist)
+        const cleared = await service.updateTask(
+          context,
+          task.id,
+          createTaskUpdateInput({
+            checklist: [],
+            expectedVersion: reopened.version,
+          }),
+        )
+        assert.equal(cleared.checklist, undefined)
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('создаёт один повтор с теми же группами без отметок', async () => {
+      const harness = await input.createHarness()
+      const { repository, personalContext: context } = harness
+      const service = new TaskService(repository)
+      const checklist = ['Дом 1', 'Дом 2'].map((title) => ({
+        title,
+        id: generateUuidV7(),
+        items: ['Газ', 'Свет'].map((title) => ({
+          id: generateUuidV7(),
+          title,
+          checked: false,
+        })),
+      }))
+      const seriesId = generateUuidV7()
+      try {
+        const task = await service.createTask(
+          context,
+          createTaskInput({
+            plannedDate: '2099-01-10',
+            checklist,
+            recurrence: {
+              seriesId,
+              frequency: 'monthly',
+              startDate: '2099-01-10',
+              interval: 1,
+              endDate: null,
+              isActive: true,
+              daysOfWeek: [1, 2, 3, 4, 5, 6, 7],
+            },
+          }),
+        )
+        let current = task
+        for (const item of checklist.flatMap((group) => group.items)) {
+          current = await service.updateChecklist(context, task.id, {
+            expectedVersion: current.version,
+            itemId: item.id,
+            checked: true,
+          })
+        }
+        assert.equal(current.status, 'todo')
+        const finishId = generateUuidV7()
+        const finish = (id: string) =>
+          service.setTaskStatus(
+            context,
+            task.id,
+            'done',
+            current.version,
+            undefined,
+            id,
+          )
+        const done = await finish(finishId)
+        assert.equal((await finish(finishId)).version, done.version)
+        await assert.rejects(finish(generateUuidV7()), (error) =>
+          hasHttpErrorCode(error, 'task_version_conflict'),
+        )
+        const series = (await service.listTasks(context)).filter(
+          (row) => row.recurrence?.seriesId === seriesId,
+        )
+        const next = series.find((row) => row.id !== task.id)
+        assert.equal(series.length, 2)
+        assert.equal(next?.plannedDate, '2099-02-10')
+        assert.deepEqual(next?.checklist, checklist)
+        assert.deepEqual(done.checklist, current.checklist)
+        assert.ok(next)
+        const moved = await service.setTaskSchedule(
+          context,
+          next.id,
+          {
+            plannedDate: '2099-02-12',
+            plannedStartTime: null,
+            plannedEndTime: null,
+          },
+          next.version,
+        )
+        const marked = await service.updateChecklist(context, next.id, {
+          expectedVersion: moved.version,
+          itemId: checklist[0]!.items[0]!.id,
+          checked: true,
+        })
+        const edited = await service.updateTask(
+          context,
+          next.id,
+          createTaskUpdateInput({
+            expectedVersion: marked.version,
+            plannedDate: moved.plannedDate,
+            recurrence: task.recurrence,
+            title: 'После переноса',
+            checklist,
+          }),
+        )
+        const assertSingleSuccessor = async () => {
+          const rows = (await service.listTasks(context)).filter(
+            (row) =>
+              row.recurrence?.seriesId === seriesId && row.id !== task.id,
+          )
+          assert.deepEqual(
+            rows.map((row) => row.id),
+            [next.id],
+          )
+          assert.equal(rows[0]?.plannedDate, '2099-02-12')
+          assert.equal(rows[0]?.version, edited.version)
+          assert.equal(rows[0]?.checklist?.[0]?.items[0]?.checked, true)
+        }
+        assert.equal((await finish(finishId)).version, done.version)
+        await assertSingleSuccessor()
+        const reopened = await service.setTaskStatus(
+          context,
+          task.id,
+          'todo',
+          done.version,
+        )
+        const closedAgain = await service.setTaskStatus(
+          context,
+          task.id,
+          'done',
+          reopened.version,
+        )
+        await assertSingleSuccessor()
+        if (harness.removeOccurrenceLink) {
+          await harness.removeOccurrenceLink(next.id)
+          const previous = await service.setTaskStatus(
+            context,
+            task.id,
+            'todo',
+            closedAgain.version,
+          )
+          await service.setTaskStatus(
+            context,
+            task.id,
+            'done',
+            previous.version,
+          )
+          const remaining = (await service.listTasks(context)).filter(
+            (row) =>
+              row.id !== task.id && row.recurrence?.seriesId === seriesId,
+          )
+          assert.deepEqual(
+            remaining.map((row) => row.id),
+            [next.id],
+          )
+          assert.equal(remaining[0]?.plannedDate, '2099-02-12')
+          assert.equal(remaining[0]?.checklist?.[0]?.items[0]?.checked, true)
+        }
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('занятый ID этапа не меняет родителя, удаление видно только в своём пространстве', async () => {
+      const harness = await input.createHarness()
+      const { repository, personalContext: context } = harness
+      const service = new TaskService(repository)
+      try {
+        const task = await service.createTask(
+          context,
+          createTaskInput({ title: 'Счётчики' }),
+        )
+        const nextTaskId = generateUuidV7()
+        const advance = (expectedVersion: number, completeCurrent: boolean) =>
+          service.createNextTaskStage(context, task.id, {
+            completeCurrent,
+            expectedVersion,
+            nextTaskId,
+            plannedDate: null,
+          })
+        const { currentTask, nextTask } = await advance(task.version, false)
+        const checkConflict = async () => {
+          await assert.rejects(
+            advance(currentTask.version, true),
+            (error: unknown) => hasHttpErrorCode(error, 'task_id_conflict'),
+          )
+          const current = await service.getTask(context, task.id)
+          assert.equal(current.version, currentTask.version)
+          assert.equal(current.status, 'todo')
+        }
+        await checkConflict()
+        await service.removeTask(context, nextTask.id, nextTask.version)
+        await checkConflict()
+        await assert.rejects(service.getTask(context, nextTaskId), {
+          statusCode: 404,
+          code: 'task_not_found',
+          details: { deletedStage: true },
+        })
+        await assert.rejects(
+          service.getTask(harness.sharedContext, nextTaskId),
+          {
+            statusCode: 404,
+            code: 'task_not_found',
+            details: undefined,
+          },
+        )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('после отвязки и удаления этапа его ID занят только в ответах своего пространства', async () => {
+      const harness = await input.createHarness()
+      const { personalContext: context, sharedContext, repository } = harness
+      const service = new TaskService(repository)
+      try {
+        const task = await service.createTask(
+          context,
+          createTaskInput({ title: 'Счётчики' }),
+        )
+        const nextTaskId = generateUuidV7()
+        const { currentTask, nextTask } = await service.createNextTaskStage(
+          context,
+          task.id,
+          {
+            completeCurrent: true,
+            expectedVersion: task.version,
+            nextTaskId,
+            plannedDate: null,
+          },
+        )
+        const detached = await service.detachTaskFromChain(
+          context,
+          nextTaskId,
+          nextTask.version,
+        )
+        const filter = { taskId: nextTaskId, limit: 1 }
+        const { events } = await service.listTaskEvents(context, filter)
+        assert.equal(events[0]?.taskId, nextTaskId)
+        assert.equal(events[0]?.payload.origin, 'next_stage')
+        assert.deepEqual(
+          (await service.listTaskEvents(sharedContext, filter)).events,
+          [],
+        )
+        await service.removeTask(context, nextTaskId, detached.version)
+        await assert.rejects(service.getTask(context, nextTaskId), {
+          statusCode: 404,
+          code: 'task_not_found',
+          details: { deletedTask: true },
+        })
+        for (const [scope, id] of [
+          [sharedContext, nextTaskId],
+          [context, generateUuidV7()],
+        ] as const) {
+          await assert.rejects(service.getTask(scope, id), {
+            statusCode: 404,
+            code: 'task_not_found',
+            details: undefined,
+          })
+        }
+        assert.equal(
+          (await service.getTask(context, task.id)).version,
+          currentTask.version,
+        )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('завершение с этапом сохраняет месячный повтор, отмена убирает только нетронутый новый повтор', async () => {
+      const harness = await input.createHarness()
+      const { repository, personalContext: context } = harness
+      const service = new TaskService(repository)
+      try {
+        const seriesId = generateUuidV7()
+        const item = { id: generateUuidV7(), title: 'Газ', checked: false }
+        const checklist = [
+          { id: generateUuidV7(), title: 'Дом', items: [item] },
+        ]
+        const task = await service.createTask(
+          context,
+          createTaskInput({
+            title: 'Показания',
+            plannedDate: '2099-01-31',
+            checklist,
+            recurrence: {
+              seriesId,
+              startDate: '2099-01-31',
+              frequency: 'monthly',
+              interval: 1,
+              endDate: null,
+              isActive: true,
+              daysOfWeek: [1, 2, 3, 4, 5, 6, 7],
+            },
+          }),
+        )
+        const marked = await service.updateChecklist(context, task.id, {
+          itemId: item.id,
+          checked: true,
+          expectedVersion: task.version,
+        })
+        const successors = async () =>
+          (await service.listTasks(context)).filter(
+            (row) =>
+              row.id !== task.id && row.recurrence?.seriesId === seriesId,
+          )
+        const advance = (version: number, completeCurrent = true) =>
+          service.createNextTaskStage(context, task.id, {
+            completeCurrent,
+            expectedVersion: version,
+            plannedDate: '2099-02-01',
+            title: 'Оплатить',
+          })
+        const draft = await advance(marked.version, false)
+        assert.equal((await successors()).length, 0)
+        const first = await advance(draft.currentTask.version)
+        assert.equal(draft.nextTask.stageIndex, 2)
+        assert.equal(first.nextTask.stageIndex, 3)
+        assert.equal(first.nextTask.previousTaskId, task.id)
+        assert.equal(first.nextTask.recurrence, null)
+        assert.equal(first.currentTask.status, 'done')
+        const [february] = await successors()
+        assert.equal(february?.plannedDate, '2099-02-28')
+        assert.deepEqual(february?.checklist, checklist)
+        assert.equal(february?.chainId ?? null, null)
+        await assert.rejects(
+          service.setTaskStatus(
+            context,
+            task.id,
+            'done',
+            draft.currentTask.version,
+          ),
+          (error: unknown) => hasHttpErrorCode(error, 'task_version_conflict'),
+        )
+        await service.setTaskStatus(
+          context,
+          task.id,
+          'done',
+          first.currentTask.version,
+        )
+        assert.equal((await successors()).length, 1)
+        const undo = await service.undoCreateNextTaskStage(
+          context,
+          task.id,
+          first.undo,
+        )
+        assert.equal((await successors()).length, 0)
+        const second = await advance(undo.currentTask.version)
+        const [active] = await successors()
+        assert.ok(active)
+        await service.updateChecklist(context, active.id, {
+          itemId: item.id,
+          checked: true,
+          expectedVersion: active.version,
+        })
+        await service.undoCreateNextTaskStage(context, task.id, second.undo)
+        assert.equal(
+          (await successors())[0]?.checklist?.[0]?.items[0]?.checked,
+          true,
+        )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('повтор переноса даты после обрыва не меняет версию и не маскирует конфликт', async () => {
+      const harness = await input.createHarness()
+      const { repository, personalContext: context } = harness
+      const service = new TaskService(repository)
+      try {
+        const task = await service.createTask(context, createTaskInput())
+        const id = generateUuidV7()
+        const move = (date: string, mutationId = id) =>
+          service.setTaskSchedule(
+            context,
+            task.id,
+            { plannedDate: date, plannedStartTime: null, plannedEndTime: null },
+            task.version,
+            mutationId,
+          )
+        const applied = await move('2099-02-02')
+        assert.equal((await move('2099-02-02')).version, applied.version)
+        const conflict = (error: unknown) =>
+          hasHttpErrorCode(error, 'task_version_conflict')
+        await assert.rejects(move('2099-02-03'), conflict)
+        await assert.rejects(move('2099-02-02', generateUuidV7()), conflict)
+        await service.setTaskStatus(
+          context,
+          task.id,
+          'in_progress',
+          applied.version,
+        )
+        await assert.rejects(move('2099-02-02'), conflict)
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('после потери ответа распознаёт только свою сохранённую правку той же версии', async () => {
+      const harness = await input.createHarness()
+      const { repository, personalContext: context } = harness
+      const service = new TaskService(repository)
+      try {
+        const task = await service.createTask(context, createTaskInput())
+        const item = { id: generateUuidV7(), title: 'Газ', checked: false }
+        const edit = createTaskUpdateInput({
+          mutationId: generateUuidV7(),
+          expectedVersion: task.version,
+          checklist: [{ id: generateUuidV7(), title: 'Дом', items: [item] }],
+        })
+        const applied = await service.updateTask(context, task.id, edit)
+        const replay = await service.updateTask(context, task.id, edit)
+        assert.equal(replay.version, applied.version)
+        assert.deepEqual(replay.checklist, applied.checklist)
+        const conflict = (change: TaskUpdateInput) =>
+          assert.rejects(
+            service.updateTask(context, task.id, change),
+            (error) => hasHttpErrorCode(error, 'task_version_conflict'),
+          )
+        await conflict({ ...edit, mutationId: generateUuidV7() })
+        await conflict({ ...edit, title: 'Другая правка' })
+        const checked = await service.updateChecklist(context, task.id, {
+          itemId: item.id,
+          checked: true,
+          expectedVersion: replay.version,
+        })
+        await conflict(edit)
+        assert.equal(checked.version, replay.version + 1)
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
     void test('filters AI task search, ownership and local completion dates before cursor pagination', async () => {
       const harness = await input.createHarness()
       const { repository, personalContext: context } = harness
@@ -934,15 +1567,19 @@ export function defineTaskRepositoryContractSuite(input: {
           recurrenceSeriesId: seriesId,
           taskId: task.id,
         }
-        const [firstResult, replayResult] = await Promise.all([
-          harness.repository.completeRecurring(command),
-          harness.repository.completeRecurring({
-            ...command,
-            nextTaskInput: {
-              ...nextTaskInput,
-              id: randomUUID(),
-            },
-          }),
+        const results = await Promise.allSettled([
+          Promise.resolve().then(() =>
+            harness.repository.completeRecurring(command),
+          ),
+          Promise.resolve().then(() =>
+            harness.repository.completeRecurring({
+              ...command,
+              nextTaskInput: {
+                ...nextTaskInput,
+                id: randomUUID(),
+              },
+            }),
+          ),
         ])
         const tasks = await harness.repository.listByWorkspace(
           harness.personalContext,
@@ -954,9 +1591,14 @@ export function defineTaskRepositoryContractSuite(input: {
             candidate.recurrence?.seriesId === seriesId,
         )
 
-        assert.equal(firstResult.status, 'done')
-        assert.equal(replayResult.id, firstResult.id)
-        assert.equal(replayResult.version, firstResult.version)
+        const success = results.filter(
+          (result) => result.status === 'fulfilled',
+        )
+        const refused = results.filter((result) => result.status === 'rejected')
+        assert.equal(success.length, 1)
+        assert.equal(success[0]?.value.status, 'done')
+        assert.equal(refused.length, 1)
+        assert.ok(hasHttpErrorCode(refused[0]?.reason, 'task_version_conflict'))
         assert.equal(nextOccurrences.length, 1)
       } finally {
         await harness.cleanup()
@@ -1216,6 +1858,44 @@ export function defineTaskRepositoryContractSuite(input: {
       }
     })
 
+    void test('одновременное продолжение разных задач в цепочке даёт уникальные номера этапов', async () => {
+      const harness = await input.createHarness()
+      const { repository, personalContext: context } = harness
+      const service = new TaskService(repository)
+      try {
+        const root = await service.createTask(
+          context,
+          createTaskInput({ title: 'Показания' }),
+        )
+        const advance = (
+          task: { id: string; version: number },
+          title: string,
+        ) =>
+          service.createNextTaskStage(context, task.id, {
+            completeCurrent: false,
+            expectedVersion: task.version,
+            plannedDate: null,
+            title,
+          })
+        const { currentTask, nextTask } = await advance(root, 'Первый дом')
+        const [second, payment] = await Promise.all([
+          advance(currentTask, 'Второй дом'),
+          advance(nextTask, 'Оплата за первый дом'),
+        ])
+        assert.equal(second.nextTask.previousTaskId, root.id)
+        assert.equal(payment.nextTask.previousTaskId, nextTask.id)
+        const chain = (await service.listTasks(context)).filter(
+          (task) => task.chainId === nextTask.chainId,
+        )
+        assert.deepEqual(
+          chain.map((task) => task.stageIndex).sort(),
+          [1, 2, 3, 4],
+        )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
     void test('accepts only one concurrent next-stage command', async () => {
       const harness = await input.createHarness()
 
@@ -1280,6 +1960,925 @@ export function defineTaskRepositoryContractSuite(input: {
             .length,
           1,
         )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('завершение связанной серии в любом пространстве создаёт по одному повтору с чистыми отметками', async () => {
+      const harness = await input.createHarness()
+      const {
+        sharedContext: shared,
+        transferPersonalContext: personal,
+        repository,
+      } = harness
+      const service = new TaskService(repository)
+      try {
+        for (const direction of ['personal', 'shared', 'unchecked']) {
+          const seriesId = generateUuidV7()
+          const item = { id: generateUuidV7(), title: 'Газ', checked: false }
+          const checklist = [
+            { id: generateUuidV7(), title: 'Дом', items: [item] },
+          ]
+          const source = await service.createTask(
+            shared,
+            createTaskInput({
+              title: 'Показания ' + direction,
+              checklist,
+              plannedDate: '2099-01-31',
+              recurrence: {
+                seriesId,
+                frequency: 'monthly',
+                interval: 1,
+                daysOfWeek: [],
+                startDate: '2099-01-31',
+                endDate: null,
+                isActive: true,
+              },
+            }),
+          )
+          const root =
+            direction === 'unchecked'
+              ? source
+              : await service.updateChecklist(shared, source.id, {
+                  itemId: item.id,
+                  checked: true,
+                  expectedVersion: source.version,
+                })
+          const copy = await repository.copyToPersonal({
+            context: shared,
+            expectedVersion: root.version,
+            targetWorkspace: harness.personalWorkspace,
+            task: root,
+          })
+          const [context, task] =
+            direction === 'shared'
+              ? ([shared, root] as const)
+              : ([personal, copy] as const)
+          const mutationId = generateUuidV7()
+          const finish = () =>
+            service.setTaskStatus(
+              context,
+              task.id,
+              'done',
+              task.version,
+              direction === 'unchecked' ? [item.id] : [],
+              mutationId,
+            )
+          const completed = await finish()
+          assert.equal((await finish()).version, completed.version)
+          await assert.rejects(
+            service.setTaskStatus(context, task.id, 'done', task.version),
+            (error: unknown) =>
+              hasHttpErrorCode(error, 'task_version_conflict'),
+          )
+          for (const space of [shared, personal]) {
+            const rows = (await service.listTasks(space)).filter(
+              (row) => row.title === source.title,
+            )
+            const blocked = space === shared && direction === 'unchecked'
+            assert.equal(rows.length, blocked ? 1 : 2)
+            assert.equal(
+              rows.find((row) => row.plannedDate === '2099-01-31')?.status,
+              blocked ? 'todo' : 'done',
+            )
+            if (blocked) continue
+            const next = rows.find((row) => row.status === 'todo')
+            assert.equal(next?.plannedDate, '2099-02-28')
+            assert.deepEqual(next?.checklist, checklist)
+          }
+        }
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    for (const action of ['note', 'date', 'checklist'] as const) {
+      void test(
+        'не теряет историю общей серии между чтением и записью копии — ' +
+          action,
+        async () => {
+          const h = await input.createHarness()
+          const { repository, personalContext: owner, sharedContext: team } = h
+          const service = new TaskService(repository)
+          try {
+            const other = await h.secondMember()
+            const item = { id: generateUuidV7(), title: 'Газ', checked: false }
+            const input = createTaskInput({
+              plannedDate: '2099-01-31',
+              recurrence: {
+                seriesId: generateUuidV7(),
+                frequency: 'monthly',
+                interval: 1,
+                startDate: '2099-01-31',
+                endDate: null,
+                daysOfWeek: [],
+                isActive: true,
+              },
+              ...(action === 'checklist'
+                ? {
+                    checklist: [
+                      { id: generateUuidV7(), title: 'Дом', items: [item] },
+                    ],
+                  }
+                : {}),
+            })
+            const created = await service.createTask(team, input)
+            const source =
+              action === 'checklist'
+                ? await service.updateChecklist(team, created.id, {
+                    itemId: item.id,
+                    checked: true,
+                    expectedVersion: created.version,
+                  })
+                : created
+            const copy = await service.copyTaskToPersonal(
+              team,
+              source.id,
+              source.version,
+            )
+            // После чтения версии сервисом другой участник успевает завершить
+            // месяц. Запись должна проверить историю и внутри транзакции.
+            const command = {
+              context: owner,
+              taskId: copy.id,
+              expectedVersion: copy.version,
+            }
+            await service.setTaskStatus(
+              other,
+              source.id,
+              'done',
+              source.version,
+            )
+            if (action !== 'checklist') {
+              const february = (await service.listTasks(other)).find(
+                (t) => t.plannedDate === '2099-02-28',
+              )!
+              await service.setTaskStatus(
+                other,
+                february.id,
+                'done',
+                february.version,
+              )
+            }
+            await assert.rejects(
+              async () => {
+                if (action === 'checklist')
+                  return repository.updateChecklist({
+                    context: owner,
+                    task: copy,
+                    checklist: copy.checklist!.map((group) => ({
+                      ...group,
+                      items: [item],
+                    })),
+                  })
+                if (action === 'date')
+                  return repository.updateSchedule({
+                    ...command,
+                    schedule: {
+                      plannedDate: '2099-01-30',
+                      plannedStartTime: null,
+                      plannedEndTime: null,
+                    },
+                  })
+                return repository.update({
+                  ...command,
+                  input: { ...input, note: 'Оплачено' },
+                })
+              },
+              { code: 'task_version_conflict' },
+            )
+            for (let read = 0; read < 2; read++) {
+              const personal = await service.listTasks(owner)
+              const shared = await service.listTasks(team)
+              assert.equal(personal.length, action === 'checklist' ? 2 : 3)
+              for (const task of shared) {
+                const linked = personal.find(
+                  (t) => t.linkedTask?.id === task.id,
+                )
+                assert.equal(linked?.plannedDate, task.plannedDate)
+                assert.equal(linked?.status, task.status)
+                assert.deepEqual(linked?.checklist, task.checklist)
+              }
+            }
+          } finally {
+            await h.cleanup()
+          }
+        },
+      )
+    }
+
+    for (const action of [
+      'owner-return',
+      'late-completion',
+      'late-stage',
+      'late-schedule',
+      'archive-return',
+      'progress-return',
+      'undo-stage-archive',
+      'undo-stage-progress',
+      'replace-middle',
+      'replace-after-read',
+      'undo-stage',
+      'delete-first',
+      'delete-next',
+      'delete-after-sync',
+      'delete-middle',
+      'return-with-list',
+    ] as const) {
+      void test(
+        'согласует периоды после действий двух участников — ' + action,
+        async () => {
+          const h = await input.createHarness()
+          const service = new TaskService(h.repository)
+          const { sharedContext: team, personalContext: owner } = h
+          try {
+            const other = await h.secondMember()
+            const created = await service.createTask(
+              team,
+              createTaskInput({
+                plannedDate: '2099-01-31',
+                recurrence: {
+                  frequency: 'monthly',
+                  interval: 1,
+                  seriesId: generateUuidV7(),
+                  startDate: '2099-01-31',
+                  endDate: null,
+                  daysOfWeek: [],
+                  isActive: true,
+                },
+                ...(action === 'return-with-list'
+                  ? {
+                      checklist: [
+                        {
+                          id: generateUuidV7(),
+                          title: 'Дом',
+                          items: [
+                            {
+                              id: generateUuidV7(),
+                              title: 'Газ',
+                              checked: false,
+                            },
+                          ],
+                        },
+                      ],
+                    }
+                  : {}),
+              }),
+            )
+            const root =
+              action === 'return-with-list'
+                ? await service.updateChecklist(team, created.id, {
+                    itemId: created.checklist![0]!.items[0]!.id,
+                    checked: true,
+                    expectedVersion: created.version,
+                  })
+                : created
+            const copy = await service.copyTaskToPersonal(
+              team,
+              root.id,
+              root.version,
+            )
+            const stage = action.startsWith('undo-stage')
+              ? await service.createNextTaskStage(other, root.id, {
+                  completeCurrent: true,
+                  expectedVersion: root.version,
+                  title: 'Оплата',
+                  plannedDate: null,
+                })
+              : null
+            if (!stage)
+              await service.setTaskStatus(other, root.id, 'done', root.version)
+            const feb = (await service.listTasks(team)).find(
+              (t) => t.plannedDate === '2099-02-28',
+            )!
+            const finishFebruary =
+              action !== 'return-with-list' && action !== 'delete-next'
+            if (finishFebruary)
+              await service.setTaskStatus(other, feb.id, 'done', feb.version)
+            const jan = await service.getTask(team, root.id)
+            if (action === 'delete-after-sync') await service.listTasks(owner)
+            const replacement = action.startsWith('replace-')
+            const late = action.startsWith('late-')
+            const changedStatus = action.includes('archive')
+              ? 'archived'
+              : action.includes('progress')
+                ? 'in_progress'
+                : null
+            if (stage)
+              await service.undoCreateNextTaskStage(other, root.id, stage.undo)
+            else if (replacement) {
+              if (action === 'replace-after-read')
+                await service.listTasks(owner)
+              const middle = await service.getTask(other, feb.id)
+              await service.removeTask(other, feb.id, middle.version)
+              const reopened = await service.setTaskStatus(
+                other,
+                jan.id,
+                'todo',
+                jan.version,
+              )
+              await service.setTaskStatus(
+                other,
+                jan.id,
+                'done',
+                reopened.version,
+              )
+            } else if (late || changedStatus) {
+              await service.setTaskStatus(other, jan.id, 'todo', jan.version)
+              if (late) {
+                await assert.rejects(
+                  async () => {
+                    if (action === 'late-stage') {
+                      await service.createNextTaskStage(owner, copy.id, {
+                        completeCurrent: true,
+                        expectedVersion: copy.version,
+                        title: 'Оплата',
+                        plannedDate: null,
+                      })
+                    } else if (action === 'late-schedule') {
+                      await service.setTaskSchedule(
+                        owner,
+                        copy.id,
+                        {
+                          plannedDate: '2099-01-30',
+                          plannedStartTime: null,
+                          plannedEndTime: null,
+                        },
+                        copy.version,
+                      )
+                    } else {
+                      await service.setTaskStatus(
+                        owner,
+                        copy.id,
+                        'done',
+                        copy.version,
+                        [],
+                        generateUuidV7(),
+                      )
+                    }
+                  },
+                  { code: 'task_version_conflict' },
+                )
+                assert.equal(
+                  (await service.getTask(team, jan.id)).status,
+                  'todo',
+                )
+              }
+            } else if (
+              action === 'owner-return' ||
+              action === 'return-with-list'
+            )
+              await service.setTaskStatus(team, jan.id, 'todo', jan.version)
+            else {
+              const removed =
+                action === 'delete-next' || action === 'delete-middle'
+                  ? await service.getTask(other, feb.id)
+                  : jan
+              await service.removeTask(other, removed.id, removed.version)
+            }
+            if (changedStatus) {
+              const actor = stage ? other : team
+              const current = await service.getTask(actor, root.id)
+              await service.setTaskStatus(
+                actor,
+                root.id,
+                changedStatus,
+                current.version,
+              )
+            }
+            const remaining = await service.listTasks(team)
+            if (replacement) {
+              const newFeb = remaining.find(
+                (t) => t.plannedDate === '2099-02-28',
+              )
+              assert.equal(newFeb?.status, 'todo')
+              assert.notEqual(newFeb?.id, feb.id)
+            }
+            const expected = [
+              [
+                '2099-01-31',
+                changedStatus ??
+                  (late ||
+                  action === 'owner-return' ||
+                  action === 'return-with-list' ||
+                  stage
+                    ? 'todo'
+                    : 'done'),
+              ],
+              ['2099-02-28', finishFebruary ? 'done' : 'todo'],
+              ...(finishFebruary ? [['2099-03-31', 'todo']] : []),
+            ]
+            for (let read = 0; read < 2; read++) {
+              const mine = await service.listTasks(owner)
+              assert.equal(mine.length, expected.length)
+              assert.ok(mine.some((row) => row.id === copy.id))
+              for (const [date, status] of expected) {
+                const parent =
+                  replacement && date === '2099-02-28'
+                    ? undefined
+                    : remaining.find((t) => t.plannedDate === date)
+                const row = mine.find((t) => t.plannedDate === date)
+                assert.ok(row)
+                assert.equal(row.status, status)
+                assert.equal(row.linkedTask?.id, parent?.id)
+                if (!parent) assert.equal(row.sourceWorkspace, null)
+                if (action === 'return-with-list')
+                  assert.equal(
+                    row.checklist?.[0]?.items[0]?.checked,
+                    date === '2099-01-31',
+                  )
+              }
+            }
+          } finally {
+            await h.cleanup()
+          }
+        },
+      )
+    }
+
+    for (const mode of [
+      'second-member',
+      'second-stage',
+      'second-stage-edited',
+      'second-stage-moved',
+      'two-periods',
+      'two-periods-with-list',
+      'before-reopen',
+      'late-member',
+      'interval',
+      'skipped',
+      'moved',
+      'gaps',
+    ]) {
+      void test(
+        'синхронизирует только соответствующие периоды копии — ' + mode,
+        async () => {
+          const h = await input.createHarness()
+          let today = '2099-01-31'
+          const service = new TaskService(
+            h.repository,
+            () => new Date(today + 'T12:00:00Z'),
+          )
+          const shared = h.sharedContext
+          const personal = h.personalContext
+          try {
+            const other = await h.secondMember()
+            const itemId = generateUuidV7()
+            const recurrence = {
+              frequency: 'monthly' as const,
+              interval: 1,
+              seriesId: generateUuidV7(),
+              startDate: today,
+              endDate: null,
+              daysOfWeek: [],
+              isActive: true,
+            }
+            const inputTask = createTaskInput({
+              plannedDate: today,
+              recurrence,
+              checklist: [
+                {
+                  id: generateUuidV7(),
+                  title: 'Дом',
+                  items: [{ id: itemId, title: 'Газ', checked: false }],
+                },
+              ],
+            })
+            const mark = (ctx: TaskWriteContext, t: StoredTaskRecord) =>
+              service.updateChecklist(ctx, t.id, {
+                itemId,
+                checked: true,
+                expectedVersion: t.version,
+              })
+            const finish = async (
+              ctx: TaskWriteContext,
+              t: StoredTaskRecord,
+            ) => {
+              const checked = t.checklist?.[0]?.items[0]?.checked
+                ? t
+                : await mark(ctx, t)
+              return service.setTaskStatus(ctx, t.id, 'done', checked.version)
+            }
+            const plain = mode === 'two-periods' || mode === 'before-reopen'
+            if (plain) delete inputTask.checklist
+            const root = await service.createTask(shared, inputTask)
+            const ready =
+              mode === 'interval' ||
+              mode === 'second-member' ||
+              mode === 'two-periods-with-list' ||
+              mode.startsWith('second-stage')
+                ? await mark(shared, root)
+                : root
+            const copy = await service.copyTaskToPersonal(
+              shared,
+              root.id,
+              ready.version,
+            )
+            const next = async (ctx: TaskWriteContext, id: string) => {
+              const matches = (await service.listTasks(ctx)).filter(
+                (t) => t.id !== id,
+              )
+              assert.equal(matches.length, 1)
+              return matches[0]!
+            }
+            if (mode.startsWith('two-periods') || mode === 'before-reopen') {
+              const closed = await service.setTaskStatus(
+                other,
+                root.id,
+                'done',
+                ready.version,
+              )
+              const feb = await next(shared, root.id)
+              if (mode === 'before-reopen') {
+                await service.setTaskStatus(
+                  other,
+                  root.id,
+                  'todo',
+                  closed.version,
+                )
+              } else if (plain) {
+                await service.setTaskStatus(other, feb.id, 'done', feb.version)
+              } else await finish(other, feb)
+              const team = await service.listTasks(shared)
+              // No personal read before the second command.
+              for (let i = 0; i < 2; i++) {
+                const mine = await service.listTasks(personal)
+                if (plain) {
+                  assert.equal(mine.length, team.length)
+                  for (const row of team) {
+                    const local = mine.find((c) => c.linkedTask?.id === row.id)
+                    assert.equal(local?.status, row.status)
+                    assert.equal(local?.plannedDate, row.plannedDate)
+                  }
+                } else {
+                  assert.equal(mine.length, 2)
+                  const local = mine.find((c) => c.linkedTask?.id === feb.id)
+                  assert.equal(local?.status, 'todo')
+                  assert.equal(local?.checklist?.[0]?.items[0]?.checked, false)
+                }
+              }
+              return
+            }
+            if (mode.startsWith('second-stage')) {
+              const stage = await service.createNextTaskStage(other, root.id, {
+                completeCurrent: true,
+                expectedVersion: ready.version,
+                title: 'Оплата',
+                plannedDate: null,
+              })
+              const february = await next(personal, copy.id)
+              assert.equal(february.plannedDate, '2099-02-28')
+              assert.equal(
+                (await service.getTask(personal, copy.id)).status,
+                'done',
+              )
+              if (mode !== 'second-stage') {
+                const changed =
+                  mode === 'second-stage-edited'
+                    ? await mark(personal, february)
+                    : await service.setTaskSchedule(
+                        personal,
+                        february.id,
+                        {
+                          plannedDate: '2099-03-03',
+                          plannedStartTime: null,
+                          plannedEndTime: null,
+                        },
+                        february.version,
+                      )
+                const parentId = february.linkedTask!.id
+                await service.undoCreateNextTaskStage(
+                  other,
+                  root.id,
+                  stage.undo,
+                )
+                const kept = await next(personal, copy.id)
+                assert.equal(kept.version, changed.version)
+                assert.equal(kept.linkedTask?.id, parentId)
+                assert.equal((await next(shared, root.id)).id, parentId)
+                await finish(other, await service.getTask(other, root.id))
+                await mark(other, await next(shared, root.id))
+                await finish(personal, kept)
+                const march = (await service.listTasks(personal)).find(
+                  (t) => t.plannedDate === '2099-03-31',
+                )
+                assert.ok(march?.linkedTask)
+                assert.equal(
+                  (await service.getTask(shared, march.linkedTask.id))
+                    .plannedDate,
+                  '2099-03-31',
+                )
+                return
+              }
+              await service.undoCreateNextTaskStage(other, root.id, stage.undo)
+              assert.deepEqual(
+                (await service.listTasks(personal)).map((t) => [
+                  t.id,
+                  t.status,
+                ]),
+                [[copy.id, 'todo']],
+              )
+              return
+            }
+            if (mode === 'gaps' || mode === 'second-member') {
+              await finish(other, ready)
+              const rows = await service.listTasks(personal)
+              if (mode === 'gaps') {
+                assert.deepEqual(
+                  rows.map((t) => t.status),
+                  ['todo'],
+                )
+                return
+              }
+              assert.equal(rows.find((t) => t.id === copy.id)?.status, 'done')
+            } else {
+              const current =
+                mode === 'interval'
+                  ? await service.updateTask(personal, copy.id, {
+                      ...inputTask,
+                      expectedVersion: copy.version,
+                      recurrence: { ...recurrence, interval: 2 },
+                    })
+                  : copy
+              await finish(personal, current)
+              if (mode === 'moved') {
+                const feb = await next(personal, copy.id)
+                await service.setTaskSchedule(
+                  personal,
+                  feb.id,
+                  {
+                    plannedDate: '2099-03-03',
+                    plannedStartTime: null,
+                    plannedEndTime: null,
+                  },
+                  feb.version,
+                )
+              }
+              if (mode === 'skipped') today = '2099-03-01'
+              if (mode !== 'interval')
+                await finish(mode === 'skipped' ? shared : other, root)
+            }
+            const child = await next(personal, copy.id)
+            const parent = await next(shared, root.id)
+            const separate = mode === 'skipped' || mode === 'interval'
+            if (mode === 'moved') assert.equal(child.plannedDate, '2099-03-03')
+            if (separate) assert.notEqual(child.plannedDate, parent.plannedDate)
+            assert.equal(
+              child.linkedTask?.id ?? null,
+              separate ? null : parent.id,
+            )
+            await mark(shared, parent)
+            await finish(personal, child)
+            assert.equal(
+              (await service.getTask(shared, parent.id)).status,
+              separate ? 'todo' : 'done',
+            )
+          } finally {
+            await h.cleanup()
+          }
+        },
+      )
+    }
+
+    void test('этап отделён от копии, связанные повторы сохраняют связь на три месяца и при отмене', async () => {
+      const h = await input.createHarness()
+      const service = new TaskService(h.repository)
+      const personal = h.personalContext
+      const shared = h.sharedContext
+      try {
+        for (const kind of [
+          'stage',
+          'undo',
+          'edited',
+          'delayed',
+          'ordinary',
+          'shared',
+        ]) {
+          const itemId = generateUuidV7()
+          const seriesId = generateUuidV7()
+          const root = await service.createTask(
+            shared,
+            createTaskInput({
+              title: kind,
+              plannedDate: '2099-01-31',
+              checklist: [
+                {
+                  id: generateUuidV7(),
+                  title: 'Дом',
+                  items: [{ id: itemId, title: 'Газ', checked: false }],
+                },
+              ],
+              recurrence: {
+                frequency: 'monthly',
+                interval: 1,
+                seriesId,
+                startDate: '2099-01-31',
+                endDate: null,
+                daysOfWeek: [],
+                isActive: true,
+              },
+            }),
+          )
+          const mark = (ctx: TaskWriteContext, t: StoredTaskRecord) =>
+            service.updateChecklist(ctx, t.id, {
+              itemId,
+              checked: true,
+              expectedVersion: t.version,
+            })
+          const source = kind === 'delayed' ? root : await mark(shared, root)
+          const copy = await service.copyTaskToPersonal(
+            shared,
+            root.id,
+            source.version,
+          )
+          const list = async (ctx: TaskWriteContext) =>
+            (await service.listTasks(ctx)).filter(
+              (t) => t.recurrence?.seriesId === seriesId,
+            )
+          if (kind === 'stage' || kind === 'undo' || kind === 'edited') {
+            const result = await service.createNextTaskStage(
+              personal,
+              copy.id,
+              {
+                completeCurrent: true,
+                expectedVersion: copy.version,
+                title: 'Оплата',
+                plannedDate: null,
+              },
+            )
+            assert.equal(result.nextTask.linkedTask, null)
+            assert.equal(result.nextTask.sourceWorkspace, null)
+            assert.equal(
+              (await list(shared)).find((t) => t.id === root.id)?.status,
+              'done',
+            )
+            if (kind === 'edited') {
+              const nextCopy = (await list(personal)).find(
+                (t) => t.id !== copy.id,
+              )!
+              const edited = await mark(personal, nextCopy)
+              await service.undoCreateNextTaskStage(
+                personal,
+                copy.id,
+                result.undo,
+              )
+              const kept = (await list(personal)).find(
+                (t) => t.id === edited.id,
+              )
+              assert.equal(kept?.checklist?.[0]?.items[0]?.checked, true)
+              const counterpart = (await list(shared)).find(
+                (t) => t.id === kept?.linkedTask?.id,
+              )
+              assert.equal(counterpart?.plannedDate, '2099-02-28')
+              assert.equal(
+                (await list(shared)).find((t) => t.id === root.id)?.status,
+                'todo',
+              )
+              continue
+            }
+            if (kind === 'undo') {
+              await service.undoCreateNextTaskStage(
+                personal,
+                copy.id,
+                result.undo,
+              )
+              for (const ctx of [personal, shared])
+                assert.deepEqual(
+                  (await list(ctx)).map((t) => t.status),
+                  ['todo'],
+                )
+              continue
+            }
+            await service.setTaskStatus(
+              personal,
+              result.nextTask.id,
+              'done',
+              result.nextTask.version,
+            )
+          } else if (kind === 'shared') {
+            await service.setTaskStatus(shared, root.id, 'done', source.version)
+          } else {
+            const ready = kind === 'delayed' ? await mark(personal, copy) : copy
+            await service.setTaskStatus(
+              personal,
+              copy.id,
+              'done',
+              ready.version,
+            )
+            if (kind === 'delayed') {
+              assert.deepEqual(
+                (await list(shared)).map((t) => t.status),
+                ['todo'],
+              )
+              const checked = await mark(shared, source)
+              await service.setTaskStatus(
+                shared,
+                checked.id,
+                'done',
+                checked.version,
+              )
+            }
+          }
+          const day = async (ctx: TaskWriteContext, date: string) => {
+            const matches = (await list(ctx)).filter(
+              (t) => t.plannedDate === date,
+            )
+            assert.equal(matches.length, 1)
+            return matches[0]!
+          }
+          const feb = await day(personal, '2099-02-28')
+          const febRoot = await day(shared, '2099-02-28')
+          assert.equal(feb.linkedTask?.id, febRoot.id)
+          await mark(shared, febRoot)
+          const checked = await mark(personal, feb)
+          await service.setTaskStatus(personal, feb.id, 'done', checked.version)
+          assert.equal((await day(shared, '2099-02-28')).status, 'done')
+          const march = await day(personal, '2099-03-31')
+          assert.equal(
+            march.linkedTask?.id,
+            (await day(shared, '2099-03-31')).id,
+          )
+          assert.equal(march.checklist?.[0]?.items[0]?.checked, false)
+        }
+      } finally {
+        await h.cleanup()
+      }
+    })
+
+    void test('офлайн-завершение до полуночи сохраняет последний день серии при поздней отправке', async () => {
+      const harness = await input.createHarness()
+      const context = {
+        ...harness.personalContext,
+        clientTimeZone: 'Asia/Novosibirsk',
+      }
+      const service = new TaskService(
+        harness.repository,
+        () => new Date('2099-12-26T07:00:00.000Z'),
+      )
+      try {
+        for (const kind of ['status', 'stage', 'online', 'future']) {
+          const seriesId = generateUuidV7()
+          const task = await service.createTask(
+            context,
+            createTaskInput({
+              plannedDate: '2099-12-25',
+              recurrence: {
+                seriesId,
+                frequency: 'daily',
+                interval: 1,
+                daysOfWeek: [],
+                startDate: '2099-12-25',
+                endDate: '2099-12-26',
+                isActive: true,
+              },
+            }),
+          )
+          // 23:57 in the action zone but already the next day in the sync zone.
+          const completion =
+            kind === 'online'
+              ? undefined
+              : {
+                  instantUtc:
+                    kind === 'future'
+                      ? '2100-01-01T12:00:00.000Z'
+                      : '2099-12-25T20:57:00.000Z',
+                  timeZone: 'Europe/Moscow',
+                }
+          const closed =
+            kind === 'stage'
+              ? (
+                  await service.createNextTaskStage(context, task.id, {
+                    completeCurrent: true,
+                    expectedVersion: task.version,
+                    completion,
+                    plannedDate: null,
+                    title: 'Оплатить',
+                  })
+                ).currentTask
+              : await service.setTaskStatus(
+                  context,
+                  task.id,
+                  'done',
+                  task.version,
+                  undefined,
+                  generateUuidV7(),
+                  completion,
+                )
+          const offline = kind === 'stage' || kind === 'status'
+          assert.equal(
+            closed.completedAt,
+            offline ? completion?.instantUtc : '2099-12-26T07:00:00.000Z',
+          )
+          const next = (await service.listTasks(context)).filter(
+            (row) =>
+              row.id !== task.id && row.recurrence?.seriesId === seriesId,
+          )
+          assert.deepEqual(
+            next.map((row) => row.plannedDate),
+            offline ? ['2099-12-26'] : [],
+          )
+        }
       } finally {
         await harness.cleanup()
       }

@@ -2,6 +2,12 @@ import { App } from '@capacitor/app'
 import { type PluginListenerHandle, registerPlugin } from '@capacitor/core'
 import { Preferences } from '@capacitor/preferences'
 import {
+  isUuidV7,
+  taskCompletionMomentSchema,
+  type TaskNextStageInput,
+  uncheckedItems,
+} from '@planner/contracts'
+import {
   type CleaningTaskWithState,
   type CleaningTodayResponse,
   NATIVE_PLANNER_WIDGET_MAX_SNAPSHOT_TASKS,
@@ -62,6 +68,10 @@ interface PlannerWidgetPlugin {
   consumePendingRoute: () => Promise<{ path: string | null }>
   disableBackgroundSync: () => Promise<void>
   readPendingCompletedTasks: () => Promise<{
+    actions?: Record<
+      string,
+      { mutationId?: string; completion?: unknown; expectedVersion?: number }
+    >
     taskIds: string[]
     writeEpoch?: string
   }>
@@ -265,18 +275,42 @@ export async function consumePendingNativePlannerWidgetCompletedTasks(): Promise
   return normalizePendingTaskIds(taskIds)
 }
 
+export type NativeCompletionAction = {
+  expectedVersion?: number
+  mutationId: string
+  completion: NonNullable<TaskNextStageInput['completion']>
+}
+
 export async function readPendingNativePlannerWidgetCompletedTasks(
   expectedWriteEpoch = '0',
-): Promise<string[]> {
+): Promise<(string | { taskId: string; action: NativeCompletionAction })[]> {
   if (!isAndroidPlannerWidgetRuntime()) {
     return []
   }
 
-  const { taskIds, writeEpoch } =
+  const { taskIds, writeEpoch, actions } =
     await NativePlannerWidget.readPendingCompletedTasks()
   if ((writeEpoch ?? '0') !== expectedWriteEpoch) return []
 
-  return normalizePendingTaskIds(taskIds)
+  return normalizePendingTaskIds(taskIds).map((taskId) => {
+    const action = actions?.[taskId]
+    if (!action?.mutationId || !isUuidV7(action.mutationId)) return taskId
+    const moment = taskCompletionMomentSchema.safeParse(action.completion)
+    return moment.success
+      ? {
+          taskId,
+          action: {
+            mutationId: action.mutationId,
+            completion: moment.data,
+            ...(action.expectedVersion &&
+            Number.isSafeInteger(action.expectedVersion) &&
+            action.expectedVersion > 0
+              ? { expectedVersion: action.expectedVersion }
+              : {}),
+          },
+        }
+      : taskId
+  })
 }
 
 export async function ackPendingNativePlannerWidgetCompletedTasks(
@@ -319,7 +353,8 @@ function toNativePlannerWidgetTask(
   const sphere = findWidgetSphere(task, sphereLookup)
 
   return {
-    canComplete: true,
+    canComplete: uncheckedItems(task.checklist).length === 0,
+    ...(task.version && { taskVersion: task.version }),
     color: normalizeWidgetColor(sphere?.color),
     dateBucket: getWidgetTaskDateBucket(task, todayKey, tomorrowKey),
     icon: normalizeWidgetIcon(task.icon) || normalizeWidgetIcon(sphere?.icon),

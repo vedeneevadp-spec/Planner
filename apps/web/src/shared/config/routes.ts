@@ -3,6 +3,8 @@ type WorkspaceKind = 'personal' | 'shared'
 export type AppRouteId =
   | 'admin'
   | 'apiKeys'
+  | 'appearance'
+  | 'feedback'
   | 'calendar'
   | 'cleaning'
   | 'cleaningSettingsGeneral'
@@ -130,6 +132,12 @@ export const appRouteDefinitions = [
     path: '/more',
     workspaceKinds: allWorkspaceKinds,
   },
+  {
+    id: 'appearance',
+    path: '/more/appearance',
+    workspaceKinds: allWorkspaceKinds,
+  },
+  { id: 'feedback', path: '/more/feedback', workspaceKinds: allWorkspaceKinds },
   {
     id: 'notificationsSettings',
     path: '/notifications/settings',

@@ -8,6 +8,20 @@ import org.junit.Test;
 
 public class PlannerTaskNotificationTest {
     @Test
+    public void delayedCompletionKeepsTapAndMutationAcrossRestart() throws Exception {
+        PlannerTaskNotification entry = PlannerTaskNotification.fromPush(data(), "https://chaotika.ru");
+        PlannerTaskNotification pending = entry.completedAt(1798232220000L, "Europe/Moscow");
+        JSONObject sent = PlannerTaskNotification.parse(pending.toJson().toString())
+            .withExpectedVersion(4).statusBody();
+        assertEquals("2026-12-25T20:57:00.000Z", sent.getJSONObject("completion").getString("instantUtc"));
+        assertEquals("Europe/Moscow", sent.getJSONObject("completion").getString("timeZone"));
+        assertEquals(4, sent.getInt("expectedVersion"));
+        assertEquals(pending.statusBody().getString("mutationId"), sent.getString("mutationId"));
+        assertEquals("done", sent.getString("status"));
+        assertFalse(entry.withState(PlannerTaskNotification.PENDING, 0).statusBody().has("completion"));
+    }
+
+    @Test
     public void acceptsOnlyAccountScopedTaskReminders() {
         Map<String, String> data = data();
         PlannerTaskNotification entry = PlannerTaskNotification.fromPush(data, "https://chaotika.ru");
@@ -71,6 +85,16 @@ public class PlannerTaskNotificationTest {
         assertEquals(PlannerTaskCompletion.Decision.INACTIVE, PlannerTaskCompletion.decide(task("archived", 4), 4));
         assertEquals(PlannerTaskCompletion.Decision.INACTIVE, PlannerTaskCompletion.decide(task("ready_for_review", 4), 4));
         assertEquals(PlannerTaskCompletion.Decision.CONFLICT, PlannerTaskCompletion.decide(task("todo", 0), 0));
+    }
+
+    @Test
+    public void checklistNeedsManualCompletionWhenItemsRemain() throws Exception {
+        JSONObject item = new JSONObject().put("checked", false);
+        JSONObject group = new JSONObject().put("items", new org.json.JSONArray().put(item));
+        JSONObject task = task("todo", 5).put("checklist", new org.json.JSONArray().put(group));
+        assertEquals(PlannerTaskCompletion.Decision.CONFLICT, PlannerTaskCompletion.decide(task, 5));
+        item.put("checked", true);
+        assertEquals(PlannerTaskCompletion.Decision.COMPLETE, PlannerTaskCompletion.decide(task, 5));
     }
 
     private JSONObject task(String status, int version) throws Exception {

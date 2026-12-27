@@ -35,7 +35,9 @@ vi.mock('@/pages/contacts', () => ({
 }))
 
 vi.mock('@/pages/more', () => ({
-  MorePage: () => <div>More page</div>,
+  MorePage: ({ section }: { section?: string }) => (
+    <div>{section === 'appearance' ? 'Оформление' : 'More page'}</div>
+  ),
 }))
 
 vi.mock('@/pages/notifications-settings', () => ({
@@ -166,6 +168,19 @@ describe('AppRouter', () => {
       '/calendar?foo=bar&calendarView=day',
     )
   })
+
+  it.each(['personal', 'shared'] as const)(
+    'открывает оформление по прямой ссылке в пространстве %s',
+    async (kind) => {
+      mockUsePlannerSession.mockReturnValue({ data: { workspace: { kind } } })
+      render(
+        <MemoryRouter initialEntries={['/more/appearance']}>
+          <AppRouter />
+        </MemoryRouter>,
+      )
+      expect(await screen.findByText('Оформление')).toBeVisible()
+    },
+  )
 
   it('keeps more available in shared workspaces', async () => {
     mockUsePlannerSession.mockReturnValue({

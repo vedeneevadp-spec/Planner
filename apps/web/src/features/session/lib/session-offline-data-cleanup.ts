@@ -1,3 +1,4 @@
+import { clearReplyDrafts } from '@/features/feedback/offline-storage'
 import { broadcastWorkspaceLocalDataInvalidation } from '@/shared/lib/offline-sync'
 
 import { getCachedPlannerSession } from './planner-session-cache'
@@ -14,15 +15,22 @@ export async function clearSessionOfflineWorkspaceData(
   actorUserId: string | null,
 ): Promise<SessionOfflineDataCleanupResult> {
   let workspaceIds: string[]
+  const failures: unknown[] = []
+  try {
+    clearReplyDrafts(actorUserId)
+  } catch (error) {
+    // Недоступность хранилища вкладки не должна мешать очистке IndexedDB.
+    failures.push(error)
+  }
 
   try {
     workspaceIds = getSessionOfflineWorkspaceIds(actorUserId)
   } catch (error) {
-    return { failures: [error], workspaceIds: [] }
+    return { failures: [...failures, error], workspaceIds: [] }
   }
 
   if (workspaceIds.length === 0) {
-    return { failures: [], workspaceIds }
+    return { failures, workspaceIds }
   }
 
   let cleanupFunctions: readonly OfflineWorkspaceCleanup[]
@@ -30,7 +38,7 @@ export async function clearSessionOfflineWorkspaceData(
   try {
     cleanupFunctions = await loadOfflineWorkspaceCleanupFunctions()
   } catch (error) {
-    return { failures: [error], workspaceIds }
+    return { failures: [...failures, error], workspaceIds }
   }
 
   const cleanupResults = await Promise.allSettled(
@@ -40,9 +48,9 @@ export async function clearSessionOfflineWorkspaceData(
       ),
     ),
   )
-  const failures = cleanupResults.flatMap<unknown>((result) =>
-    result.status === 'rejected' ? [result.reason as unknown] : [],
-  )
+  for (const result of cleanupResults) {
+    if (result.status === 'rejected') failures.push(result.reason)
+  }
 
   for (const workspaceId of workspaceIds) {
     try {

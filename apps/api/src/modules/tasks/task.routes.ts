@@ -2,6 +2,7 @@ import {
   newTaskInputSchema,
   taskChainCloseInputSchema,
   taskChainDetachInputSchema,
+  taskChecklistUpdateSchema,
   taskCursorListFiltersSchema,
   taskCursorListResponseSchema,
   taskDetailsUpdateInputSchema,
@@ -267,6 +268,23 @@ export function registerTaskRoutes(
     return taskRecordSchema.parse(task)
   })
 
+  app.patch('/api/v1/tasks/:taskId/checklist', async (request) => {
+    const params = parseOrThrow(
+      taskParamsSchema,
+      request.params,
+      'invalid_params',
+    )
+    const input = parseOrThrow(
+      taskChecklistUpdateSchema,
+      request.body,
+      'invalid_body',
+    )
+    const context = await resolveRouteWriteContext(request, sessionService)
+    return taskRecordSchema.parse(
+      await service.updateChecklist(context, params.taskId, input),
+    )
+  })
+
   app.patch('/api/v1/tasks/:taskId/status', async (request) => {
     const params = parseOrThrow(
       taskParamsSchema,
@@ -284,6 +302,9 @@ export function registerTaskRoutes(
       params.taskId,
       body.status,
       body.expectedVersion,
+      body.confirmedUncheckedIds,
+      body.mutationId,
+      body.completion,
     )
 
     return taskRecordSchema.parse(task)
@@ -306,6 +327,7 @@ export function registerTaskRoutes(
       params.taskId,
       body.schedule,
       body.expectedVersion,
+      body.mutationId,
     )
 
     return taskRecordSchema.parse(task)

@@ -137,7 +137,16 @@ test('offers an optional Android update, manual check and install retry in the r
       ['serious', 'critical'].includes(item.impact ?? ''),
     ),
   ).toEqual([])
-  await page.getByRole('button', { name: /Темная тема/ }).click()
+  await banner.getByRole('button', { name: 'Позже' }).click()
+  await expect(banner).toBeHidden()
+  await page.getByRole('link', { name: 'Оформление' }).click()
+  await page.getByRole('radio', { name: 'Тёмная тема' }).check()
+  await page
+    .getByRole('region', { name: 'Оформление' })
+    .getByRole('button', { name: 'Ещё' })
+    .click()
+  await manual.click()
+  await expect(banner).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('update-dark.png') })
   const darkA11y = await new AxeBuilder({ page })
     .include('[aria-label="Обновление Хаотики"]')

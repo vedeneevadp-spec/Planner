@@ -1,4 +1,4 @@
-import { lazy, type ReactElement, Suspense } from 'react'
+import { lazy, type ReactElement, Suspense, useEffect } from 'react'
 import { Navigate, Route, Routes, useLocation, useParams } from 'react-router'
 
 import { usePlannerSession } from '@/features/session'
@@ -6,6 +6,7 @@ import {
   type AppRouteId,
   getVisibleAppRouteDefinitions,
 } from '@/shared/config/routes'
+import { rememberFeedbackScreen } from '@/shared/lib/feedback-screen'
 import { AsyncLoadErrorBoundary } from '@/shared/ui/AsyncLoadErrorBoundary'
 import { PageStateView } from '@/shared/ui/PageState'
 
@@ -121,6 +122,8 @@ function HabitsRedirect() {
 const routeElements = {
   admin: <AdminPage />,
   apiKeys: <ApiKeysPage />,
+  appearance: <MorePage section="appearance" />,
+  feedback: <MorePage section="feedback" />,
   calendar: <CalendarPage />,
   cleaning: <CleaningPage />,
   cleaningSettings: <CleaningSettingsPage />,
@@ -143,6 +146,10 @@ const routeElements = {
 export function AppRouter() {
   const { data: session } = usePlannerSession()
   const location = useLocation()
+  useEffect(
+    () => rememberFeedbackScreen(session?.actorUserId, location.pathname),
+    [session?.actorUserId, location.pathname],
+  )
   const workspaceKind = session?.workspace.kind ?? 'personal'
   const visibleRoutes = getVisibleAppRouteDefinitions(workspaceKind)
 

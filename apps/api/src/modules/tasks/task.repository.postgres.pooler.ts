@@ -16,13 +16,15 @@ import type {
 import { syncTaskReminder } from './task.repository.postgres.artifacts.js'
 import { mapTaskRecordFromListRow } from './task.repository.postgres.mapper.js'
 import {
+  buildScheduleUpdateMetadataValue,
   executePoolerWriteStatement,
   hasTaskTimeBlock,
   resolveTaskWriteConflict,
+  withTaskUpdateReceipt,
+  withTaskWriteTransaction,
 } from './task.repository.postgres.mutations.js'
 import {
   MANUAL_TIME_BLOCK_SOURCE,
-  TASK_REMIND_BEFORE_START_KEY,
   type TaskListRow,
   type TaskRow,
 } from './task.repository.postgres.types.js'
@@ -426,10 +428,10 @@ export class PostgresTaskPoolerWriteFallback {
               from updated_task
             ),
           `
-    const updatedTask = await executePoolerWriteStatement(
+    const updatedTask = await withTaskWriteTransaction(
       this.db,
-      authContext,
-      command.context.actorUserId,
+      command,
+      'recurring-copies',
       async (executor) => {
         const result = await sql<TaskListRow>`
           with updated_task as (
@@ -440,7 +442,11 @@ export class PostgresTaskPoolerWriteFallback {
               due_on = cast(${params.normalizedInput.dueDate} as date),
               local_date = cast(${params.timeFields.localDate} as date),
               local_time = cast(${params.timeFields.localTime} as time),
-              metadata = cast(${JSON.stringify(params.metadata)} as jsonb),
+              metadata = cast(${JSON.stringify(params.metadata)} as jsonb) ||
+                jsonb_strip_nulls(jsonb_build_object('taskOccurrence',metadata->'taskOccurrence','taskLinkedTask',metadata->'taskLinkedTask','taskSourceWorkspace',metadata->'taskSourceWorkspace')) ||
+                case when ${command.input.checklist === undefined} then
+                  jsonb_strip_nulls(jsonb_build_object('taskChecklist', metadata->'taskChecklist'))
+                else '{}'::jsonb end,
               planned_on = cast(${params.normalizedSchedule.plannedDate} as date),
               project_id = cast(${params.projectId} as uuid),
               recurrence_rule = ${params.timeFields.recurrenceRule},
@@ -565,10 +571,10 @@ export class PostgresTaskPoolerWriteFallback {
       command.expectedVersion !== undefined
         ? sql`and version = ${command.expectedVersion}`
         : sql``
-    const updatedTask = await executePoolerWriteStatement(
+    const updatedTask = await withTaskWriteTransaction(
       this.db,
-      authContext,
-      command.context.actorUserId,
+      command,
+      'all-copies',
       async (executor) => {
         const result = await sql<TaskListRow>`
           with updated_task as (
@@ -579,6 +585,7 @@ export class PostgresTaskPoolerWriteFallback {
               },
               completed_at = cast(${completedAt} as timestamptz),
               status = ${command.status},
+              metadata = ${withTaskUpdateReceipt(command.updateReceipt)},
               updated_by = ${command.context.actorUserId}
             where id = ${command.taskId}
               and workspace_id = ${command.context.workspaceId}
@@ -597,6 +604,14 @@ export class PostgresTaskPoolerWriteFallback {
               updated_by = ${command.context.actorUserId}
             from updated_task
             where related_task.deleted_at is null
+              and (${command.status !== 'done'} or not jsonb_path_exists(
+                related_task.metadata, '$.taskChecklist[*].items[*] ? (@.checked == false)'
+              ))
+              and not exists (
+                select 1 from app.pending_task_copy_sync pending
+                where pending.copy_id = related_task.id and pending.copy_version = related_task.version
+                  and pending.owner_id = ${command.context.actorUserId}::uuid
+              )
               and related_task.id != updated_task.id
               and related_task.status != cast(${command.status} as app.task_status)
               and (
@@ -779,10 +794,10 @@ export class PostgresTaskPoolerWriteFallback {
               from updated_task
             ),
           `
-    const updatedTask = await executePoolerWriteStatement(
+    const updatedTask = await withTaskWriteTransaction(
       this.db,
-      authContext,
-      command.context.actorUserId,
+      command,
+      'recurring-copies',
       async (executor) => {
         const result = await sql<TaskListRow>`
           with raw_schedule_input as (
@@ -804,12 +819,7 @@ export class PostgresTaskPoolerWriteFallback {
           updated_task as (
             update app.tasks as task
             set
-              metadata = case
-                when schedule_input.planned_date is null
-                  or schedule_input.planned_start_time is null
-                then coalesce(task.metadata, '{}'::jsonb) - cast(${TASK_REMIND_BEFORE_START_KEY} as text)
-                else task.metadata
-              end,
+              metadata = ${buildScheduleUpdateMetadataValue(params.normalizedSchedule, command.updateReceipt)},
               local_date = cast(${params.timeFields.localDate} as date),
               local_time = cast(${params.timeFields.localTime} as time),
               planned_on = schedule_input.planned_date,
@@ -935,10 +945,10 @@ export class PostgresTaskPoolerWriteFallback {
       )
     }
 
-    const updatedTask = await executePoolerWriteStatement(
+    const updatedTask = await withTaskWriteTransaction(
       this.db,
-      authContext,
-      command.context.actorUserId,
+      command,
+      'recurring-copies',
       async (executor) => {
         const expectedVersionFilter =
           command.expectedVersion !== undefined

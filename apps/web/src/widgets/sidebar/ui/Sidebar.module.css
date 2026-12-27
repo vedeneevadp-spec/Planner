@@ -867,12 +867,6 @@
     text-decoration: none;
   }
 
-  .mobileThemeButton {
-    width: 100%;
-    font: inherit;
-    text-align: left;
-  }
-
   .mobileInfoRow svg,
   .mobileSheetLink svg {
     flex: none;

@@ -39,6 +39,7 @@
 
 .queueNotice {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.7rem;
@@ -61,7 +62,9 @@
 
 .queueNoticeText {
   display: grid;
+  flex: 1 1 14rem;
   min-width: 0;
+  overflow-wrap: anywhere;
   gap: 0.12rem;
   line-height: 1.25;
 }
@@ -81,14 +84,15 @@
 
 .queueNoticeActions {
   display: flex;
-  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 100%;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.38rem;
 }
 
 .queueNoticeButton {
-  min-height: 2rem;
+  min-height: 2.75rem;
   border: 1px solid var(--accent-border-strong);
   border-radius: 999px;
   padding: 0.34rem 0.68rem;
@@ -98,7 +102,7 @@
   font: inherit;
   font-size: 0.78rem;
   font-weight: 650;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .queueNoticeButtonSecondary {
@@ -620,6 +624,10 @@
   align-content: center;
   gap: 0.9rem;
   padding: 0.14rem;
+}
+
+.clearStateContent:only-child {
+  grid-column: 1 / -1;
 }
 
 .clearStateHero {
@@ -2101,6 +2109,12 @@ button:disabled {
 }
 
 @media (max-width: 560px) {
+  .queueNotice,
+  .queueNoticeActions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .page {
     gap: 0.68rem;
   }

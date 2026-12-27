@@ -6,6 +6,9 @@
   width: min(34rem, calc(100vw - 2rem));
   max-height: 60dvh;
   overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  line-height: 1.4;
   padding: 1rem;
   border: 1px solid var(--line);
   border-radius: 1rem;
@@ -16,6 +19,12 @@
 
 .panel summary {
   cursor: pointer;
+  padding-block: 0.35rem;
+  font-weight: 600;
+}
+.panel p[role='alert'] {
+  color: var(--danger);
+  scroll-margin-block: 0.75rem;
 }
 .panel h2 {
   font-size: 1rem;
@@ -23,7 +32,8 @@
 .panel button {
   cursor: pointer;
   font: inherit;
-  padding: 0.5rem;
+  padding: 0.5rem 0.8rem;
+  min-height: 44px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--field-bg);
@@ -42,8 +52,134 @@
   flex-wrap: wrap;
   gap: 0.5rem;
 }
+.statusActions {
+  display: grid;
+  gap: 0.5rem;
+}
+.statusActions + .actions {
+  margin-top: 0.65rem;
+}
+.panel .statusActions .apply {
+  margin: 0;
+}
+.edit {
+  margin: 0.75rem 0;
+  padding: 0;
+  border: none;
+  min-width: 0;
+}
+.edit legend {
+  padding: 0;
+  font-weight: 700;
+}
+.edit .choice span {
+  min-width: 0;
+  white-space: pre-wrap;
+}
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+  padding: 0.7rem;
+  margin-block: 0.5rem;
+  background: var(--field-bg);
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  cursor: pointer;
+}
+.choice input {
+  width: 1.2rem;
+  height: 1.2rem;
+  flex: none;
+  margin: 0.1rem 0;
+  accent-color: var(--accent-fill);
+}
+.choice small {
+  display: block;
+  color: var(--text-soft);
+  margin-block: 0.2rem;
+  font-size: 0.88rem;
+}
+.server {
+  margin-block: 0.6rem;
+}
+.server summary span {
+  white-space: nowrap;
+}
+.panel ul,
+.panel ol {
+  padding-left: 1.35rem;
+}
+.repair,
+.stage {
+  display: grid;
+  gap: 0.35rem;
+  margin-bottom: 0.85rem;
+}
+.repair input {
+  min-width: 0;
+  min-height: 44px;
+  font: inherit;
+  color: var(--text);
+  background: var(--field-bg);
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  padding-inline: 0.7rem;
+}
+.repair [role='alert'] {
+  scroll-margin-bottom: 0.75rem;
+  color: var(--danger);
+}
+.stage {
+  padding: 0.75rem;
+  border-radius: 0.8rem;
+  background: var(--field-bg);
+  color: var(--text-soft);
+}
+.stage strong {
+  color: var(--text);
+}
+.stage p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.stage ul {
+  margin: 0;
+  color: var(--text);
+}
+.panel .apply {
+  width: 100%;
+  color: var(--accent-text-on-fill);
+  background: var(--accent-fill);
+  margin-bottom: 0.65rem;
+}
+.panel :is(button, summary, input):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .payload {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+@media (max-width: 640px) {
+  .panel:has(> details[open]) {
+    bottom: calc(1rem + env(safe-area-inset-bottom));
+    max-height: calc(
+      100dvh - 5rem - env(safe-area-inset-top) - env(safe-area-inset-bottom)
+    );
+    padding: 0.85rem;
+  }
+
+  .panel p {
+    margin-block: 0.65rem;
+  }
+  .panel h2 {
+    margin-block: 0.65rem;
+  }
+
+  .panel summary {
+    min-height: 44px;
+  }
 }

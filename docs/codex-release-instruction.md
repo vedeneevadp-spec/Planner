@@ -34,7 +34,10 @@
      `npm run mobile:auth-smoke -- --api-url=https://chaotika.ru --android`;
    - если менялись auth, routing или основной planner flow, добавь
      `npm run test:e2e`;
-   - если планируется store release, добавь `npm run mobile:doctor`.
+   - если планируется store release, добавь `npm run mobile:doctor`,
+     `npm run test:mobile-release` и `npm run test:app-update`. Предложи RuStore
+     отдельным каналом. Если он выбран, укажи его в заметках и проверь
+     `npm run mobile:publish:rustore:status` без изменения данных.
 6. Закоммить все текущие изменения одним осмысленным commit message.
 7. Запушь текущую ветку, открой PR в `main`, дождись зелёного CI и влей PR
    (squash-merge). Затем переключись на `main` и обнови его:
@@ -48,13 +51,25 @@
 9. После успешного деплоя собери APK командой:
    `npm run mobile:release:rustore:arm64 -- --api-url=https://chaotika.ru`
 10. Найди APK по пути:
-   `android/app/build/outputs/apk/release/app-release.apk` и опубликуй его как
-   обновление внутри приложения: сохрани короткий текст `### Google Play` из
+   `android/app/build/outputs/apk/release/app-release.apk`. Сохрани копию
+   arm64 APK вне каталога Gradle для встроенного обновления и Telegram.
+   Для обновления внутри приложения сохрани короткий текст `### Google Play` из
    раздела версии в файл заметок, проверь
-   `npm run mobile:update:prepare -- --notes-file=<заметки>` и, если я
-   подтвердила выпуск APK, выполни `npm run mobile:update:publish` с тем же
-   файлом. Убедись, что `https://chaotika.ru/android-updates/latest.json`
+   `npm run mobile:update:prepare -- --notes-file=<заметки> --apk=<копия>` и, если я
+   подтвердила выпуск APK, выполни `npm run mobile:update:publish` с теми же
+   аргументами. Убедись, что `https://chaotika.ru/android-updates/latest.json`
    отдаёт новую версию.
+   Если выбран RuStore, следуй `docs/rustore-release.md`. Сохрани отдельно
+   AAB для Google Play, если он собран. Выполни
+   `npm run mobile:release:rustore -- --api-url=https://chaotika.ru` и
+   `npm run mobile:publish:rustore:dry-run`. Проверь магазинную сборку.
+   Покажи мне версию, build, SHA-256 и «Что нового». Только после моего
+   подтверждения отправки в RuStore с автопубликацией для всех после модерации
+   выполни `npm run mobile:publish:rustore -- --confirm=<значение из dry-run>`.
+   Ключ читает только скрипт. Сохрани versionId и проверь
+   `npm run mobile:publish:rustore:status -- --version-id=<versionId>`.
+   До ACTIVE не сообщай о публикации. При сбое проверь статус перед
+   повтором, не удаляй существующий черновик.
 11. Отправь результаты в Telegram скриптом `npm run notify:telegram`
    (`--to=personal|group`, `--text-file=...`, `--file=<APK>`,
    `--caption=...`; `--dry-run` для проверки без отправки). Токен и chat id
@@ -66,6 +81,6 @@
 13. Если для Telegram не хватает токена/chat id или переменных окружения, не светить секреты в ответе, а остановиться и сказать, каких данных не хватает.
 
 В конце дай короткий отчет: что закоммичено, куда запушено, какие проверки
-прошли, как прошел деплой, где APK, был ли version bump/store release и
-отправлено ли все в Telegram.
+прошли, как прошел деплой, где APK, версия и статус каждого выбранного
+магазина (для RuStore также versionId) и отправлено ли всё в Telegram.
 ```

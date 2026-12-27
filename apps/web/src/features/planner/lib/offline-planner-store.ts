@@ -1,3 +1,4 @@
+import type { PlannerConflictResolution } from './offline-planner-conflicts'
 import {
   type EnqueuePlannerOfflineMutationOptions,
   PLANNER_DATA_SYNC_SCOPES,
@@ -28,13 +29,16 @@ export {
 } from './offline-planner-schema'
 import {
   generateUuidV7,
+  getCurrentInstantMs,
   type LifeSphereRecord,
   type TaskRecord,
   type TaskTemplateRecord,
+  toIsoUtc,
 } from '@planner/contracts'
 import Dexie, { type Table } from 'dexie'
 
 import { readWorkspaceWriteEpoch } from '@/shared/lib/api-client'
+import { getInstantMs } from '@/shared/time/time.service'
 
 import { mergePlannerTaskSnapshot } from './merge-planner-task-snapshot'
 
@@ -302,7 +306,7 @@ export async function getPlannerDataLastSuccessfulSyncAt(
 export async function setPlannerDataLastSuccessfulSyncAt(
   workspaceId: string,
   scope: PlannerDataSyncScope,
-  lastSuccessfulSyncAt = new Date().toISOString(),
+  lastSuccessfulSyncAt = toIsoUtc(getCurrentInstantMs()),
   expectedWriteGeneration = getPlannerOfflineWorkspaceWriteGeneration(
     workspaceId,
   ),
@@ -343,14 +347,20 @@ export async function replaceCachedTaskRecords(
     'tasks',
     expectedWriteGeneration,
     [db.cachedTasks, db.mutationQueue],
-    () => writeTaskSnapshot(db, workspaceId, tasks, new Date().toISOString()),
+    () =>
+      writeTaskSnapshot(
+        db,
+        workspaceId,
+        tasks,
+        toIsoUtc(getCurrentInstantMs()),
+      ),
   )
 }
 
 export async function replaceCachedTaskRecordsFromServer(
   workspaceId: string,
   tasks: TaskRecord[],
-  lastSuccessfulSyncAt = new Date().toISOString(),
+  lastSuccessfulSyncAt = toIsoUtc(getCurrentInstantMs()),
   expectedWriteGeneration = getPlannerOfflineWorkspaceWriteGeneration(
     workspaceId,
   ),
@@ -454,7 +464,7 @@ export async function replaceCachedLifeSphereRecords(
     return
   }
 
-  const updatedAt = new Date().toISOString()
+  const updatedAt = toIsoUtc(getCurrentInstantMs())
   const rows = spheres.map((sphere): PlannerCachedLifeSphereRow => ({
     key: createCachedLifeSphereKey(workspaceId, sphere.id),
     sphere,
@@ -485,7 +495,7 @@ export async function replaceCachedLifeSphereRecords(
 export async function replaceCachedLifeSphereRecordsFromServer(
   workspaceId: string,
   spheres: LifeSphereRecord[],
-  lastSuccessfulSyncAt = new Date().toISOString(),
+  lastSuccessfulSyncAt = toIsoUtc(getCurrentInstantMs()),
   expectedWriteGeneration = getPlannerOfflineWorkspaceWriteGeneration(
     workspaceId,
   ),
@@ -543,7 +553,7 @@ export async function replaceCachedTaskTemplateRecords(
     return
   }
 
-  const updatedAt = new Date().toISOString()
+  const updatedAt = toIsoUtc(getCurrentInstantMs())
   const rows = templates.map((template): PlannerCachedTaskTemplateRow => ({
     key: createCachedTaskTemplateKey(workspaceId, template.id),
     template,
@@ -574,7 +584,7 @@ export async function replaceCachedTaskTemplateRecords(
 export async function replaceCachedTaskTemplateRecordsFromServer(
   workspaceId: string,
   templates: TaskTemplateRecord[],
-  lastSuccessfulSyncAt = new Date().toISOString(),
+  lastSuccessfulSyncAt = toIsoUtc(getCurrentInstantMs()),
   expectedWriteGeneration = getPlannerOfflineWorkspaceWriteGeneration(
     workspaceId,
   ),
@@ -653,7 +663,7 @@ export async function upsertCachedTaskRecords(
     expectedWriteGeneration,
     [db.cachedTasks],
     async () => {
-      const updatedAt = new Date().toISOString()
+      const updatedAt = toIsoUtc(getCurrentInstantMs())
 
       await db.cachedTasks.bulkPut(
         tasks.map((task) => ({
@@ -692,7 +702,7 @@ export async function upsertCachedLifeSphereRecord(
         key: createCachedLifeSphereKey(workspaceId, sphere.id),
         sphere,
         sphereId: sphere.id,
-        updatedAt: new Date().toISOString(),
+        updatedAt: toIsoUtc(getCurrentInstantMs()),
         workspaceId,
       }),
   )
@@ -793,18 +803,22 @@ export async function enqueuePlannerOfflineMutation(
 
   // Queue-only callers persist their optimistic view separately. Older queue
   // records have no flag and keep their existing cached task when available.
-  const now = new Date().toISOString()
+  const now = toIsoUtc(getCurrentInstantMs())
+  const widgetConflict =
+    input.type === 'task.status.update' &&
+    options.widgetConflictVersion !== undefined
   const mutation = {
     ...input,
     ...('taskId' in input && { hasCachedTaskProjection: updatesCachedTask }),
     writeEpoch,
     attemptCount: 0,
-    conflictActualVersion: null,
-    conflictExpectedVersion: null,
+    conflictActualVersion: options.widgetConflictVersion ?? null,
+    conflictExpectedVersion: widgetConflict ? input.expectedVersion : null,
+    ...(widgetConflict && { conflictCode: 'task_version_conflict' }),
     createdAt: now,
     id: generateUuidV7(),
     lastError: null,
-    status: 'pending',
+    status: widgetConflict ? 'conflicted' : 'pending',
     updatedAt: now,
   } satisfies PlannerOfflineMutationRecord
   const stored = await runPlannerCacheWrite(
@@ -820,13 +834,27 @@ export async function enqueuePlannerOfflineMutation(
         .where('workspaceId')
         .equals(input.workspaceId)
         .toArray()
+      // Повтор чтения одной команды после перезапуска не должен дублировать очередь.
+      if (
+        input.type === 'task.status.update' &&
+        input.mutationId &&
+        queued.some(
+          (op) =>
+            op.type === input.type &&
+            op.taskId === input.taskId &&
+            op.actorUserId === input.actorUserId &&
+            op.mutationId === input.mutationId &&
+            (op.writeEpoch ?? '0') === writeEpoch,
+        )
+      )
+        return true
       const orderedTimestamp = queued.reduce((timestamp, candidate) => {
-        const candidateTimestamp = Date.parse(candidate.createdAt)
+        const candidateTimestamp = getInstantMs(candidate.createdAt)
         return Number.isFinite(candidateTimestamp)
           ? Math.max(timestamp, candidateTimestamp + 1)
           : timestamp
-      }, Date.parse(now))
-      mutation.createdAt = new Date(orderedTimestamp).toISOString()
+      }, getInstantMs(now))
+      mutation.createdAt = toIsoUtc(orderedTimestamp)
       mutation.updatedAt = mutation.createdAt
       await db.mutationQueue.put(mutation)
 
@@ -904,7 +932,7 @@ export async function resolvePlannerOfflineConflict(
   workspaceId: string,
   actorUserId: string,
   mutationId: string,
-  action: 'retry' | 'discard',
+  action: PlannerConflictResolution,
   expectedWriteGeneration = getPlannerOfflineWorkspaceWriteGeneration(
     workspaceId,
   ),
@@ -918,16 +946,45 @@ export async function resolvePlannerOfflineConflict(
     workspaceId,
     'mutation-queue',
     expectedWriteGeneration,
-    [db.mutationQueue],
-    () =>
-      applyPlannerOfflineConflictResolution(
+    [db.mutationQueue, db.cachedTasks],
+    async () => {
+      const replacements = await applyPlannerOfflineConflictResolution(
         db.mutationQueue,
         workspaceId,
         actorUserId,
         mutationId,
         action,
         compareOfflineMutations,
-      ),
+      )
+      if (!replacements?.size) return
+      // Меняем проекцию и очередь одной транзакцией, в том числе ссылки
+      // на родителя у созданных без сети дочерних этапов.
+      const rows = await db.cachedTasks
+        .where('workspaceId')
+        .equals(workspaceId)
+        .filter(
+          ({ taskId, task }) =>
+            replacements.has(taskId) ||
+            Boolean(
+              task.previousTaskId && replacements.has(task.previousTaskId),
+            ),
+        )
+        .toArray()
+      for (const row of rows) {
+        const taskId = replacements.get(row.taskId) ?? row.taskId
+        const previous = row.task.previousTaskId
+        const task = { ...row.task, id: taskId }
+        if (previous)
+          task.previousTaskId = replacements.get(previous) ?? previous
+        if (taskId !== row.taskId) await db.cachedTasks.delete(row.key)
+        await db.cachedTasks.put({
+          ...row,
+          key: createCachedTaskKey(workspaceId, taskId),
+          taskId,
+          task,
+        })
+      }
+    },
   )
 }
 
@@ -1019,7 +1076,7 @@ export async function setLastTaskEventId(
 
       await db.syncMetadata.put({
         key,
-        updatedAt: new Date().toISOString(),
+        updatedAt: toIsoUtc(getCurrentInstantMs()),
         value: Math.max(current?.value ?? 0, value),
         workspaceId,
       })
@@ -1027,31 +1084,131 @@ export async function setLastTaskEventId(
   )
 }
 
-export async function markPlannerOfflineMutationSyncing(
-  mutationId: string,
-  expectedWorkspaceId?: string,
-  expectedWriteGeneration?: number,
-): Promise<void> {
-  const db = await getPlannerOfflineDatabase(expectedWorkspaceId)
+function sameQueuedMutation(
+  current: PlannerOfflineMutationRecord,
+  seen: PlannerOfflineMutationRecord,
+) {
+  return (
+    current.id === seen.id &&
+    current.updatedAt === seen.updatedAt &&
+    current.status === seen.status &&
+    current.attemptCount === seen.attemptCount &&
+    current.writeEpoch === seen.writeEpoch &&
+    (!('expectedVersion' in current) ||
+      ('expectedVersion' in seen &&
+        current.expectedVersion === seen.expectedVersion))
+  )
+}
 
-  if (!db) {
-    return
-  }
+async function taskQueueMatches(
+  db: PlannerOfflineDatabase,
+  workspaceId: string,
+  taskId: string,
+  expected: PlannerOfflineMutationRecord[],
+) {
+  const current = (
+    await db.mutationQueue
+      .where('workspaceId')
+      .equals(workspaceId)
+      .filter(
+        (op) =>
+          op.actorUserId === expected[0]?.actorUserId &&
+          'taskId' in op &&
+          op.taskId === taskId,
+      )
+      .toArray()
+  ).sort(compareOfflineMutations)
+  return (
+    current.length === expected.length &&
+    current.every((op, i) => sameQueuedMutation(op, expected[i]!))
+  )
+}
 
-  await runPlannerMutationQueueWrite(
+// Replace only the exact, still unsent sequence read before the version check.
+// A concurrent edit, another drain or a workspace reset invalidates that read.
+export async function replaceUnsentTaskMutations(
+  original: PlannerOfflineMutationRecord[],
+  remaining: PlannerOfflineMutationRecord[],
+  server: TaskRecord,
+  expectedWriteGeneration: number,
+) {
+  const { workspaceId } = server
+  const db = await getPlannerOfflineDatabase(workspaceId)
+  if (!db) return false
+  return runPlannerCacheWrite(
     db,
-    mutationId,
+    workspaceId,
+    'mutation-queue',
+    expectedWriteGeneration,
+    [db.mutationQueue, db.cachedTasks],
+    async () => {
+      if (!(await taskQueueMatches(db, workspaceId, server.id, original)))
+        return false
+      await db.mutationQueue.bulkDelete(original.map((op) => op.id))
+      await db.mutationQueue.bulkPut(remaining)
+      const key = createCachedTaskKey(workspaceId, server.id)
+      const cached = await db.cachedTasks.get(key)
+      const last = original.at(-1)
+      if (
+        cached &&
+        last &&
+        'expectedVersion' in last &&
+        cached.task.version === last.expectedVersion + 1
+      ) {
+        const task = remaining.length
+          ? {
+              ...cached.task,
+              version:
+                cached.task.version - (original.length - remaining.length),
+            }
+          : server
+        await db.cachedTasks.update(key, {
+          task,
+          updatedAt: toIsoUtc(getCurrentInstantMs()),
+        })
+      }
+      return true
+    },
+  )
+}
+
+export async function markPlannerOfflineMutationSyncing(
+  seen: PlannerOfflineMutationRecord,
+  expectedWorkspaceId: string,
+  expectedWriteGeneration: number,
+  expectedTaskQueue?: PlannerOfflineMutationRecord[],
+) {
+  const db = await getPlannerOfflineDatabase(expectedWorkspaceId)
+  if (!db) return false
+  return runPlannerMutationQueueWrite(
+    db,
+    seen.id,
     expectedWorkspaceId,
     expectedWriteGeneration,
-    (mutation) =>
-      db.mutationQueue.update(mutationId, {
+    async (mutation) => {
+      if (!sameQueuedMutation(mutation, seen)) return false
+      // Check the tail and claim the operation in the same IndexedDB transaction.
+      if (
+        expectedTaskQueue &&
+        'taskId' in seen &&
+        !(await taskQueueMatches(
+          db,
+          expectedWorkspaceId,
+          seen.taskId,
+          expectedTaskQueue,
+        ))
+      )
+        return 'changed' as const
+      await db.mutationQueue.update(seen.id, {
         attemptCount: mutation.attemptCount + 1,
         conflictActualVersion: null,
         conflictExpectedVersion: null,
         lastError: null,
         status: 'syncing',
-        updatedAt: new Date().toISOString(),
-      }),
+        updatedAt: toIsoUtc(getCurrentInstantMs()),
+      })
+      return true
+    },
   )
 }
 
@@ -1078,6 +1235,7 @@ export async function completePlannerOfflineMutation(
 export async function markPlannerOfflineMutationFailed(
   mutationId: string,
   errorMessage: string,
+  failureStatus: number | null,
   expectedWorkspaceId?: string,
   expectedWriteGeneration?: number,
 ): Promise<void> {
@@ -1095,8 +1253,9 @@ export async function markPlannerOfflineMutationFailed(
     () =>
       db.mutationQueue.update(mutationId, {
         lastError: errorMessage,
+        lastFailureStatus: failureStatus,
         status: 'failed',
-        updatedAt: new Date().toISOString(),
+        updatedAt: toIsoUtc(getCurrentInstantMs()),
       }),
   )
 }
@@ -1130,7 +1289,7 @@ export async function markPlannerOfflineMutationConflicted(
         conflictExpectedVersion: details.expectedVersion,
         lastError: details.message,
         status: 'conflicted',
-        updatedAt: new Date().toISOString(),
+        updatedAt: toIsoUtc(getCurrentInstantMs()),
       }),
   )
 }
@@ -1915,7 +2074,7 @@ async function putPlannerWorkspaceLifecycleGeneration(
 ): Promise<void> {
   await db.syncMetadata.put({
     key: createWorkspaceLifecycleMetadataKey(workspaceId),
-    updatedAt: new Date().toISOString(),
+    updatedAt: toIsoUtc(getCurrentInstantMs()),
     value: generation,
     workspaceId,
   })

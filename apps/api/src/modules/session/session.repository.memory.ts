@@ -21,6 +21,7 @@ import {
 
 import { HttpError } from '../../bootstrap/http-error.js'
 import type { AuthenticatedRequestContext } from '../../bootstrap/request-auth.js'
+import { MemoryFeedbackRepository } from '../feedback/feedback.repository.memory.js'
 import {
   checkInactivityBeforeDelete,
   type Inactivity,
@@ -107,6 +108,7 @@ const DEFAULT_MEMORY_WORKSPACE: MemoryWorkspace = {
 export class MemorySessionRepository
   implements SessionRepository, InactivityRepository
 {
+  readonly feedback = new MemoryFeedbackRepository()
   private readonly createdOn = new Map<string, string>()
   private readonly attempts = new Map<
     string,
@@ -279,6 +281,7 @@ export class MemorySessionRepository
         invitedBy:
           invitation.invitedBy === userId ? null : invitation.invitedBy,
       }))
+    this.feedback.removeUser(userId)
     this.users = this.users.filter((user) => user.id !== userId)
 
     return Promise.resolve({ avatarUrl: targetUser.avatarUrl })

@@ -28,7 +28,9 @@ public class PlannerTaskNotificationReceiver extends BroadcastReceiver {
             }
             if (!PlannerTaskNotification.READY.equals(entry.state())) return;
             if (PlannerTaskNotifications.COMPLETE.equals(action)) {
-                PlannerTaskNotification next = entry.withState(PlannerTaskNotification.PENDING, 0);
+                PlannerWidgetSyncConfig config = PlannerWidgetStorage.readSyncConfig(context);
+                PlannerTaskNotification next = entry.completedAt(System.currentTimeMillis(),
+                    config == null ? null : config.timeZone);
                 if (PlannerTaskNotificationStore.replace(context, entry, next)) {
                     PlannerTaskNotifications.show(context, next, true);
                     PlannerTaskNotificationScheduler.scheduleJob(context);

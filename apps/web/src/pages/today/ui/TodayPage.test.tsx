@@ -2313,6 +2313,7 @@ describe('TodayPage', () => {
         openDraft: {
           plannedDate: null,
           requestId: 'request-1',
+          resumeExisting: true,
         },
       }),
     )

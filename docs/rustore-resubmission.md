@@ -1,73 +1,58 @@
-# RuStore resubmission checklist
+# Проверка Хаотики перед повторной отправкой в RuStore
 
-## Why moderation rejected the build
+## Причины предыдущего отказа
 
-The moderator reported two issues:
+Модератор указал на две проблемы.
 
-- the app looked like a WebView wrapper whose main purpose is opening the web
-  site;
-- the app showed "Сервис временно недоступен" during launch.
+- Приложение выглядело как WebView, который открывает сайт.
+- При запуске появлялось сообщение «Сервис временно недоступен».
 
-RuStore allows an app to duplicate web functionality or use WebView for some
-flows, but the app must feel like a complete standalone product. If login is
-required, moderators must be able to pass it, and limited-audience apps need
-test credentials in the moderation comment.
+Проверьте, что приложение открывает локально упакованный интерфейс и модератор
+может войти и пройти основные сценарии.
 
-## Before uploading a new release artifact
+## Перед загрузкой новой версии
 
-1. Make sure production is healthy:
+1. Проверьте доступность сервиса и базы данных.
 
    ```bash
    curl -fsS https://chaotika.ru/api/health
    ```
 
-   The response must contain `"status":"ok"` and `"databaseStatus":"up"`.
+   Ожидаемые поля ответа — `"status":"ok"` и `"databaseStatus":"up"`.
 
-2. Build the RuStore artifact only after the health check passes. Prefer AAB
-   when RuStore Console accepts it for the app:
-
-   ```bash
-   npm run mobile:release:rustore:aab -- --api-url=https://chaotika.ru --version=1.1.1 --build=9
-   ```
-
-   Use APK when you need the universal signed APK specifically:
+2. После успешной проверки соберите универсальный APK по
+   [инструкции выпуска в RuStore](./rustore-release.md).
 
    ```bash
-   npm run mobile:release:rustore -- --api-url=https://chaotika.ru --version=1.0.3 --build=3
+   npm run mobile:release:rustore -- --api-url=https://chaotika.ru
+   npm run mobile:publish:rustore:dry-run
    ```
 
-   The release script now checks `GET /api/health` before syncing and building.
-
-3. Smoke-test the exact APK from:
+3. Проверьте APK, который показала команда dry-run.
 
    ```text
-   android/app/build/outputs/apk/release/app-release.apk
+   tmp/rustore/Chaotika-X.Y.Z-buildN-rustore.apk
    ```
 
-   If uploading AAB, keep the APK smoke-test step by either building both
-   formats with `npm run mobile:release -- --api-url=https://chaotika.ru --version=1.1.1 --build=9 --build-artifacts=android --android-format=both`
-   or installing a locally generated APK from the same source revision.
+   Проверьте чистую установку и обновление поверх прошлой версии с сохранением
+   данных. Если вручную отправляете AAB, проверьте APK из того же исходного кода.
 
-   Check a clean install and a reinstall over the previous rejected build.
+4. Убедитесь, что Capacitor загружает локальную сборку.
+   - В `capacitor.config.ts` отсутствует `server.url`.
+   - Экран входа или планировщик открывается, даже если главная страница
+     `chaotika.ru` недоступна.
+   - Запросы к серверу приложения идут на `https://chaotika.ru/api/...`.
 
-4. Verify the APK opens the local Capacitor bundle, not the public web site:
-   - `capacitor.config.ts` must not contain `server.url`;
-   - the app should still open its login/product screen if `chaotika.ru` root is
-     unavailable;
-   - only backend API calls should go to `https://chaotika.ru/api/...`.
+5. Проверьте доступ модератора к тестовому аккаунту с задачами, списком покупок
+   и сферами жизни. Если в карточке заявлены уведомления, подготовьте сценарий
+   с напоминанием. Указывайте данные тестового входа только в закрытом
+   комментарии для модератора. Не добавляйте их в заметки к версии или в Git.
 
-5. Prepare test credentials for moderators. The account should already contain
-   several tasks, a shopping list, life spheres, and a reminder/push flow if
-   push notifications are declared in the listing.
-
-## Moderation comment template
+## Шаблон комментария для модератора
 
 ```text
-Приложение Chaotika — самостоятельный мобильный планер, а не перенаправление на сайт. APK собран через Capacitor с локально упакованной web-сборкой; в capacitor.config.ts не используется server.url. В интернет приложение обращается только к backend API https://chaotika.ru/api/... для авторизации, синхронизации задач, списков покупок, пространств и push-уведомлений.
+Хаотика — мобильный планер. Интерфейс встроен в APK. Для проверки войдите в тестовый аккаунт, создайте задачу, перенесите её на завтра и отметьте выполненной.
 
-Для проверки:
 Email: <test-email>
 Password: <test-password>
-
-В тестовом аккаунте уже есть задачи на сегодня/завтра, список покупок, сферы и проекты. Основные сценарии: вход, создание задачи, перенос задачи на завтра, отметка выполнения, список покупок, переключение разделов, выход из аккаунта.
 ```

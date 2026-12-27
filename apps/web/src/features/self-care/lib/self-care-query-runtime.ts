@@ -442,13 +442,13 @@ export async function executeSelfCareCommand(input: {
       ...getSelfCareCommandEntityKeys(command),
       ...getSelfCareResultEntityKeys(optimisticResult),
     ])
-    const dependsOn = getSelfCareMutationDependencies(existing, entityKeys)
     const operationId = generateUuidV7()
     const record = await enqueueSelfCareOfflineMutation({
       actorUserId: context.actorUserId,
       clientTimeZone: context.clientTimeZone,
       command,
-      dependsOn,
+      dependsOn: (current) =>
+        getSelfCareMutationDependencies(current, entityKeys),
       expectedWriteGeneration,
       occurredAt,
       operationId,

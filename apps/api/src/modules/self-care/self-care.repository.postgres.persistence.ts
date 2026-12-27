@@ -29,6 +29,7 @@ import type {
   UpdateSelfCareRitualStepsCommand,
   UpdateSelfCareSettingsCommand,
 } from './self-care.model.js'
+import { withScheduleStart } from './self-care.records.js'
 import {
   buildScheduleDetailsStartsAt,
   hasScheduleDetails,
@@ -50,6 +51,7 @@ import {
   createDefaultSelfCareSettings,
   createProcedureDetailsRecord,
   createRitualStepRecord,
+  serializeNullableDate,
   shouldDeactivateCompletedFlexibleGoal,
 } from './self-care.shared.js'
 
@@ -212,15 +214,21 @@ export class PostgresSelfCarePersistence {
 
   async upsertScheduleRule(
     executor: DatabaseExecutor,
-    rule: SelfCareScheduleRule,
+    draft: SelfCareScheduleRule,
     actorUserId: string,
+    plannerTimeZone?: string,
   ) {
     const existing = await executor
       .selectFrom('app.self_care_schedule_rules')
-      .select('id')
-      .where('item_id', '=', rule.itemId)
+      .select(['id', 'start_date'])
+      .where('item_id', '=', draft.itemId)
       .executeTakeFirst()
 
+    const rule = withScheduleStart(
+      draft,
+      existing ? serializeNullableDate(existing.start_date) : undefined,
+      plannerTimeZone,
+    )
     if (!existing) {
       await this.insertScheduleRule(executor, rule, actorUserId)
       return rule.id

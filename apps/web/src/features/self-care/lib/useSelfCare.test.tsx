@@ -710,6 +710,55 @@ describe('self-care persistent reads and offline commands', () => {
       })
     })
 
+    it('не оставляет зависимость от уже подтверждённой команды при быстрой смене паузы', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      const mutation = renderHook(() => useUpdateSelfCareItem(), {
+        wrapper: createQueryWrapper(queryClient),
+      })
+      const toggle = (isActive: boolean) =>
+        act(async () => {
+          await mutation.result.current.mutateAsync({
+            itemId: ITEM_ID,
+            input: { isActive },
+          })
+        })
+      await toggle(false)
+      const [parent] = await listSelfCareOfflineMutations(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+      )
+      const store = await import('./offline-self-care-store')
+      const enqueue = store.enqueueSelfCareOfflineMutation
+      const save = vi
+        .spyOn(store, 'enqueueSelfCareOfflineMutation')
+        .mockImplementationOnce(async (input) => {
+          // Ответ пришёл после подготовки команды, перед транзакцией записи.
+          await store.completeSelfCareOfflineMutation(
+            parent!.id,
+            WORKSPACE_ID,
+            ACTOR_USER_ID,
+          )
+          return enqueue(input)
+        })
+      try {
+        await toggle(true)
+        const queued = await listSelfCareOfflineMutations(
+          WORKSPACE_ID,
+          ACTOR_USER_ID,
+        )
+        expect(queued).toMatchObject([
+          {
+            status: 'pending',
+            dependsOn: [],
+            command: { input: { isActive: true } },
+          },
+        ])
+      } finally {
+        save.mockRestore()
+      }
+    })
+
     it('serializes distinct offline edits so the second one depends on the first projection', async () => {
       browserOnline = false
       seedSelfCareSource(queryClient)

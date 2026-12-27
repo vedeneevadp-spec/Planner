@@ -286,6 +286,9 @@ export function createApiKernel(
     ),
     config,
     ...(authService ? { authService } : {}),
+    ...(authEmailSender instanceof SmtpAuthEmailSender
+      ? { feedbackMailer: authEmailSender }
+      : {}),
     chaosInboxService,
     cleaningService,
     dailyPlanService,

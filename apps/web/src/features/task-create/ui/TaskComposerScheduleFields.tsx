@@ -13,6 +13,7 @@ const dateShortcuts = [
 ]
 
 interface TaskComposerScheduleFieldsProps {
+  compact?: boolean
   plannedDate: string
   plannedEndTime: string
   plannedStartTime: string
@@ -25,6 +26,7 @@ interface TaskComposerScheduleFieldsProps {
 }
 
 export function TaskComposerScheduleFields({
+  compact = false,
   plannedDate,
   plannedEndTime,
   plannedStartTime,
@@ -37,37 +39,49 @@ export function TaskComposerScheduleFields({
 }: TaskComposerScheduleFieldsProps) {
   const scheduleId = useId()
   const [isScheduleExpanded, setIsScheduleExpanded] = useState(false)
-  const showSchedule = Boolean(plannedDate) || isScheduleExpanded
+  const shortcutSelected = dateShortcuts.some(
+    ({ daysFromToday }) => plannedDate === addDateDays(todayKey, daysFromToday),
+  )
+  const showSchedule =
+    isScheduleExpanded ||
+    Boolean(plannedDate && (!compact || !shortcutSelected || plannedStartTime))
 
+  const toggle = (
+    <button
+      className={styles.scheduleToggle}
+      type="button"
+      aria-expanded={showSchedule}
+      aria-controls={scheduleId}
+      onClick={() => {
+        if (showSchedule) {
+          onPlannedDateChange('')
+        }
+        setIsScheduleExpanded(!showSchedule)
+      }}
+    >
+      <CalendarIcon size={16} />
+      <span>{showSchedule ? 'Оставить без даты' : 'Указать дату'}</span>
+    </button>
+  )
   return (
     <section className={cx(styles.columnSection, styles.scheduleSection)}>
       <div className={styles.scheduleActions}>
-        <button
-          className={styles.scheduleToggle}
-          type="button"
-          aria-expanded={showSchedule}
-          aria-controls={scheduleId}
-          onClick={() => {
-            if (showSchedule) {
-              onPlannedDateChange('')
-            }
-            setIsScheduleExpanded(!showSchedule)
-          }}
-        >
-          <CalendarIcon size={16} />
-          <span>{showSchedule ? 'Оставить без даты' : 'Указать дату'}</span>
-        </button>
+        {!compact && toggle}
         {dateShortcuts.map(({ label, daysFromToday }) => (
           <button
             key={daysFromToday}
             className={styles.dateShortcut}
             type="button"
             aria-pressed={plannedDate === addDateDays(todayKey, daysFromToday)}
-            onClick={() => onDateShortcut(daysFromToday)}
+            onClick={() => {
+              if (compact) setIsScheduleExpanded(false)
+              onDateShortcut(daysFromToday)
+            }}
           >
             {label}
           </button>
         ))}
+        {compact && toggle}
       </div>
       <div
         id={scheduleId}

@@ -14,6 +14,7 @@ import {
   chaosInboxListRecordResponseSchema,
   emojiSetListResponseSchema,
   emojiSetRecordSchema,
+  feedbackListSchema,
   lifeSphereListRecordResponseSchema,
   lifeSphereRecordSchema,
   receivedWorkspaceInvitationListResponseSchema,
@@ -114,6 +115,7 @@ const authRequestAuthenticator: RequestAuthenticator = {
 }
 
 const guestSessionRepository: SessionRepository = {
+  feedback: new MemorySessionRepository().feedback,
   resolve() {
     return Promise.resolve({
       actor: {
@@ -403,6 +405,158 @@ void describe('buildApiApp', () => {
     assert.equal(response.statusCode, 413)
   })
 
+  void it('принимает обращение один раз, отправляет ответ только на почту автора и допускает повтор при сбое почты', async () => {
+    const sent: string[] = []
+    let fail = true
+    let loseResponse = false
+    app = buildApiApp({
+      config: createTestConfig(),
+      database: null,
+      sessionService: new SessionService(new MemorySessionRepository()),
+      taskService: new TaskService(new MemoryTaskRepository()),
+      feedbackMailer: {
+        sendFeedbackReply(email, number, reply) {
+          if (fail)
+            return Promise.reject(
+              Object.assign(new Error('SMTP offline'), { responseCode: 451 }),
+            )
+          sent.push([email, number, reply].join(' '))
+          if (loseResponse) return Promise.reject(new Error('connection lost'))
+          return Promise.resolve()
+        },
+      },
+    })
+    const headers = {
+      'x-actor-user-id': DEFAULT_OWNER_USER_ID,
+      'x-workspace-id': DEFAULT_OWNER_WORKSPACE_ID,
+    }
+    const payload = {
+      category: 'idea',
+      message: '  Счётчики  ',
+      mutationId: '01922222-2222-7222-8222-222222222222',
+    }
+    const submit = {
+      headers,
+      method: 'POST',
+      url: '/api/v1/feedback',
+      payload,
+    } as const
+    for (const bad of [
+      { message: '  ' },
+      { message: 'а'.repeat(2001) },
+      { email: 'elsewhere@example.test' },
+      { diagnostics: { version: '1.2.4', platform: 'Веб', screen: 'Сегодня' } },
+      {
+        category: 'error',
+        diagnostics: {
+          version: '1.2.4',
+          platform: 'Веб',
+          screen: 'Сегодня',
+          url: 'private',
+        },
+      },
+    ]) {
+      assert.equal(
+        (await app.inject({ ...submit, payload: { ...payload, ...bad } }))
+          .statusCode,
+        400,
+      )
+    }
+    for (let i = 0; i < 2; i++)
+      assert.deepEqual((await app.inject(submit)).json(), { number: 1 })
+    assert.equal(
+      (
+        await app.inject({
+          ...submit,
+          payload: { ...payload, message: 'Другое' },
+        })
+      ).statusCode,
+      409,
+    )
+    const reply = {
+      headers,
+      method: 'POST',
+      url: '/api/v1/admin/feedback/1/reply',
+      payload: { reply: 'Спасибо' },
+    } as const
+    assert.equal((await app.inject(reply)).statusCode, 503)
+    fail = false
+    for (let i = 0; i < 2; i++)
+      assert.equal((await app.inject(reply)).statusCode, 204)
+    assert.equal(
+      (await app.inject({ ...reply, payload: { reply: 'Ещё раз' } }))
+        .statusCode,
+      409,
+    )
+    assert.deepEqual(sent, ['dev@planner.local 1 Спасибо'])
+    const response = await app.inject({
+      headers,
+      method: 'GET',
+      url: '/api/v1/admin/feedback',
+    })
+    assert.equal(response.headers['cache-control'], 'no-store')
+    const inbox = feedbackListSchema.parse(response.json())
+    assert.equal(inbox.items.length, 1)
+    assert.equal(inbox.items[0]?.reply, 'Спасибо')
+    assert.equal(inbox.items[0]?.message, 'Счётчики')
+    const second = await app.inject({
+      ...submit,
+      payload: {
+        ...payload,
+        mutationId: '01922222-2222-7222-8222-222222222223',
+      },
+    })
+    const retry = {
+      ...reply,
+      url:
+        '/api/v1/admin/feedback/' +
+        second.json<{ number: number }>().number +
+        '/reply',
+    }
+    loseResponse = true
+    assert.equal((await app.inject(retry)).statusCode, 503)
+    loseResponse = false
+    assert.equal((await app.inject(retry)).statusCode, 409)
+    const current = feedbackListSchema.parse(
+      (
+        await app.inject({
+          headers,
+          method: 'GET',
+          url: '/api/v1/admin/feedback',
+        })
+      ).json(),
+    )
+    const delivery = current.items[0]?.delivery
+    assert.equal(delivery?.status, 'uncertain')
+    assert.equal(sent.length, 2)
+    const api = app
+    const repeat = (confirmedAttempt?: string) =>
+      api.inject({ ...retry, payload: { ...retry.payload, confirmedAttempt } })
+    fail = true
+    const rejected = await repeat(delivery?.attemptId)
+    assert.equal(rejected.statusCode, 503)
+    assert.equal(
+      rejected.json<{ error: { code: string } }>().error.code,
+      'feedback_retry_rejected',
+    )
+    const after = feedbackListSchema.parse(
+      (
+        await app.inject({
+          headers,
+          method: 'GET',
+          url: '/api/v1/admin/feedback',
+        })
+      ).json(),
+    ).items[0]?.delivery
+    assert.equal(after?.status, 'uncertain')
+    assert.equal(after?.retryOutcome, 'rejected')
+    assert.equal(after?.text, delivery?.text)
+    fail = false
+    assert.equal((await repeat(delivery?.attemptId)).statusCode, 409)
+    assert.equal((await repeat(after?.attemptId)).statusCode, 204)
+    assert.equal(sent.length, 3)
+  })
+
   void it('lists all application users for the global owner', async () => {
     app = buildApiApp({
       config: createTestConfig(),
@@ -528,6 +682,31 @@ void describe('buildApiApp', () => {
       url: '/api/v1/admin/users/44444444-4444-4444-8444-444444444444/inactivity/cancel',
     })
     assert.equal(cancel.statusCode, 403)
+    const headers = {
+      authorization: 'Bearer ' + AUTH_TOKEN,
+      'x-workspace-id': 'workspace-guest',
+    }
+    assert.equal(
+      (
+        await app.inject({
+          headers,
+          method: 'GET',
+          url: '/api/v1/admin/feedback',
+        })
+      ).statusCode,
+      403,
+    )
+    assert.equal(
+      (
+        await app.inject({
+          headers,
+          method: 'POST',
+          url: '/api/v1/admin/feedback/1/reply',
+          payload: { reply: 'Тест' },
+        })
+      ).statusCode,
+      403,
+    )
   })
 
   void it('updates workspace settings for application admins', async () => {
@@ -849,12 +1028,37 @@ void describe('buildApiApp', () => {
       url: `/api/v1/tasks/${createdTask.id}/status`,
     })
 
-    assert.equal(statusReplayResponse.statusCode, 200)
-
-    const replayedTask = taskRecordSchema.parse(statusReplayResponse.json())
-
-    assert.equal(replayedTask.status, 'done')
-    assert.equal(replayedTask.version, updatedTask.version)
+    assert.equal(statusReplayResponse.statusCode, 409)
+    assert.equal(
+      apiErrorSchema.parse(statusReplayResponse.json()).error.code,
+      'task_version_conflict',
+    )
+    const unversioned = await app.inject({
+      headers: { 'x-actor-user-id': 'user-1', 'x-workspace-id': 'workspace-1' },
+      method: 'PATCH',
+      payload: { status: 'done' },
+      url: `/api/v1/tasks/${createdTask.id}/status`,
+    })
+    assert.equal(unversioned.statusCode, 200)
+    assert.equal(
+      taskRecordSchema.parse(unversioned.json()).version,
+      updatedTask.version,
+    )
+    for (const completion of [
+      { instantUtc: '2026-12-25', timeZone: 'UTC' },
+      { instantUtc: '2026-12-25T16:57:00.000Z', timeZone: 'Bad/Zone' },
+    ]) {
+      const invalid: { statusCode: number } = await app.inject({
+        headers: {
+          'x-actor-user-id': 'user-1',
+          'x-workspace-id': 'workspace-1',
+        },
+        method: 'PATCH',
+        payload: { status: 'done', completion },
+        url: `/api/v1/tasks/${createdTask.id}/status`,
+      })
+      assert.equal(invalid.statusCode, 400)
+    }
 
     const listResponse = await app.inject({
       headers: {
@@ -2464,6 +2668,7 @@ void describe('buildApiApp', () => {
     })
 
     const failingSessionRepository: SessionRepository = {
+      feedback: new MemorySessionRepository().feedback,
       resolve() {
         return Promise.reject(
           Object.assign(new Error('read ETIMEDOUT'), { code: 'ETIMEDOUT' }),
@@ -2879,6 +3084,7 @@ void describe('buildApiApp', () => {
 
   void it('returns a retryable error when session resolution times out', async () => {
     const timeoutRepository: SessionRepository = {
+      feedback: new MemorySessionRepository().feedback,
       resolve() {
         return Promise.reject(
           Object.assign(new Error('read ETIMEDOUT'), { code: 'ETIMEDOUT' }),

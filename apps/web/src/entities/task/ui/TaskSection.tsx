@@ -41,6 +41,7 @@ export interface TaskSectionProps {
         taskId: string,
         input: {
           completeCurrent: boolean
+          onReturnToChecklist?: () => void
           plannedDate?: string | null | undefined
           title: string
         },

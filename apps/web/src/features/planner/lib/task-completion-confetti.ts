@@ -1,8 +1,24 @@
-import { useCallback } from 'react'
+import { useCallback, useEffect } from 'react'
 
-export function useTaskCompletionConfetti() {
+import { useBrowserOffline } from '@/shared/lib/offline-sync'
+
+const loadConfetti = () => import('canvas-confetti')
+
+export function useTaskCompletionConfetti(enabled: boolean) {
+  const offline = useBrowserOffline()
+  useEffect(() => {
+    if (
+      !enabled ||
+      offline ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    )
+      return
+    // Cache the optional animation while online, before the first completion.
+    void loadConfetti().catch(() => undefined)
+  }, [enabled, offline])
+
   return useCallback(() => {
-    void import('canvas-confetti')
+    void loadConfetti()
       .then(({ default: confetti }) => {
         void confetti({
           angle: 60,

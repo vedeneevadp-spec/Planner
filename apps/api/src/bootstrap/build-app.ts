@@ -45,6 +45,8 @@ import {
   registerEmojiSetRoutes,
   registerIconAssetRoutes,
 } from '../modules/emoji-sets/index.js'
+import type { FeedbackMailer } from '../modules/feedback/feedback.repository.js'
+import { registerFeedbackRoutes } from '../modules/feedback/feedback.routes.js'
 import type { HabitService } from '../modules/habits/index.js'
 import { registerHabitRoutes } from '../modules/habits/index.js'
 import type { LifeSphereService } from '../modules/life-spheres/index.js'
@@ -93,6 +95,7 @@ import { registerApiRouteRegistry } from './route-registry.js'
 const DEFAULT_API_BODY_LIMIT_BYTES = 1024 * 1024
 
 export interface BuildApiAppOptions {
+  feedbackMailer?: FeedbackMailer
   emailVerificationService?: EmailVerificationService | undefined
   googleAuthService?: GoogleAuthService | undefined
   config: ApiConfig
@@ -132,6 +135,7 @@ export function buildApiApp({
   authService,
   emailVerificationService,
   googleAuthService,
+  feedbackMailer,
   aiContextService,
   apiKeyService,
   chaosInboxService,
@@ -304,6 +308,13 @@ export function buildApiApp({
     if (emailVerificationService) {
       registerEmailVerificationRoutes(instance, emailVerificationService)
     }
+    registerFeedbackRoutes(
+      instance,
+      sessionService,
+      sessionService.feedback,
+      rateLimiter,
+      feedbackMailer,
+    )
     registerSessionRoutes(instance, sessionService, (userId, workspaceId) =>
       readWorkspaceEpoch(database, userId, workspaceId),
     )

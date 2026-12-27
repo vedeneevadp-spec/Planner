@@ -19,7 +19,10 @@ import {
   useOfflineQueueDrain,
 } from '@/shared/lib/offline-sync'
 
-import type { PlannerOfflineConflictGroup } from '../lib/offline-planner-conflicts'
+import type {
+  PlannerConflictResolution,
+  PlannerOfflineConflictGroup,
+} from '../lib/offline-planner-conflicts'
 import {
   countConflictedPlannerOfflineMutations,
   countRetryablePlannerOfflineMutations,
@@ -91,7 +94,7 @@ interface PlannerOfflineSync {
   loadOfflineConflictGroups: () => Promise<PlannerOfflineConflictGroup[]>
   resolveOfflineConflict: (
     mutationId: string,
-    action: 'retry' | 'discard',
+    action: PlannerConflictResolution,
   ) => Promise<void>
 }
 
@@ -412,44 +415,132 @@ export function usePlannerOfflineSync({
 
   const loadOfflineConflictGroups = useCallback(async () => {
     if (!actorUserId || !workspaceId || scopeRef.current !== scope) return []
-    const { groupPlannerOfflineConflicts } =
-      await import('../lib/offline-planner-conflicts')
+    const {
+      canReviewTaskConflict,
+      groupPlannerOfflineConflicts,
+      inspectStageConflicts,
+    } = await import('../lib/offline-planner-conflicts')
     const mutations = await listPlannerOfflineMutations(
       workspaceId,
       actorUserId,
     )
-    return scopeRef.current === scope
-      ? groupPlannerOfflineConflicts(mutations)
-      : []
-  }, [actorUserId, scope, workspaceId])
+    const groups = groupPlannerOfflineConflicts(mutations)
+    if (
+      plannerApi &&
+      readiness.canWriteProtectedData &&
+      scopeRef.current === scope
+    ) {
+      await Promise.all(
+        groups.map(async (group) => {
+          const first = group.mutations[0]
+          if (
+            !first ||
+            !canReviewTaskConflict(first) ||
+            (first.type !== 'task.update' &&
+              first.type !== 'task.schedule.update' &&
+              first.type !== 'task.checklist.update' &&
+              first.type !== 'task.next-stage' &&
+              !(
+                first.type === 'task.status.update' &&
+                (first.statusValue === 'done' || first.statusValue === 'todo')
+              ))
+          )
+            return
+          try {
+            const server = await plannerApi.getTask(first.taskId)
+            Object.assign(
+              group,
+              await inspectStageConflicts(plannerApi, group.mutations, server),
+            )
+          } catch {
+            // The local snapshot remains available when the server is unreachable.
+          }
+        }),
+      )
+    }
+    return scopeRef.current === scope ? groups : []
+  }, [
+    actorUserId,
+    plannerApi,
+    readiness.canWriteProtectedData,
+    scope,
+    workspaceId,
+  ])
 
   const resolveOfflineConflict = useCallback(
-    async (mutationId: string, action: 'retry' | 'discard') => {
+    async (mutationId: string, action: PlannerConflictResolution) => {
       if (!actorUserId || !workspaceId || scopeRef.current !== scope) return
       const generation = getPlannerOfflineWorkspaceWriteGeneration(workspaceId)
-      await plannerDrainCoordinator.drain(
-        `${scope}:resolve:${mutationId}:${action}`,
-        async () => {
-          if (scopeRef.current !== scope) return
-          await resolvePlannerOfflineConflict(
-            workspaceId,
-            actorUserId,
-            mutationId,
-            action,
-            generation,
-          )
-        },
-      )
+      const discarding = typeof action === 'object' && action.type === 'discard'
+      try {
+        await plannerDrainCoordinator.drain(
+          `${scope}:resolve:${mutationId}:${typeof action === 'string' ? action : action.type}`,
+          async () => {
+            if (scopeRef.current !== scope) return
+            // До возврата родителя сверяем этапы повторно. За время выбора
+            // другая вкладка могла сохранить или удалить один из них.
+            if (
+              typeof action === 'object' &&
+              action.type === 'review-checklist' &&
+              action.recreateStageIds
+            ) {
+              const latest = (await loadOfflineConflictGroups()).find(
+                (group) => group.id === mutationId,
+              )
+              if (scopeRef.current !== scope) return
+              const approved = action.recreateStageIds
+              if (
+                !latest?.serverTask ||
+                latest.serverTask.version !== action.serverTask.version ||
+                latest.replacementStageIds?.length !== approved.length ||
+                latest.replacementStageIds.some((id) => !approved.includes(id))
+              ) {
+                const { PlannerConflictChangedError } =
+                  await import('../lib/offline-planner-conflicts')
+                throw new PlannerConflictChangedError(
+                  'Данные об этапах изменились или недоступны. Обновите данные и сверьте этапы ещё раз.',
+                )
+              }
+            }
+            if (discarding) {
+              if (
+                !readiness.canWriteProtectedData ||
+                navigator.onLine === false
+              )
+                throw new Error('Нет сети.')
+              // While the conflict still exists the snapshot merge favours the
+              // server, even over a higher optimistic version in this tab.
+              await queryClient.refetchQueries(
+                { queryKey: taskQueryKey, exact: true, type: 'active' },
+                { throwOnError: true },
+              )
+              if (scopeRef.current !== scope) return
+            }
+            await resolvePlannerOfflineConflict(
+              workspaceId,
+              actorUserId,
+              mutationId,
+              action,
+              generation,
+            )
+          },
+        )
+      } finally {
+        if (scopeRef.current === scope) await refreshQueuedMutationCount()
+      }
       if (scopeRef.current !== scope) return
       setMutationErrorMessage(null)
-      await refreshQueuedMutationCount()
-      if (action === 'retry') await flushQueuedMutationQueue()
-      else await invalidatePlannerQueries()
+      if (!discarding) await flushQueuedMutationQueue()
+      if (action !== 'retry') await invalidatePlannerQueries()
     },
     [
       actorUserId,
       flushQueuedMutationQueue,
       invalidatePlannerQueries,
+      loadOfflineConflictGroups,
+      queryClient,
+      taskQueryKey,
+      readiness.canWriteProtectedData,
       refreshQueuedMutationCount,
       scope,
       setMutationErrorMessage,

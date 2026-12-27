@@ -241,7 +241,8 @@ public class PlannerWidgetProvider extends AppWidgetProvider {
         if (
             !configuration.readOnly &&
             PlannerWidgetContract.canCompleteTask(PlannerWidgetStorage.readSnapshot(context), taskId) &&
-            PlannerWidgetStorage.storePendingCompletedTaskId(context, taskId)
+            PlannerWidgetStorage.storePendingCompletedTaskId(context, taskId,
+                intent.getIntExtra(PlannerWidgetStorage.EXTRA_WIDGET_TASK_VERSION, 0))
         ) {
             PlannerWidgetStorage.markTaskCompletedInSnapshot(context, taskId);
         }

@@ -59,6 +59,7 @@ export type {
   TaskUpdateInput,
   TaskUrgency,
 } from './task.types'
+export { resolveTaskCardActionPolicy } from './task-card-policy'
 export type { ResourceValue, TaskTypeValue } from './task-meta'
 export {
   getResourceFromValue,

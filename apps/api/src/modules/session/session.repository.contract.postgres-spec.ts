@@ -1043,3 +1043,161 @@ void test('owner review excludes shared owners, honours cancellations and invali
     await cleanupUsers(owner.seeded ? [id, owner.id] : [id])
   }
 })
+
+void test('обратная связь изолирована по отправителю, ответ владельца идемпотентен', async () => {
+  const owner = await resolveOwnerUser()
+  const userId = randomUUID()
+  const email = 'feedback-' + userId + '@example.test'
+  const other = randomUUID()
+  const repository = new PostgresSessionRepository(connection.db)
+  const auth = createSessionAuthContext({ email, userId })
+  const ownerAuth = createSessionAuthContext({
+    email: owner.email,
+    userId: owner.id,
+  })
+  const otherAuth = createSessionAuthContext({
+    email: other + '@example.test',
+    userId: other,
+  })
+  const message = 'Проверка ' + userId
+  try {
+    await seedUserSession({ appRole: 'user', email, userId })
+    await seedUserSession({
+      appRole: 'admin',
+      userId: other,
+      email: otherAuth.claims.email!,
+    })
+    const { actor } = await repository.resolve({
+      auth,
+      actorUserId: undefined,
+      workspaceId: undefined,
+    })
+    const input = {
+      category: 'error',
+      mutationId: generateUuidV7(),
+      message,
+      diagnostics: { platform: 'Android', version: '1.2.4', screen: 'Сегодня' },
+    } as const
+    const repo = repository.feedback
+    const number = await repo.submit(auth, actor, input)
+    assert.equal(await repo.submit(auth, actor, input), number)
+    await assert.rejects(
+      repo.submit(auth, actor, { ...input, message: 'замена' }),
+      { code: 'feedback_changed' },
+    )
+    assert.equal(
+      (await repo.list(otherAuth)).some((e) => e.message === message),
+      false,
+    )
+    assert.equal(
+      (await repo.list(ownerAuth)).filter((e) => e.message === message).length,
+      1,
+    )
+    const delivered: string[] = []
+    const sender = {
+      sendFeedbackReply(to: string, n: number, text: string) {
+        delivered.push([to, n, text].join(' '))
+        return Promise.resolve()
+      },
+    }
+    await assert.rejects(repo.reply(otherAuth, number, 'Привет', sender))
+    assert.deepEqual(delivered, [])
+    await assert.rejects(
+      repo.reply(ownerAuth, number, 'Ответ', {
+        sendFeedbackReply() {
+          return Promise.reject(
+            Object.assign(new Error('offline'), { responseCode: 451 }),
+          )
+        },
+      }),
+      { code: 'feedback_mail_failed' },
+    )
+    assert.equal(
+      (await repo.list(ownerAuth)).find((e) => e.number === number)?.reply,
+      null,
+    )
+    await Promise.all([
+      repo.reply(ownerAuth, number, 'Ответ', sender),
+      repo.reply(ownerAuth, number, 'Ответ', sender),
+    ])
+    assert.deepEqual(delivered, [email + ' ' + number + ' Ответ'])
+    assert.equal(
+      (await repo.list(ownerAuth)).find((e) => e.number === number)?.reply,
+      'Ответ',
+    )
+    await assert.rejects(repo.reply(ownerAuth, number, 'Иной ответ', sender), {
+      code: 'feedback_answered',
+    })
+    const uncertain = await repo.submit(auth, actor, {
+      ...input,
+      mutationId: generateUuidV7(),
+    })
+    const ids: string[] = []
+    const lost = {
+      sendFeedbackReply(_to: string, _n: number, _text: string, id: string) {
+        ids.push(id)
+        if (ids.length === 1)
+          return Promise.reject(
+            new Error('SMTP connection closed before acknowledgement'),
+          )
+        return Promise.resolve()
+      },
+    }
+    await assert.rejects(repo.reply(ownerAuth, uncertain, 'Текст', lost), {
+      code: 'feedback_mail_uncertain',
+    })
+    const restarted = new PostgresSessionRepository(connection.db).feedback
+    const saved = (await restarted.list(ownerAuth)).find(
+      (e) => e.number === uncertain,
+    )?.delivery
+    assert.equal(saved?.status, 'uncertain')
+    assert.equal(saved?.text, 'Текст')
+    await assert.rejects(restarted.reply(ownerAuth, uncertain, 'Текст', lost), {
+      code: 'feedback_unconfirmed',
+    })
+    await assert.rejects(
+      restarted.reply(ownerAuth, uncertain, 'Текст', lost, generateUuidV7()),
+      { code: 'feedback_unconfirmed' },
+    )
+    await assert.rejects(
+      restarted.reply(ownerAuth, uncertain, 'Правка', lost, saved?.attemptId),
+      { code: 'feedback_unconfirmed' },
+    )
+    assert.equal(ids.length, 1)
+    await assert.rejects(
+      restarted.reply(
+        ownerAuth,
+        uncertain,
+        'Текст',
+        {
+          sendFeedbackReply: () =>
+            Promise.reject(
+              Object.assign(new Error('SMTP'), { responseCode: 451 }),
+            ),
+        },
+        saved?.attemptId,
+      ),
+      { code: 'feedback_retry_rejected' },
+    )
+    const after = (await repo.list(ownerAuth)).find(
+      (e) => e.number === uncertain,
+    )?.delivery
+    assert.equal(after?.status, 'uncertain')
+    assert.equal(after?.retryOutcome, 'rejected')
+    assert.notEqual(after?.attemptId, saved?.attemptId)
+    await assert.rejects(
+      restarted.reply(ownerAuth, uncertain, 'Текст', lost, saved?.attemptId),
+      { code: 'feedback_unconfirmed' },
+    )
+    await restarted.reply(ownerAuth, uncertain, 'Текст', lost, after?.attemptId)
+    assert.equal(ids.length, 2)
+    assert.equal(ids[0], ids[1])
+    const resolved = (await repo.list(ownerAuth)).find(
+      (e) => e.number === uncertain,
+    )
+    assert.equal(resolved?.delivery, undefined)
+    assert.equal(resolved?.reply, 'Текст')
+  } finally {
+    await cleanupUsers([userId, other, ...(owner.seeded ? [owner.id] : [])])
+  }
+})

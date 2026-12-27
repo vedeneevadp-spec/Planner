@@ -1,6 +1,12 @@
-import { generateUuidV7 } from '@planner/contracts'
+import {
+  generateUuidV7,
+  getCurrentInstantMs,
+  taskStatusSchema,
+  toIsoUtc,
+} from '@planner/contracts'
 import { type Kysely, sql, type Transaction } from 'kysely'
 
+import { HttpError } from '../../bootstrap/http-error.js'
 import {
   withOptionalRls,
   withWriteTransaction,
@@ -22,6 +28,7 @@ import type {
   CreateTaskNextStageCommand,
   DeleteTaskCommand,
   DetachTaskChainCommand,
+  LinkedStatusOptions,
   MoveTaskToPersonalCommand,
   StoredTaskRecord,
   TaskCursorPageQuery,
@@ -34,10 +41,12 @@ import type {
   TaskReadContext,
   UndoTaskNextStageCommand,
   UndoTaskNextStageResult,
+  UpdateChecklistCommand,
   UpdateTaskCommand,
   UpdateTaskScheduleCommand,
   UpdateTaskStatusCommand,
 } from './task.model.js'
+import { buildLinkedOccurrence } from './task.recurrence.js'
 import type { TaskRepository } from './task.repository.js'
 import {
   syncTaskReminder,
@@ -48,11 +57,14 @@ import {
   mapTaskEventRecord,
   mapTaskRecord,
   mapTaskRecordFromListRow,
+  serializeTimestamp,
 } from './task.repository.postgres.mapper.js'
 import {
   buildScheduleUpdateMetadataValue,
   insertPrimaryTimeBlock,
   shouldUsePoolerWriteFallback,
+  withTaskUpdateReceipt,
+  withTaskWriteTransaction,
 } from './task.repository.postgres.mutations.js'
 import { PostgresTaskPoolerWriteFallback } from './task.repository.postgres.pooler.js'
 import {
@@ -80,11 +92,233 @@ import {
   sortStoredTasks,
 } from './task.shared.js'
 
+type CopyVersion = { id: string; version: number }
+type PendingStageUndo = { restoredIds: string[]; stageId: string }
+
 export class PostgresTaskRepository implements TaskRepository {
   private readonly poolerWriteFallback: PostgresTaskPoolerWriteFallback
 
   constructor(private readonly db: Kysely<DatabaseSchema>) {
     this.poolerWriteFallback = new PostgresTaskPoolerWriteFallback(db)
+  }
+
+  async syncLinkedCopies(context: TaskReadContext) {
+    const { auth, actorUserId, workspaceId } = context
+    if (
+      !auth ||
+      auth.integrationIssuedAt ||
+      !actorUserId ||
+      context.workspaceKind !== 'personal' ||
+      context.role !== 'owner'
+    )
+      return
+    const epoch = auth.writeEpochs?.[workspaceId] ?? '0'
+    await withWriteTransaction(
+      this.db,
+      auth,
+      async (trx) => {
+        // The reference is consumed atomically with the private task, its
+        // successor, reminder and events. Never lend the sender the owner's RLS.
+        const pending = await sql<{
+          copy_id: string
+          copy_version: string
+          first_event_id: string | null
+          event_id: string | null
+        }>`
+        delete from app.pending_task_copy_sync
+        where owner_id=${actorUserId}::uuid and workspace_id=${workspaceId}::uuid
+          and epoch<=${epoch}::bigint
+          and app.read_workspace_write_epoch(${actorUserId}::uuid,${workspaceId}::uuid)=${epoch}
+        returning copy_id, copy_version, first_event_id, case when epoch=${epoch}::bigint then event_id end as event_id
+      `.execute(trx)
+        const deferred: PendingStageUndo[] = []
+        const actorDisplayName = pending.rows.length
+          ? await loadUserDisplayName(trx, actorUserId)
+          : null
+        const owner = {
+          ...context,
+          actorUserId,
+          actorDisplayName: actorDisplayName ?? '',
+        }
+        for (const entry of pending.rows) {
+          if (!entry.event_id) continue
+          await this.syncCopyHistory(
+            trx,
+            owner,
+            {
+              id: entry.copy_id,
+              version: Number(entry.copy_version),
+            },
+            Number(entry.first_event_id ?? entry.event_id),
+            Number(entry.event_id),
+            deferred,
+          )
+        }
+        // A later period may have its own pending events. Only after replay
+        // does version 1 mean that the stage's successor is really untouched.
+        for (const undo of deferred) {
+          await this.removeStageOccurrences(
+            trx,
+            undo.restoredIds,
+            undo.stageId,
+            actorUserId,
+          )
+        }
+        // RLS must positively identify a deleted shared source. Revocation
+        // and a stale workspace epoch must never detach a personal copy.
+        const detached = await sql<{ id: string; version: string }>`
+          update app.tasks as c set parent_task_id=null,
+            metadata=c.metadata-'taskLinkedTask'-'taskSourceWorkspace',updated_by=${actorUserId}::uuid
+          from app.tasks parent
+          where c.workspace_id=${workspaceId}::uuid and c.deleted_at is null
+            and c.parent_task_id=parent.id and parent.deleted_at is not null
+            and c.metadata #>> '{taskLinkedTask,id}'=parent.id::text
+            and parent.workspace_id<>c.workspace_id
+            and app.read_workspace_write_epoch(${actorUserId}::uuid,${workspaceId}::uuid)=${epoch}
+            and not exists(select 1 from app.pending_task_copy_sync p where p.copy_id=c.id)
+          returning c.id,c.version
+        `.execute(trx)
+        for (const copy of detached.rows) {
+          await writeTaskMutationArtifacts(trx, {
+            actorUserId,
+            workspaceId,
+            taskId: copy.id,
+            eventType: 'task.updated',
+            payload: { version: Number(copy.version) },
+          })
+        }
+      },
+      actorUserId,
+    )
+  }
+
+  // The next shared occurrence can be complete before its personal copy
+  // even exists. Walk only links created in this sync, under the copy owner's
+  // RLS, stopping at a checklist gap, a different period or a newer edit.
+  private async syncCopyHistory(
+    trx: Transaction<DatabaseSchema>,
+    owner: UpdateTaskStatusCommand['context'],
+    initial: CopyVersion,
+    firstEvent: number,
+    lastEvent: number,
+    deferred: PendingStageUndo[],
+  ) {
+    let copy: CopyVersion | undefined = initial
+    const seen = new Set<string>()
+    while (copy && !seen.has(copy.id)) {
+      seen.add(copy.id)
+      const row = await trx
+        .selectFrom('app.tasks')
+        .select('parent_task_id')
+        .where('id', '=', copy.id)
+        .where('version', '=', copy.version)
+        .where('workspace_id', '=', owner.workspaceId)
+        .where('deleted_at', 'is', null)
+        .forUpdate()
+        .executeTakeFirst()
+      if (!row?.parent_task_id) return
+      // A soft-deleted period still carries the completion history of the
+      // surviving series. Use it under owner RLS before detaching the copy.
+      const root = await trx
+        .selectFrom('app.tasks')
+        .selectAll()
+        .where('id', '=', row.parent_task_id)
+        .where('parent_task_id', 'is', null)
+        .executeTakeFirst()
+      if (!root) return
+      const events = await trx
+        .selectFrom('app.task_events')
+        .select(['id', 'payload', 'occurred_at'])
+        .where('task_id', '=', root.id)
+        .where('workspace_id', '=', root.workspace_id)
+        .where(
+          sql<boolean>`(event_type = 'task.status_changed' or (event_type = 'task.updated' and payload ? 'undoStageId'))`,
+        )
+        .$if(copy.id === initial.id, (q) =>
+          // The trigger queues only changes by other members. If the owner
+          // returned the shared task before reading their copy, include that
+          // transition without reaching into another member's next batch.
+          q
+            .where('id', '>=', firstEvent)
+            .where((eb) =>
+              eb.or([
+                eb('id', '<=', lastEvent),
+                eb('actor_user_id', '=', owner.actorUserId),
+              ]),
+            ),
+        )
+        .orderBy('id', 'asc')
+        .execute()
+      const latest = events.at(-1)
+      if (
+        !latest ||
+        (copy.id === initial.id &&
+          !events.some((event) => Number(event.id) === lastEvent)) ||
+        latest.payload.status !== root.status
+      )
+        return
+      let next: CopyVersion | undefined
+      for (const event of events) {
+        const { linkedStageId, undoStageId, completionZone, completedAt } =
+          event.payload
+        const status = taskStatusSchema.parse(event.payload.status)
+        const result = await this.propagateLinkedTaskStatus(
+          trx,
+          {
+            context: {
+              ...owner,
+              clientTimeZone:
+                typeof completionZone === 'string'
+                  ? completionZone
+                  : owner.clientTimeZone,
+            },
+            status,
+            taskId: root.id,
+            completedAt:
+              status !== 'done'
+                ? undefined
+                : event === latest && root.completed_at
+                  ? serializeTimestamp(root.completed_at)
+                  : typeof completedAt === 'string'
+                    ? completedAt
+                    : serializeTimestamp(event.occurred_at),
+          },
+          root,
+          {
+            ...(typeof linkedStageId === 'string'
+              ? { stageId: linkedStageId }
+              : {}),
+            ...(typeof undoStageId === 'string' ? { undoStageId } : {}),
+          },
+          copy,
+        )
+        if (result.changed.includes(copy.id)) copy.version++
+        if (result.successor) next = result.successor
+        if (typeof undoStageId === 'string') {
+          // A later archive or restart does not replace the successor. Replay
+          // its own history before deciding whether it was untouched. A new
+          // completion, however, must be able to generate its own occurrence.
+          if (
+            !events.some(
+              (later) =>
+                Number(later.id) > Number(event.id) &&
+                later.payload.status === 'done',
+            )
+          ) {
+            deferred.push({ restoredIds: result.changed, stageId: undoStageId })
+            continue
+          }
+          await this.removeStageOccurrences(
+            trx,
+            result.changed,
+            undoStageId,
+            owner.actorUserId,
+          )
+          next = undefined
+        }
+      }
+      copy = next
+    }
   }
 
   async listByWorkspace(
@@ -175,6 +409,7 @@ export class PostgresTaskRepository implements TaskRepository {
   async findById(
     context: TaskReadContext,
     taskId: string,
+    updateReceipt?: string,
   ): Promise<StoredTaskRecord | null> {
     const taskRows = await withOptionalRls(
       this.db,
@@ -188,7 +423,11 @@ export class PostgresTaskRepository implements TaskRepository {
           .where('deleted_at', 'is', null)
           .executeTakeFirst()
 
-        if (!taskRow) {
+        if (
+          !taskRow ||
+          (updateReceipt !== undefined &&
+            taskRow.metadata.taskUpdateReceipt !== updateReceipt)
+        ) {
           return null
         }
 
@@ -218,6 +457,27 @@ export class PostgresTaskRepository implements TaskRepository {
     return taskRows
   }
 
+  async getDeletedTaskKind(
+    context: TaskReadContext,
+    taskId: string,
+  ): Promise<'task' | 'stage' | null> {
+    const task = await withOptionalRls(
+      this.db,
+      context.auth,
+      (executor) =>
+        executor
+          .selectFrom('app.tasks')
+          .select('previous_task_id')
+          .where('workspace_id', '=', context.workspaceId)
+          .where('id', '=', taskId)
+          .where('deleted_at', 'is not', null)
+          .executeTakeFirst(),
+      context.actorUserId,
+    )
+    if (!task) return null
+    return task.previous_task_id ? 'stage' : 'task'
+  }
+
   async listEventsByWorkspace(
     context: TaskReadContext,
     filters: TaskEventFilters = {},
@@ -233,6 +493,9 @@ export class PostgresTaskRepository implements TaskRepository {
           .selectAll()
           .where('workspace_id', '=', context.workspaceId)
           .where('id', '>', afterEventId)
+          .$if(!!filters.taskId, (query) =>
+            query.where('task_id', '=', filters.taskId!),
+          )
           .orderBy('id', 'asc')
           .limit(limit)
           .execute(),
@@ -445,38 +708,10 @@ export class PostgresTaskRepository implements TaskRepository {
   async completeRecurring(
     command: CompleteRecurringTaskCommand,
   ): Promise<StoredTaskRecord> {
-    const normalizedInput = normalizeTaskInput(command.nextTaskInput)
-    const normalizedSchedule = normalizeTaskSchedule(command.nextTaskInput)
-    const sphereProjectId =
-      normalizedInput.projectId ?? normalizedInput.sphereId
-    const nextTaskId = normalizedInput.id ?? generateUuidV7()
-    const timeFields = buildTaskTimeFields({
-      plannerTimeZone:
-        normalizedInput.reminderTimeZone ?? command.context.clientTimeZone,
-      recurrence: normalizedInput.recurrence,
-      schedule: normalizedSchedule,
-    })
-    const startsAt =
-      normalizedSchedule.plannedDate && normalizedSchedule.plannedStartTime
-        ? buildTimestampFromDateAndTime(
-            normalizedSchedule.plannedDate,
-            normalizedSchedule.plannedStartTime,
-            timeFields.timeZone ?? undefined,
-          )
-        : null
-    const endsAt =
-      normalizedSchedule.plannedDate && normalizedSchedule.plannedStartTime
-        ? buildTimestampFromDateAndTime(
-            normalizedSchedule.plannedDate,
-            normalizedSchedule.plannedEndTime ??
-              buildDefaultEndTime(normalizedSchedule.plannedStartTime),
-            timeFields.timeZone ?? undefined,
-          )
-        : null
-
-    return withWriteTransaction(
+    return withTaskWriteTransaction(
       this.db,
-      command.context.auth,
+      command,
+      'all-copies',
       async (trx) => {
         const currentTask = await trx
           .selectFrom('app.tasks')
@@ -494,7 +729,6 @@ export class PostgresTaskRepository implements TaskRepository {
         const alreadyCompleted = currentTask.status === 'done'
 
         if (
-          !alreadyCompleted &&
           command.expectedVersion !== undefined &&
           Number(currentTask.version) !== command.expectedVersion
         ) {
@@ -505,16 +739,8 @@ export class PostgresTaskRepository implements TaskRepository {
           )
         }
 
-        await sql`
-          select pg_advisory_xact_lock(
-            hashtextextended(
-              ${`${command.context.workspaceId}:${command.recurrenceSeriesId}:${command.nextPlannedDate}`},
-              0
-            )
-          )
-        `.execute(trx)
-
-        const completedAt = new Date().toISOString()
+        const completedAt =
+          command.completedAt ?? toIsoUtc(getCurrentInstantMs())
         const completedTask = alreadyCompleted
           ? currentTask
           : await trx
@@ -523,6 +749,7 @@ export class PostgresTaskRepository implements TaskRepository {
                 completion_type: 'completed',
                 completed_at: completedAt,
                 status: 'done',
+                metadata: withTaskUpdateReceipt(command.updateReceipt),
                 updated_by: command.context.actorUserId,
               })
               .where('id', '=', command.taskId)
@@ -572,8 +799,10 @@ export class PostgresTaskRepository implements TaskRepository {
             actorUserId: command.context.actorUserId,
             eventType: 'task.status_changed',
             payload: {
+              completedAt,
               status: completedRecord.status,
               version: completedRecord.version,
+              completionZone: command.context.clientTimeZone ?? null,
             },
             taskId: completedRecord.id,
             workspaceId: command.context.workspaceId,
@@ -582,134 +811,242 @@ export class PostgresTaskRepository implements TaskRepository {
             trx,
             {
               context: command.context,
+              completedAt,
               taskId: command.taskId,
               status: 'done',
             },
             completedTask,
+            { recurrence: command },
           )
         }
-
-        const existingNextTask = await trx
-          .selectFrom('app.tasks')
-          .select('id')
-          .where('workspace_id', '=', command.context.workspaceId)
-          .where('deleted_at', 'is', null)
-          .where('planned_on', '=', command.nextPlannedDate)
-          .where(
-            sql<string>`coalesce(
-              nullif(metadata #>> '{taskRecurrence,seriesId}', ''),
-              nullif(metadata #>> '{taskRoutine,seriesId}', '')
-            )`,
-            '=',
-            command.recurrenceSeriesId,
-          )
-          .executeTakeFirst()
-
-        if (!existingNextTask) {
-          const project = await resolveTaskProjectInExecutor(
-            trx,
-            command.context,
-            sphereProjectId,
-          )
-          const assignee = await resolveTaskAssigneeInExecutor(
-            trx,
-            command.context,
-            normalizedInput.assigneeUserId,
-          )
-          const metadata = buildTaskMetadata(
-            project ? '' : normalizedInput.project,
-            normalizedInput,
-          )
-          const insertedTask = await trx
-            .insertInto('app.tasks')
-            .values({
-              assignee_user_id: assignee?.id ?? null,
-              created_by: command.context.actorUserId,
-              deleted_at: null,
-              description: normalizedInput.note,
-              due_at: null,
-              due_on: normalizedInput.dueDate,
-              id: nextTaskId,
-              local_date: timeFields.localDate,
-              local_time: timeFields.localTime,
-              metadata,
-              planned_on: normalizedSchedule.plannedDate,
-              priority: 2,
-              project_id: project?.id ?? null,
-              resource: normalizedInput.resource,
-              sphere_id: project?.id ?? null,
-              sort_key: '',
-              starts_at_utc: timeFields.startsAtUtc,
-              status: 'todo',
-              time_kind: timeFields.timeKind,
-              time_zone: timeFields.timeZone,
-              time_zone_inferred: timeFields.timeZoneInferred,
-              recurrence_rule: timeFields.recurrenceRule,
-              recurrence_start_date: timeFields.recurrenceStartDate,
-              recurrence_time_zone: timeFields.recurrenceTimeZone,
-              title: normalizedInput.title,
-              updated_by: command.context.actorUserId,
-              workspace_id: command.context.workspaceId,
-            })
-            .onConflict((conflict) => conflict.column('id').doNothing())
-            .returningAll()
-            .executeTakeFirst()
-
-          if (!insertedTask) {
-            throw new Error('Failed to create recurring task occurrence.')
-          }
-
-          const nextTimeBlock = await insertPrimaryTimeBlock(trx, {
-            actorUserId: command.context.actorUserId,
-            endsAt,
-            startsAt,
-            taskId: insertedTask.id,
-            timeZone: timeFields.timeZone,
-            workspaceId: command.context.workspaceId,
-          })
-          const nextRecord = mapTaskRecord(
-            insertedTask,
-            nextTimeBlock,
-            project?.title ?? null,
-            assignee?.displayName ?? null,
-            command.context.actorDisplayName,
-          )
-
-          await syncTaskReminder(trx, {
-            isActive: true,
-            plannedDate: nextRecord.plannedDate,
-            plannedStartTime: nextRecord.plannedStartTime,
-            remindBeforeStart: nextRecord.remindBeforeStart === true,
-            reminderOffsets: nextRecord.reminderOffsets ?? [],
-            reminderTimeZone: normalizedInput.reminderTimeZone,
-            taskId: insertedTask.id,
-            userId: insertedTask.created_by ?? command.context.actorUserId,
-            workspaceId: command.context.workspaceId,
-          })
-          await writeTaskMutationArtifacts(trx, {
-            actorUserId: command.context.actorUserId,
-            eventType: 'task.created',
-            payload: { origin: 'recurrence', task: nextRecord },
-            taskId: insertedTask.id,
-            workspaceId: command.context.workspaceId,
-          })
-        }
-
         return completedRecord
       },
-      command.context.actorUserId,
     )
+  }
+
+  private async ensureNextOccurrence(
+    trx: Transaction<DatabaseSchema>,
+    command: CompleteRecurringTaskCommand,
+    source: TaskRow,
+    stageId?: string,
+    replayHistory = false,
+  ) {
+    await sql`
+      select pg_advisory_xact_lock(
+        hashtextextended(
+          ${`${command.context.workspaceId}:${command.recurrenceSeriesId}:${command.nextPlannedDate}`},
+          0
+        )
+      )
+    `.execute(trx)
+
+    // The date may change on another device. Keep the predecessor link across
+    // edits and retain the original date check for existing series.
+    const existingNextTask = await trx
+      .selectFrom('app.tasks')
+      .select('id')
+      .where('workspace_id', '=', command.context.workspaceId)
+      .where('deleted_at', 'is', null)
+      .where((eb) =>
+        eb.or([
+          // Before taskOccurrence, completion and generation were logged in
+          // the same transaction. now() is stable for that transaction, even
+          // if the successor was subsequently moved to another day.
+          sql<boolean>`metadata->'taskOccurrence' is null and id in (
+            select created.task_id
+            from app.task_events finished
+            join app.task_events created
+              on created.workspace_id = finished.workspace_id
+             and created.occurred_at = finished.occurred_at
+             and created.actor_user_id is not distinct from finished.actor_user_id
+             and created.id > finished.id
+            where finished.workspace_id = ${command.context.workspaceId}
+              and finished.task_id = ${command.taskId}
+              and finished.event_type = 'task.status_changed'
+              and finished.payload->>'status' = 'done'
+              and created.event_type = 'task.created'
+              and created.payload->>'origin' = 'recurrence'
+              and coalesce(created.payload #>> '{task,recurrence,seriesId}',
+                           created.payload #>> '{task,routine,seriesId}') = ${command.recurrenceSeriesId}
+          )`,
+          eb.and([
+            eb(
+              sql<string>`metadata #>> '{taskOccurrence,sourceId}'`,
+              '=',
+              command.taskId,
+            ),
+            eb(
+              sql<string>`metadata #>> '{taskOccurrence,seriesId}'`,
+              '=',
+              command.recurrenceSeriesId,
+            ),
+          ]),
+          eb.and([
+            eb('planned_on', '=', command.nextPlannedDate),
+            eb(
+              sql<string>`coalesce(nullif(metadata #>> '{taskRecurrence,seriesId}', ''), nullif(metadata #>> '{taskRoutine,seriesId}', ''))`,
+              '=',
+              command.recurrenceSeriesId,
+            ),
+          ]),
+        ]),
+      )
+      .executeTakeFirst()
+    if (existingNextTask) return
+    const normalizedInput = normalizeTaskInput(command.nextTaskInput)
+    const normalizedSchedule = normalizeTaskSchedule(command.nextTaskInput)
+    const sphereProjectId =
+      normalizedInput.projectId ?? normalizedInput.sphereId
+    const nextTaskId = normalizedInput.id ?? generateUuidV7()
+    const timeFields = buildTaskTimeFields({
+      plannerTimeZone:
+        normalizedInput.reminderTimeZone ?? command.context.clientTimeZone,
+      recurrence: normalizedInput.recurrence,
+      schedule: normalizedSchedule,
+    })
+    const startsAt =
+      normalizedSchedule.plannedDate && normalizedSchedule.plannedStartTime
+        ? buildTimestampFromDateAndTime(
+            normalizedSchedule.plannedDate,
+            normalizedSchedule.plannedStartTime,
+            timeFields.timeZone ?? undefined,
+          )
+        : null
+    const endsAt =
+      normalizedSchedule.plannedDate && normalizedSchedule.plannedStartTime
+        ? buildTimestampFromDateAndTime(
+            normalizedSchedule.plannedDate,
+            normalizedSchedule.plannedEndTime ??
+              buildDefaultEndTime(normalizedSchedule.plannedStartTime),
+            timeFields.timeZone ?? undefined,
+          )
+        : null
+
+    const project = await resolveTaskProjectInExecutor(
+      trx,
+      command.context,
+      sphereProjectId,
+    )
+    const assignee = await resolveTaskAssigneeInExecutor(
+      trx,
+      command.context,
+      normalizedInput.assigneeUserId,
+    )
+    const parent = source.parent_task_id
+      ? await this.findSuccessor(
+          trx,
+          source.parent_task_id,
+          command,
+          replayHistory,
+        )
+      : undefined
+    const metadata = buildTaskMetadata(
+      project ? '' : normalizedInput.project,
+      normalizedInput,
+    )
+    if (parent) {
+      metadata.taskLinkedTask = {
+        id: parent.id,
+        workspaceId: parent.workspace_id,
+      }
+      if (source.metadata.taskSourceWorkspace)
+        metadata.taskSourceWorkspace = source.metadata.taskSourceWorkspace
+    }
+    metadata.taskOccurrence = {
+      sourceId: command.taskId,
+      seriesId: command.recurrenceSeriesId,
+      period: command.nextPlannedDate,
+      ...(stageId ? { stageId } : {}),
+    }
+    const insertedTask = await trx
+      .insertInto('app.tasks')
+      .values({
+        assignee_user_id: assignee?.id ?? null,
+        created_by: command.context.actorUserId,
+        deleted_at: null,
+        description: normalizedInput.note,
+        due_at: null,
+        due_on: normalizedInput.dueDate,
+        id: nextTaskId,
+        parent_task_id: parent?.id ?? null,
+        local_date: timeFields.localDate,
+        local_time: timeFields.localTime,
+        metadata,
+        planned_on: normalizedSchedule.plannedDate,
+        priority: 2,
+        project_id: project?.id ?? null,
+        resource: normalizedInput.resource,
+        sphere_id: project?.id ?? null,
+        sort_key: '',
+        starts_at_utc: timeFields.startsAtUtc,
+        status: 'todo',
+        time_kind: timeFields.timeKind,
+        time_zone: timeFields.timeZone,
+        time_zone_inferred: timeFields.timeZoneInferred,
+        recurrence_rule: timeFields.recurrenceRule,
+        recurrence_start_date: timeFields.recurrenceStartDate,
+        recurrence_time_zone: timeFields.recurrenceTimeZone,
+        title: normalizedInput.title,
+        updated_by: command.context.actorUserId,
+        workspace_id: command.context.workspaceId,
+      })
+      .onConflict((conflict) => conflict.column('id').doNothing())
+      .returningAll()
+      .executeTakeFirst()
+
+    if (!insertedTask) {
+      throw new Error('Failed to create recurring task occurrence.')
+    }
+
+    const nextTimeBlock = await insertPrimaryTimeBlock(trx, {
+      actorUserId: command.context.actorUserId,
+      endsAt,
+      startsAt,
+      taskId: insertedTask.id,
+      timeZone: timeFields.timeZone,
+      workspaceId: command.context.workspaceId,
+    })
+    const nextRecord = mapTaskRecord(
+      insertedTask,
+      nextTimeBlock,
+      project?.title ?? null,
+      assignee?.displayName ?? null,
+      command.context.actorDisplayName,
+    )
+
+    await syncTaskReminder(trx, {
+      isActive: true,
+      plannedDate: nextRecord.plannedDate,
+      plannedStartTime: nextRecord.plannedStartTime,
+      remindBeforeStart: nextRecord.remindBeforeStart === true,
+      reminderOffsets: nextRecord.reminderOffsets ?? [],
+      reminderTimeZone: normalizedInput.reminderTimeZone,
+      taskId: insertedTask.id,
+      userId: insertedTask.created_by ?? command.context.actorUserId,
+      workspaceId: command.context.workspaceId,
+    })
+    await writeTaskMutationArtifacts(trx, {
+      actorUserId: command.context.actorUserId,
+      eventType: 'task.created',
+      payload: { origin: 'recurrence', task: nextRecord },
+      taskId: insertedTask.id,
+      workspaceId: command.context.workspaceId,
+    })
+    return parent
+      ? { id: insertedTask.id, version: Number(insertedTask.version) }
+      : undefined
   }
 
   async createNextStage(
     command: CreateTaskNextStageCommand,
   ): Promise<TaskNextStageResult> {
-    const now = new Date().toISOString()
+    const now = toIsoUtc(getCurrentInstantMs())
     const nextTaskId = command.input.nextTaskId ?? generateUuidV7()
 
-    return withWriteTransaction(
+    return withTaskWriteTransaction(
       this.db,
-      command.context.auth,
+      command,
+      'all-copies',
       async (trx) => {
         const sourceTaskRow = await trx
           .selectFrom('app.tasks')
@@ -778,10 +1115,31 @@ export class PostgresTaskRepository implements TaskRepository {
             .executeTakeFirst()
         }
 
+        // Разные исходные задачи могут одновременно продолжить одну цепочку.
+        // Сначала блокируем цепочку, затем читаем уже выданные номера.
+        let lastIndex = currentStageIndex
+        if (sourceTaskRow.chain_id) {
+          await trx
+            .selectFrom('app.task_chains')
+            .select('id')
+            .where('id', '=', chainId)
+            .where('workspace_id', '=', command.context.workspaceId)
+            .forUpdate()
+            .executeTakeFirstOrThrow()
+          const last = await trx
+            .selectFrom('app.tasks')
+            .select(({ fn }) => fn.max('stage_index').as('last'))
+            .where('chain_id', '=', chainId)
+            .where('workspace_id', '=', command.context.workspaceId)
+            .where('deleted_at', 'is', null)
+            .executeTakeFirstOrThrow()
+          lastIndex = Math.max(lastIndex, Number(last.last ?? 0))
+        }
+
         const currentUpdate = command.input.completeCurrent
           ? {
               chain_id: chainId,
-              completed_at: now,
+              completed_at: command.completedAt ?? now,
               completion_type: 'advanced' as const,
               previous_task_id: sourceTaskRow.previous_task_id,
               stage_index: currentStageIndex,
@@ -841,14 +1199,14 @@ export class PostgresTaskRepository implements TaskRepository {
           {
             icon: sourceRecord.icon,
             importance: sourceRecord.importance,
-            linkedTask: sourceRecord.linkedTask ?? null,
+            linkedTask: null,
             necessity: sourceRecord.necessity,
             recurrence: null,
             remindBeforeStart: undefined,
             reminderOffsets: undefined,
             requiresConfirmation: sourceRecord.requiresConfirmation,
             routine: null,
-            sourceWorkspace: sourceRecord.sourceWorkspace ?? null,
+            sourceWorkspace: null,
             urgency: sourceRecord.urgency,
           },
         )
@@ -882,7 +1240,7 @@ export class PostgresTaskRepository implements TaskRepository {
             sphere_id: sourceTaskRow.sphere_id,
             sort_key: '',
             starts_at_utc: null,
-            stage_index: currentStageIndex + 1,
+            stage_index: lastIndex + 1,
             stage_type: command.input.stageType ?? 'task',
             status: 'todo',
             time_kind: 'date_only',
@@ -892,11 +1250,12 @@ export class PostgresTaskRepository implements TaskRepository {
             updated_by: command.context.actorUserId,
             workspace_id: command.context.workspaceId,
           })
+          .onConflict((conflict) => conflict.column('id').doNothing())
           .returningAll()
           .executeTakeFirst()
 
         if (!insertedNextTask) {
-          throw new Error('Failed to create next task stage.')
+          throw new TaskIdConflictError()
         }
 
         const currentTask = mapTaskRecord(
@@ -932,6 +1291,13 @@ export class PostgresTaskRepository implements TaskRepository {
             : 'task.updated',
           payload: {
             chainId,
+            ...(command.input.completeCurrent
+              ? {
+                  linkedStageId: nextTask.id,
+                  completedAt: command.completedAt ?? now,
+                  completionZone: command.context.clientTimeZone ?? null,
+                }
+              : {}),
             completionType: currentTask.completionType,
             stageIndex: currentTask.stageIndex,
             status: currentTask.status,
@@ -951,6 +1317,22 @@ export class PostgresTaskRepository implements TaskRepository {
           workspaceId: command.context.workspaceId,
         })
 
+        if (
+          command.input.completeCurrent &&
+          isActiveTaskStatus(sourceRecord.status)
+        ) {
+          await this.propagateLinkedTaskStatus(
+            trx,
+            {
+              context: command.recurrence?.context ?? command.context,
+              taskId: command.taskId,
+              status: 'done',
+              completedAt: command.completedAt ?? now,
+            },
+            updatedCurrentTask,
+            { recurrence: command.recurrence, stageId: nextTask.id },
+          )
+        }
         return {
           currentTask,
           nextTask,
@@ -968,7 +1350,6 @@ export class PostgresTaskRepository implements TaskRepository {
           },
         }
       },
-      command.context.actorUserId,
     )
   }
 
@@ -1001,9 +1382,10 @@ export class PostgresTaskRepository implements TaskRepository {
   }
 
   async closeChain(command: CloseTaskChainCommand): Promise<StoredTaskRecord> {
-    return withWriteTransaction(
+    return withTaskWriteTransaction(
       this.db,
-      command.context.auth,
+      command,
+      'recurring-copies',
       async (trx) => {
         const taskRow = await trx
           .selectFrom('app.tasks')
@@ -1068,14 +1450,13 @@ export class PostgresTaskRepository implements TaskRepository {
           authorDisplayName,
         )
       },
-      command.context.actorUserId,
     )
   }
 
   async moveToPersonal(
     command: MoveTaskToPersonalCommand,
   ): Promise<StoredTaskRecord> {
-    const deletedAt = new Date().toISOString()
+    const deletedAt = toIsoUtc(getCurrentInstantMs())
 
     return withWriteTransaction(
       this.db,
@@ -1131,11 +1512,12 @@ export class PostgresTaskRepository implements TaskRepository {
   async undoCreateNextStage(
     command: UndoTaskNextStageCommand,
   ): Promise<UndoTaskNextStageResult> {
-    const now = new Date().toISOString()
+    const now = toIsoUtc(getCurrentInstantMs())
 
-    return withWriteTransaction(
+    return withTaskWriteTransaction(
       this.db,
-      command.context.auth,
+      command,
+      'all-copies',
       async (trx) => {
         const currentTaskRow = await trx
           .selectFrom('app.tasks')
@@ -1230,6 +1612,22 @@ export class PostgresTaskRepository implements TaskRepository {
           )
         }
 
+        const { changed: restoredIds } = await this.propagateLinkedTaskStatus(
+          trx,
+          {
+            context: command.context,
+            taskId: command.taskId,
+            status: restoredTask.status,
+          },
+          restoredTask,
+          { undoStageId: command.input.createdTaskId },
+        )
+        await this.removeStageOccurrences(
+          trx,
+          restoredIds,
+          command.input.createdTaskId,
+          command.context.actorUserId,
+        )
         if (!command.input.previousChainId && currentTaskRow.chain_id) {
           await trx
             .updateTable('app.task_chains')
@@ -1296,6 +1694,7 @@ export class PostgresTaskRepository implements TaskRepository {
           eventType: 'task.updated',
           payload: {
             chainId: record.chainId,
+            undoStageId: command.input.createdTaskId,
             status: record.status,
             version: record.version,
           },
@@ -1318,16 +1717,16 @@ export class PostgresTaskRepository implements TaskRepository {
           removedTaskId: command.input.createdTaskId,
         }
       },
-      command.context.actorUserId,
     )
   }
 
   async detachFromChain(
     command: DetachTaskChainCommand,
   ): Promise<StoredTaskRecord> {
-    return withWriteTransaction(
+    return withTaskWriteTransaction(
       this.db,
-      command.context.auth,
+      command,
+      'recurring-copies',
       async (trx) => {
         let updateQuery = trx
           .updateTable('app.tasks')
@@ -1415,7 +1814,55 @@ export class PostgresTaskRepository implements TaskRepository {
 
         return record
       },
-      command.context.actorUserId,
+    )
+  }
+
+  async updateChecklist({
+    context,
+    task,
+    checklist,
+    updateReceipt,
+  }: UpdateChecklistCommand): Promise<StoredTaskRecord> {
+    return withTaskWriteTransaction(
+      this.db,
+      { context, taskId: task.id },
+      'recurring-copies',
+      async (executor) => {
+        const result = await sql<Pick<TaskRow, 'updated_at' | 'version'>>`
+        with changed as (
+          update app.tasks
+          set metadata = jsonb_set(${withTaskUpdateReceipt(updateReceipt)}, '{taskChecklist}', ${JSON.stringify(checklist)}::jsonb),
+              updated_by = ${context.actorUserId}
+          where id = ${task.id} and workspace_id = ${context.workspaceId}
+            and deleted_at is null and version = ${task.version}
+          returning id, workspace_id, version, updated_at
+        ), event_insert as (
+          insert into app.task_events (actor_user_id, event_type, payload, task_id, workspace_id)
+          select ${context.actorUserId}, 'task.updated', jsonb_build_object('version', version),
+            id, workspace_id from changed
+        )
+        select version, updated_at from changed
+      `.execute(executor)
+        const row = result.rows[0]
+        if (!row) {
+          const current = await loadCurrentTask(executor, {
+            context,
+            taskId: task.id,
+          })
+          if (!current) throw new TaskNotFoundError(task.id)
+          throw new TaskVersionConflictError(
+            task.id,
+            task.version,
+            Number(current.version),
+          )
+        }
+        return {
+          ...task,
+          checklist,
+          version: Number(row.version),
+          updatedAt: serializeTimestamp(row.updated_at),
+        }
+      },
     )
   }
 
@@ -1441,7 +1888,9 @@ export class PostgresTaskRepository implements TaskRepository {
       project ? '' : normalizedInput.project,
       normalizedInput,
     )
-    const deletedAt = new Date().toISOString()
+    if (command.updateReceipt)
+      metadata.taskUpdateReceipt = command.updateReceipt
+    const deletedAt = toIsoUtc(getCurrentInstantMs())
     const timeFields = buildTaskTimeFields({
       plannerTimeZone:
         normalizedInput.reminderTimeZone ?? command.context.clientTimeZone,
@@ -1481,9 +1930,10 @@ export class PostgresTaskRepository implements TaskRepository {
       })
     }
 
-    return withWriteTransaction(
+    return withTaskWriteTransaction(
       this.db,
-      command.context.auth,
+      command,
+      'recurring-copies',
       async (trx) => {
         let updateQuery = trx
           .updateTable('app.tasks')
@@ -1493,7 +1943,11 @@ export class PostgresTaskRepository implements TaskRepository {
             due_on: normalizedInput.dueDate,
             local_date: timeFields.localDate,
             local_time: timeFields.localTime,
-            metadata,
+            metadata: sql`cast(${JSON.stringify(metadata)} as jsonb) ||
+              jsonb_strip_nulls(jsonb_build_object('taskOccurrence',metadata->'taskOccurrence','taskLinkedTask',metadata->'taskLinkedTask','taskSourceWorkspace',metadata->'taskSourceWorkspace')) ||
+              case when ${command.input.checklist === undefined} then
+                jsonb_strip_nulls(jsonb_build_object('taskChecklist',metadata->'taskChecklist'))
+              else '{}'::jsonb end`,
             planned_on: normalizedSchedule.plannedDate,
             project_id: project?.id ?? null,
             recurrence_rule: timeFields.recurrenceRule,
@@ -1606,7 +2060,6 @@ export class PostgresTaskRepository implements TaskRepository {
 
         return record
       },
-      command.context.actorUserId,
     )
   }
 
@@ -1614,15 +2067,23 @@ export class PostgresTaskRepository implements TaskRepository {
     command: UpdateTaskStatusCommand,
   ): Promise<StoredTaskRecord> {
     const completedAt =
-      command.status === 'done' ? new Date().toISOString() : null
+      command.status === 'done'
+        ? (command.completedAt ?? toIsoUtc(getCurrentInstantMs()))
+        : null
 
-    if (shouldUsePoolerWriteFallback(command.context.auth)) {
+    // Even a non-recurring source may close a linked series. Use the same
+    // transaction as completeRecurring so its successor is created atomically.
+    if (
+      command.status !== 'done' &&
+      shouldUsePoolerWriteFallback(command.context.auth)
+    ) {
       return this.poolerWriteFallback.updateStatus(command, completedAt)
     }
 
-    return withWriteTransaction(
+    return withTaskWriteTransaction(
       this.db,
-      command.context.auth,
+      command,
+      'all-copies',
       async (trx) => {
         let updateQuery = trx
           .updateTable('app.tasks')
@@ -1630,6 +2091,7 @@ export class PostgresTaskRepository implements TaskRepository {
             completion_type: command.status === 'done' ? 'completed' : null,
             completed_at: completedAt,
             status: command.status,
+            metadata: withTaskUpdateReceipt(command.updateReceipt),
             updated_by: command.context.actorUserId,
           })
           .where('id', '=', command.taskId)
@@ -1708,18 +2170,23 @@ export class PostgresTaskRepository implements TaskRepository {
           actorUserId: command.context.actorUserId,
           eventType: 'task.status_changed',
           payload: {
+            completedAt,
             previousStatus: command.previousStatus ?? null,
+            completionZone: command.context.clientTimeZone ?? null,
             status: record.status,
             version: record.version,
           },
           taskId: command.taskId,
           workspaceId: command.context.workspaceId,
         })
-        await this.propagateLinkedTaskStatus(trx, command, updatedTask)
+        await this.propagateLinkedTaskStatus(
+          trx,
+          { ...command, completedAt: completedAt ?? undefined },
+          updatedTask,
+        )
 
         return record
       },
-      command.context.actorUserId,
     )
   }
 
@@ -1727,7 +2194,7 @@ export class PostgresTaskRepository implements TaskRepository {
     command: UpdateTaskScheduleCommand,
   ): Promise<StoredTaskRecord> {
     const normalizedSchedule = normalizeTaskSchedule(command.schedule)
-    const deletedAt = new Date().toISOString()
+    const deletedAt = toIsoUtc(getCurrentInstantMs())
     const timeFields = buildTaskTimeFields({
       plannerTimeZone: command.context.clientTimeZone,
       schedule: normalizedSchedule,
@@ -1760,16 +2227,20 @@ export class PostgresTaskRepository implements TaskRepository {
       })
     }
 
-    return withWriteTransaction(
+    return withTaskWriteTransaction(
       this.db,
-      command.context.auth,
+      command,
+      'recurring-copies',
       async (trx) => {
         let updateQuery = trx
           .updateTable('app.tasks')
           .set({
             local_date: timeFields.localDate,
             local_time: timeFields.localTime,
-            metadata: buildScheduleUpdateMetadataValue(normalizedSchedule),
+            metadata: buildScheduleUpdateMetadataValue(
+              normalizedSchedule,
+              command.updateReceipt,
+            ),
             planned_on: normalizedSchedule.plannedDate,
             recurrence_start_date: timeFields.recurrenceStartDate,
             recurrence_time_zone: timeFields.recurrenceTimeZone,
@@ -1879,20 +2350,20 @@ export class PostgresTaskRepository implements TaskRepository {
 
         return record
       },
-      command.context.actorUserId,
     )
   }
 
   async remove(command: DeleteTaskCommand): Promise<void> {
-    const deletedAt = new Date().toISOString()
+    const deletedAt = toIsoUtc(getCurrentInstantMs())
 
     if (shouldUsePoolerWriteFallback(command.context.auth)) {
       return this.poolerWriteFallback.remove(command, deletedAt)
     }
 
-    await withWriteTransaction(
+    await withTaskWriteTransaction(
       this.db,
-      command.context.auth,
+      command,
+      'recurring-copies',
       async (trx) => {
         let updateQuery = trx
           .updateTable('app.tasks')
@@ -1970,7 +2441,6 @@ export class PostgresTaskRepository implements TaskRepository {
           })
           .executeTakeFirst()
       },
-      command.context.actorUserId,
     )
   }
 
@@ -2042,6 +2512,7 @@ export class PostgresTaskRepository implements TaskRepository {
           )
         : null
     const metadata = buildTaskMetadata('', {
+      checklist: sourceTask.checklist,
       icon: sourceTask.icon,
       importance: sourceTask.importance,
       linkedTask: options.isLinkedCopy
@@ -2181,41 +2652,240 @@ export class PostgresTaskRepository implements TaskRepository {
     return updatedTask
   }
 
+  private async removeStageOccurrences(
+    trx: Transaction<DatabaseSchema>,
+    restoredIds: string[],
+    stageId: string,
+    actorUserId: string,
+  ) {
+    if (!restoredIds.length) return
+    const now = toIsoUtc(getCurrentInstantMs())
+    // Only successors created by this stage whose predecessors were restored.
+    const candidates = await trx
+      .selectFrom('app.tasks')
+      .select(['id', 'parent_task_id'])
+      .where('deleted_at', 'is', null)
+      .where('version', '=', 1)
+      .where(
+        sql<string>`metadata #>> '{taskOccurrence,sourceId}'`,
+        'in',
+        restoredIds,
+      )
+      .where(sql<string>`metadata #>> '{taskOccurrence,stageId}'`, '=', stageId)
+      .orderBy('id')
+      .forUpdate()
+      .execute()
+    // Remove visible untouched copies first. Their source was just restored,
+    // so its stage marker has already been cleared. The shared occurrence
+    // must only be vetoed by copies that will actually survive this undo.
+    const removedOccurrences: TaskRow[] = []
+    for (const linked of [true, false]) {
+      const removable = candidates
+        .filter((row) => Boolean(row.parent_task_id) === linked)
+        .map((row) => row.id)
+      if (!removable.length) continue
+      const removed = await trx
+        .updateTable('app.tasks')
+        .set({ deleted_at: now, updated_by: actorUserId })
+        .where('id', 'in', removable)
+        .where(
+          sql<boolean>`not app.stage_has_retained_copy(tasks.id, ${stageId}::uuid)`,
+        )
+        .where(
+          sql<boolean>`not exists (
+            select 1 from app.tasks dependent
+            where dependent.parent_task_id=tasks.id and dependent.deleted_at is null
+          )`,
+        )
+        .returningAll()
+        .execute()
+      removedOccurrences.push(...removed)
+    }
+    for (const removedOccurrence of removedOccurrences) {
+      await syncTaskReminder(trx, {
+        isActive: false,
+        plannedDate: null,
+        plannedStartTime: null,
+        remindBeforeStart: false,
+        reminderOffsets: [],
+        reminderTimeZone: undefined,
+        taskId: removedOccurrence.id,
+        userId: removedOccurrence.created_by ?? actorUserId,
+        workspaceId: removedOccurrence.workspace_id,
+      })
+      await writeTaskMutationArtifacts(trx, {
+        actorUserId: actorUserId,
+        eventType: 'task.deleted',
+        taskId: removedOccurrence.id,
+        payload: {
+          deletedAt: now,
+          version: Number(removedOccurrence.version),
+        },
+        workspaceId: removedOccurrence.workspace_id,
+      })
+    }
+  }
+
+  private findSuccessor(
+    trx: Transaction<DatabaseSchema>,
+    sourceId: string,
+    match?: CompleteRecurringTaskCommand,
+    replayHistory = false,
+  ) {
+    // The occurrence's original date survives a reschedule. Matching only by
+    // predecessor incorrectly pairs different months after a skipped period.
+    return (
+      trx
+        .selectFrom('app.tasks')
+        .select([
+          'id',
+          'workspace_id',
+          sql<string>`metadata #>> '{taskOccurrence,period}'`.as('period'),
+          sql<string>`metadata #>> '{taskOccurrence,seriesId}'`.as('series'),
+        ])
+        .where(
+          sql<boolean>`metadata #>> '{taskOccurrence,period}' is not null
+        and metadata #>> '{taskOccurrence,seriesId}' =
+          coalesce(metadata #>> '{taskRecurrence,seriesId}',metadata #>> '{taskRoutine,seriesId}')`,
+        )
+        .$if(!!match, (q) =>
+          q.where(sql<boolean>`metadata #>> '{taskOccurrence,period}' = ${match!.nextPlannedDate}
+        and metadata #>> '{taskOccurrence,seriesId}' = ${match!.recurrenceSeriesId}`),
+        )
+        // Replay the original completed period before a replacement of the
+        // same date. The original can be the only path to a later month.
+        // Normal writes must always link to a live occurrence.
+        .$if(!replayHistory, (q) => q.where('deleted_at', 'is', null))
+        .$if(replayHistory, (q) =>
+          q
+            .where(
+              sql<boolean>`tasks.deleted_at is null or exists (
+        select 1 from app.task_events e where e.task_id=tasks.id
+          and e.workspace_id=tasks.workspace_id and e.event_type='task.status_changed'
+      )`,
+            )
+            .orderBy(
+              sql`case when tasks.deleted_at is not null and exists (
+                select 1 from app.task_events e where e.task_id = tasks.id
+                and e.workspace_id=tasks.workspace_id and e.event_type='task.status_changed'
+                and e.payload->>'status'='done'
+              ) then 0 when tasks.deleted_at is null then 1 else 2 end`,
+            )
+            .orderBy('deleted_at', 'asc'),
+        )
+        .where(
+          sql<string>`metadata #>> '{taskOccurrence,sourceId}'`,
+          '=',
+          sourceId,
+        )
+        .executeTakeFirst()
+    )
+  }
+
   private async propagateLinkedTaskStatus(
     trx: Transaction<DatabaseSchema>,
     command: UpdateTaskStatusCommand,
     updatedTask: TaskRow,
-  ): Promise<void> {
+    { recurrence, stageId, undoStageId }: LinkedStatusOptions = {},
+    onlyCopy?: CopyVersion,
+  ) {
+    let successor: CopyVersion | undefined
+    const changed: string[] = onlyCopy ? [] : [updatedTask.id]
     const rootTaskId = updatedTask.parent_task_id ?? updatedTask.id
     const relatedTasks = await trx
       .selectFrom('app.tasks')
       .selectAll()
       .where('deleted_at', 'is', null)
       .where('id', '!=', updatedTask.id)
+      // A member's pending event range already includes this owner's later
+      // transitions. Updating that copy here would invalidate its saved version.
+      .$if(!onlyCopy, (q) =>
+        q.where(sql<boolean>`not exists (
+        select 1 from app.pending_task_copy_sync pending
+        where pending.copy_id = tasks.id and pending.copy_version = tasks.version
+          and pending.owner_id = ${command.context.actorUserId}::uuid
+      )`),
+      )
+      .$if(!!onlyCopy, (q) =>
+        q
+          .where('id', '=', onlyCopy!.id)
+          .where('workspace_id', '=', command.context.workspaceId)
+          .where('version', '=', onlyCopy!.version),
+      )
       .where((expressionBuilder) =>
         expressionBuilder.or([
           expressionBuilder('id', '=', rootTaskId),
           expressionBuilder('parent_task_id', '=', rootTaskId),
         ]),
       )
+      .orderBy('id')
+      .forUpdate()
       .execute()
 
+    // A concurrent shared write can land between the service read and the
+    // transaction. The parent is locked now. Refuse the stale copy atomically.
+    if (!onlyCopy && updatedTask.parent_task_id) {
+      const pending = await sql`
+        select 1 from app.pending_task_copy_sync
+        where copy_id=${updatedTask.id}::uuid and owner_id=${command.context.actorUserId}::uuid
+      `.execute(trx)
+      if (pending.rows.length)
+        throw new HttpError(
+          409,
+          'task_version_conflict',
+          'Общая задача изменилась. Обновите данные.',
+        )
+    }
+    // Create the shared occurrence before any personal occurrences so they
+    // can reference it on insert, without incrementing their initial version.
+    if (recurrence && !updatedTask.parent_task_id)
+      await this.ensureNextOccurrence(trx, recurrence, updatedTask, stageId)
+    relatedTasks.sort(
+      (a, b) => Number(b.id === rootTaskId) - Number(a.id === rootTaskId),
+    )
     for (const relatedTask of relatedTasks) {
-      if (relatedTask.status === command.status) {
-        continue
+      let status = command.status
+      if (undoStageId) {
+        const marker = relatedTask.metadata.taskStageCompletion
+        if (
+          !marker ||
+          typeof marker !== 'object' ||
+          Array.isArray(marker) ||
+          !('stageId' in marker) ||
+          !('version' in marker) ||
+          !('previous' in marker) ||
+          marker.stageId !== undoStageId ||
+          marker.version !== Number(relatedTask.version)
+        )
+          continue
+        status = taskStatusSchema.parse(marker.previous)
       }
-
-      const completedAt =
-        command.status === 'done' ? new Date().toISOString() : null
+      if (
+        relatedTask.status === status ||
+        (status === 'done' &&
+          (!isActiveTaskStatus(relatedTask.status) ||
+            (relatedTask.metadata.taskRequiresConfirmation === true &&
+              relatedTask.created_by !== command.context.actorUserId)))
+      )
+        continue
+      const completedAt = status === 'done' ? command.completedAt : null
       const nextRelatedTask = await trx
         .updateTable('app.tasks')
         .set({
-          completion_type: command.status === 'done' ? 'completed' : null,
+          completion_type: status === 'done' ? 'completed' : null,
           completed_at: completedAt,
-          status: command.status,
+          status,
+          metadata: stageId
+            ? sql`metadata || ${JSON.stringify({ taskStageCompletion: { stageId, previous: relatedTask.status, version: Number(relatedTask.version) + 1 } })}::jsonb`
+            : sql`metadata - 'taskStageCompletion'`,
           updated_by: command.context.actorUserId,
         })
         .where('id', '=', relatedTask.id)
+        .$if(status === 'done', (query) =>
+          query.where(
+            sql<boolean>`not jsonb_path_exists(metadata, '$.taskChecklist[*].items[*] ? (@.checked == false)')`,
+          ),
+        )
         .where('workspace_id', '=', relatedTask.workspace_id)
         .where('deleted_at', 'is', null)
         .returningAll()
@@ -2225,6 +2895,7 @@ export class PostgresTaskRepository implements TaskRepository {
         continue
       }
 
+      changed.push(nextRelatedTask.id)
       const timeBlock = await loadPrimaryTimeBlock(
         trx,
         nextRelatedTask.workspace_id,
@@ -2249,10 +2920,76 @@ export class PostgresTaskRepository implements TaskRepository {
         payload: {
           status: record.status,
           version: record.version,
+          completedAt,
+          completionZone: command.context.clientTimeZone ?? null,
+          ...(stageId ? { linkedStageId: stageId } : {}),
+          ...(undoStageId ? { undoStageId } : {}),
         },
         taskId: record.id,
         workspaceId: record.workspaceId,
       })
+      if (completedAt && isActiveTaskStatus(relatedTask.status)) {
+        const occurrence = buildLinkedOccurrence(
+          command.context,
+          record,
+          completedAt,
+        )
+        if (occurrence)
+          successor = await this.ensureNextOccurrence(
+            trx,
+            occurrence,
+            relatedTask,
+            stageId,
+            !!onlyCopy,
+          )
+      }
     }
+    if (recurrence && updatedTask.parent_task_id)
+      await this.ensureNextOccurrence(trx, recurrence, updatedTask, stageId)
+    // A copy may have completed first, while the shared list was unfinished.
+    const earlierCopies = relatedTasks.filter(
+      (t) => t.parent_task_id && t.status === 'done',
+    )
+    if (command.status === 'done' && earlierCopies.length) {
+      const parent = await this.findSuccessor(trx, rootTaskId)
+      if (parent)
+        for (const earlier of earlierCopies) {
+          const linked = await trx
+            .updateTable('app.tasks')
+            .set({
+              parent_task_id: parent.id,
+              updated_by: command.context.actorUserId,
+              metadata: sql`metadata || ${JSON.stringify({ taskLinkedTask: { id: parent.id, workspaceId: parent.workspace_id }, taskSourceWorkspace: earlier.metadata.taskSourceWorkspace })}::jsonb`,
+            })
+            .where('workspace_id', '=', earlier.workspace_id)
+            // A detached, completed month is the user's independent history.
+            .where('status', '!=', 'done')
+            .where(
+              sql<boolean>`metadata #>> '{taskOccurrence,period}' = ${parent.period}
+              and metadata #>> '{taskOccurrence,seriesId}' = ${parent.series}
+              and coalesce(metadata #>> '{taskRecurrence,seriesId}',metadata #>> '{taskRoutine,seriesId}') = ${parent.series}`,
+            )
+            .where('parent_task_id', 'is', null)
+            .where('deleted_at', 'is', null)
+            .where(
+              sql<string>`metadata #>> '{taskOccurrence,sourceId}'`,
+              '=',
+              earlier.id,
+            )
+            .returning(['id', 'version', 'workspace_id'])
+            .executeTakeFirst()
+          if (linked && Number(linked.version) === 2)
+            successor = { id: linked.id, version: Number(linked.version) }
+          if (linked)
+            await writeTaskMutationArtifacts(trx, {
+              actorUserId: command.context.actorUserId,
+              eventType: 'task.updated',
+              taskId: linked.id,
+              workspaceId: linked.workspace_id,
+              payload: { version: Number(linked.version) },
+            })
+        }
+    }
+    return { changed, successor }
   }
 }

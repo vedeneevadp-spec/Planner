@@ -28,13 +28,13 @@ interface MoreSessionStub {
   role: 'owner'
   workspace: {
     id: string
-    kind: 'personal'
+    kind: 'personal' | 'shared'
     name: string
   }
   workspaceId: string
   workspaces: Array<{
     id: string
-    kind: 'personal'
+    kind: 'personal' | 'shared'
     name: string
   }>
 }
@@ -164,6 +164,8 @@ vi.mock('@/features/session', () => ({
 function renderMorePage(
   options: {
     appRole?: AppRole
+    page?: 'more' | 'appearance'
+    workspaceKind?: 'personal' | 'shared'
     auth?: Partial<SessionAuthStub>
     planner?: Partial<PlannerStub>
   } = {},
@@ -180,14 +182,14 @@ function renderMorePage(
     role: 'owner',
     workspace: {
       id: 'personal-workspace',
-      kind: 'personal',
+      kind: options.workspaceKind ?? 'personal',
       name: 'Personal Workspace',
     },
     workspaceId: 'personal-workspace',
     workspaces: [
       {
         id: 'personal-workspace',
-        kind: 'personal',
+        kind: options.workspaceKind ?? 'personal',
         name: 'Personal Workspace',
       },
     ],
@@ -232,7 +234,7 @@ function renderMorePage(
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
         <MemoryRouter>
-          <MorePage />
+          <MorePage section={options.page ?? 'more'} />
         </MemoryRouter>
       </ThemeProvider>
     </QueryClientProvider>,
@@ -301,24 +303,61 @@ describe('MorePage', () => {
   it('keeps seasonal visibility and motion settings separate on this device', () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime('2026-12-21T11:00:00Z')
-    const view = renderMorePage()
-    const button = (name: RegExp) => screen.getByRole('button', { name })
+    const view = renderMorePage({ page: 'appearance' })
+    const appearance = () =>
+      within(screen.getByRole('region', { name: 'Оформление' }))
+    const button = (name: RegExp) => appearance().getByRole('button', { name })
+    expect(appearance().getAllByRole('button', { pressed: true })).toHaveLength(
+      3,
+    )
+    fireEvent.click(appearance().getByRole('radio', { name: 'Тёмная тема' }))
+    expect(
+      appearance().getByRole('radio', { name: 'Тёмная тема' }),
+    ).toBeChecked()
+    fireEvent.click(appearance().getByRole('radio', { name: 'Светлая тема' }))
     fireEvent.click(button(/Анимация кота/))
     expect(button(/Мурчание кота/)).toHaveAttribute('aria-pressed', 'true')
     fireEvent.click(button(/Мурчание кота/))
     fireEvent.click(button(/Новогодний кот/))
     expect(screen.queryByRole('button', { name: /Мурчание кота/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Анимация кота/ })).toBeNull()
+    expect(
+      appearance().getByRole('radio', { name: 'Светлая тема' }),
+    ).toBeChecked()
     view.unmount()
-    const next = renderMorePage()
+    const next = renderMorePage({ page: 'appearance' })
     expect(button(/Новогодний кот/)).toHaveAttribute('aria-pressed', 'false')
     fireEvent.click(button(/Новогодний кот/))
     expect(button(/Анимация кота/)).toHaveAttribute('aria-pressed', 'false')
     expect(button(/Мурчание кота/)).toHaveAttribute('aria-pressed', 'false')
     next.unmount()
     vi.setSystemTime('2027-01-11T00:00:00Z')
-    renderMorePage()
+    renderMorePage({ page: 'appearance' })
     expect(screen.queryByRole('button', { name: /Новогодний кот/ })).toBeNull()
+    expect(appearance().getAllByRole('radio')).toHaveLength(2)
     window.localStorage.removeItem('chaotika.winter-cat.v1')
+  })
+
+  it('в общем пространстве оставляет тему без личных настроек кота и копий', () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime('2026-12-21T11:00:00Z')
+    const more = renderMorePage({
+      workspaceKind: 'shared',
+      auth: { accessToken: 'access-token' },
+    })
+    expect(screen.getByRole('link', { name: 'Оформление' })).toHaveAttribute(
+      'href',
+      '/more/appearance',
+    )
+    expect(
+      screen.queryByRole('region', { name: 'Резервные копии' }),
+    ).not.toBeInTheDocument()
+    more.unmount()
+    renderMorePage({ page: 'appearance', workspaceKind: 'shared' })
+    expect(screen.getAllByRole('radio')).toHaveLength(2)
+    expect(
+      screen.queryByRole('button', { name: /кот/i }),
+    ).not.toBeInTheDocument()
   })
 
   it('retries auth before planner sync for a deferred session', () => {
@@ -393,8 +432,9 @@ describe('MorePage', () => {
     expect(screen.queryByText(/secret details/)).not.toBeInTheDocument()
   })
 
-  it('shows notification settings after the theme control', () => {
+  it('отделяет оформление от уведомлений, интеграций и резервных копий', () => {
     renderMorePage({
+      auth: { accessToken: 'access-token' },
       planner: {
         readiness: {
           canReadCachedData: true,
@@ -407,6 +447,11 @@ describe('MorePage', () => {
       },
     })
 
+    expect(
+      screen
+        .getAllByRole('heading', { name: /^(Разделы|Настройки)$/ })
+        .map((heading) => heading.textContent),
+    ).toEqual(['Разделы', 'Настройки'])
     const settings = screen.getByRole('region', { name: 'Настройки' })
     const controls = Array.from(settings.querySelectorAll('button, a'))
 
@@ -417,10 +462,37 @@ describe('MorePage', () => {
       within(settings).queryByRole('link', { name: 'Голосовой помощник' }),
     ).not.toBeInTheDocument()
     expect(controls.map((control) => control.textContent?.trim())).toEqual([
-      expect.stringMatching(/тема/i),
       'Уведомления',
       'API и интеграции',
     ])
+    const sections = within(screen.getByRole('region', { name: 'Разделы' }))
+    expect(
+      sections.getByRole('link', { name: 'Обратная связь' }),
+    ).toHaveAttribute('href', '/more/feedback')
+    const links = sections.getAllByRole('link').map((link) => link.textContent)
+    const index = links.indexOf('Оформление')
+    expect(links.slice(index, index + 3)).toEqual([
+      'Оформление',
+      'Обратная связь',
+      'Контакты',
+    ])
+    expect(sections.getByRole('link', { name: 'Оформление' })).toHaveAttribute(
+      'href',
+      '/more/appearance',
+    )
+    expect(screen.queryByRole('radio')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /тема|кот/i }),
+    ).not.toBeInTheDocument()
+    const backups = screen.getByRole('region', { name: 'Резервные копии' })
+    expect(
+      within(backups)
+        .getAllByRole('button')
+        .map((button) => button.textContent),
+    ).toEqual(['Скачать копию', 'Проверить файл'])
+    expect(
+      screen.queryByText('Сохранить старые изменения привычек'),
+    ).not.toBeInTheDocument()
   })
 
   it('shows contacts as a section link', () => {

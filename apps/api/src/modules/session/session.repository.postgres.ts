@@ -22,6 +22,7 @@ import {
   withWriteTransaction,
 } from '../../infrastructure/db/rls.js'
 import type { DatabaseSchema } from '../../infrastructure/db/schema.js'
+import { PostgresFeedbackRepository } from '../feedback/feedback.repository.postgres.js'
 import {
   checkInactivityBeforeDelete,
   inactivityChanged,
@@ -73,7 +74,10 @@ import type {
 export class PostgresSessionRepository
   implements SessionRepository, InactivityRepository
 {
-  constructor(private readonly db: Kysely<DatabaseSchema>) {}
+  readonly feedback: PostgresFeedbackRepository
+  constructor(private readonly db: Kysely<DatabaseSchema>) {
+    this.feedback = new PostgresFeedbackRepository(db)
+  }
 
   async resolve(context: SessionContext): Promise<SessionSnapshot> {
     if (!context.auth) {

@@ -115,7 +115,10 @@ dev seed и запускает API на `http://127.0.0.1:3001` вместе с 
 | `npm run build:analyze`                                 | production-сборка web + `tmp/web-bundle-stats.html`         |
 | `npm run mobile:sync`                                   | production build web + sync в `ios/` и `android/`           |
 | `npm run mobile:release -- --api-url=...`               | подготовить и при флагах собрать native release             |
-| `npm run mobile:release:rustore -- --api-url=...`       | собрать signed APK для RuStore                              |
+| `npm run mobile:release:rustore -- --api-url=...`       | собрать универсальный APK для RuStore                       |
+| `npm run mobile:publish:rustore:dry-run`                | проверить APK, версию, заметки и доступ без загрузки        |
+| `npm run mobile:publish:rustore -- --confirm=...`       | отправить APK на модерацию с автопубликацией                |
+| `npm run mobile:publish:rustore:status`                 | прочитать статусы версий в RuStore                          |
 | `npm run mobile:release:rustore:arm64 -- --api-url=...` | собрать signed arm64-only APK для реального телефона        |
 | `npm run mobile:release:rustore:aab -- --api-url=...`   | собрать signed AAB для RuStore                              |
 | `npm run mobile:assets`                                 | пересобрать нативные icons/splash из `assets/logo.png`      |
@@ -397,12 +400,9 @@ Web-клиент работает через backend HTTP API и не пишет
   регенерации используйте `npm run mobile:assets`
 - для one-command подготовки native release используйте
   `npm run mobile:release -- --api-url=https://chaotika.ru --version=1.0.1 --build=2`
-- для signed APK под RuStore сначала создайте `android/keystore.properties` по
-  образцу `android/keystore.properties.example`, затем запускайте
-  `npm run mobile:release:rustore -- --api-url=https://chaotika.ru --version=1.1.6 --build=14`
-- если RuStore Console принимает AAB для приложения, предпочтительно собирать
-  AAB: он меньше для пользователя, потому что стор генерирует APK под устройство:
-  `npm run mobile:release:rustore:aab -- --api-url=https://chaotika.ru --version=1.1.1 --build=9`
+- [публикация в RuStore](docs/rustore-release.md) использует отдельный
+  универсальный APK, тот же ключ подписи Android и отдельный ключ API.
+  Укажите `rustore` в запросе на релиз и подтвердите отправку после dry-run.
 - для one-command сборки release-артефактов используйте, например,
   `npm run mobile:release -- --api-url=https://chaotika.ru --version=1.0.1 --build=2 --build-artifacts=all --android-format=both`
 - для обновления нативных оболочек после изменений web используйте

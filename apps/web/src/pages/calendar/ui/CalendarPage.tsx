@@ -5,6 +5,7 @@ import { useSearchParams } from 'react-router'
 
 import {
   buildTimelineLayout,
+  resolveTaskCardActionPolicy,
   selectPlannedTasks,
   type Task,
 } from '@/entities/task'
@@ -166,6 +167,7 @@ export function CalendarPage() {
           : {
               plannedDate: null,
               requestId: createTaskRequestId,
+              resumeExisting: true,
             }
         : null,
     [createTaskRequestId, requestedTaskDraft],
@@ -1308,6 +1310,17 @@ export function CalendarPage() {
       typeof document !== 'undefined'
         ? createPortal(
             <CalendarDayScheduleDialog
+              canCheckItem={(task) =>
+                resolveTaskCardActionPolicy({
+                  task,
+                  currentActorUserId: session?.actorUserId,
+                  isSharedWorkspace,
+                  sharedWorkspaceGroupRole: session?.groupRole,
+                  sharedWorkspaceRole: session?.role,
+                  todayKey,
+                  tomorrowKey: addDateDays(todayKey, 1),
+                }).canManageWorkStatus
+              }
               tasks={dayUnscheduledTasks}
               spheres={spheres}
               todayKey={todayKey}

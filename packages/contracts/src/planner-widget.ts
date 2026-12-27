@@ -31,6 +31,7 @@ export const nativePlannerWidgetTaskSourceSchema = z.enum([
 
 export const nativePlannerWidgetTaskSchema = z.object({
   canComplete: z.boolean(),
+  taskVersion: z.number().int().positive().optional(),
   color: z.string().trim().min(1).default('#8EE7C8'),
   dateBucket: nativePlannerWidgetTaskDateBucketSchema,
   icon: z.string().trim().default(''),

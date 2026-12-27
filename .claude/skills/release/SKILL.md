@@ -1,7 +1,7 @@
 ---
 name: release
 description: Выпустить текущие изменения Chaotika — release notes, проверки, PR и merge в main, деплой production, сборка APK и отчёт в Telegram. Запускается только вручную через /release.
-argument-hint: '[web | apk | store] [group] [X.Y.Z]'
+argument-hint: '[web | apk | store] [rustore] [group] [X.Y.Z]'
 disable-model-invocation: true
 ---
 
@@ -10,10 +10,13 @@ disable-model-invocation: true
 Аргументы: `$ARGUMENTS`
 
 - `web` — только production (web, PWA, API), без APK.
-- `apk` (по умолчанию) — production и signed arm64 APK для RuStore и обновления
+- `apk` (по умолчанию) — production и signed arm64 APK для прямой раздачи и обновления
   внутри приложения.
 - `store` — как `apk`, плюс AAB в закрытый тест Google Play (Alpha); версию и
   номер сборки спросить у пользователя.
+- `rustore` — дополнительно собрать универсальный APK для RuStore и подготовить
+  отправку на модерацию. Сочетается с `apk` и `store`. Для `web` магазины исключены.
+  При планировании полного магазинного релиза предложи RuStore отдельным каналом.
 - `X.Y.Z` — версия релиза; без неё — следующая patch-версия.
 - `group` — дополнительно отправить пользовательский обзор и APK в группу
   Telegram. Без этого слова в группу ничего не отправлять.
@@ -32,7 +35,9 @@ disable-model-invocation: true
    и текст заметок;
 4. загрузка в Google Play (только `store`), показав версию и текст «Что
    нового»;
-5. отправка в группу Telegram (только при аргументе `group`), показав
+5. создание черновика и отправка в RuStore (только `rustore`), показав версию,
+   build, SHA-256, «Что нового» и автопубликацию для всех после одобрения;
+6. отправка в группу Telegram (только при аргументе `group`), показав
    готовый текст.
 
 Эти подтверждения можно собрать одним вопросом, когда все артефакты собраны
@@ -61,8 +66,9 @@ disable-model-invocation: true
    версией и каналами (`Web`, `PWA`, `API`, `Android` …). Пиши о
    пользовательском эффекте, без команд, хэшей и внутренних деталей. Если
    релиз не только `web`, добавь в раздел подраздел `### Google Play` —
-   короткий текст «Что нового» до 500 символов: он идёт и в Google Play, и в
-   заметки обновления внутри приложения. Затем `npm run version:check` должен пройти: он
+   короткий текст «Что нового» до 500 символов для встроенного обновления,
+   Google Play и RuStore. Укажи только выбранные каналы.
+   Затем `npm run version:check` должен пройти: он
    сверяет версию в `package.json`, нативных проектах и в последнем разделе
    release notes (то же проверяет CI).
 5. **Проверки.** Всегда `npm run lint`, `npm run typecheck`,
@@ -70,7 +76,9 @@ disable-model-invocation: true
    - SQL/RLS/postgres-репозитории — `npm run test:api:postgres`;
    - auth/session/mobile restore/widget/offline — `npm run test:mobile-auth`;
    - auth, роутинг, основной сценарий — `npm run test:e2e`;
-   - store — `npm run mobile:doctor`.
+   - store или rustore — `npm run mobile:doctor`, `npm run test:mobile-release`,
+     `npm run test:app-update`. Для rustore проверь доступ через
+     `npm run mobile:publish:rustore:status`.
 
    Полный `npm run ci` локально не нужен: его выполнит GitHub CI в PR.
 6. **Коммит и PR.** Если ты в `main`, создай ветку `release/<версия-или-тема>`.
@@ -102,7 +110,12 @@ disable-model-invocation: true
    заметок (UTF-8):
 
    ```bash
-   node --input-type=module -e "import {readFileSync,writeFileSync} from 'node:fs'; import {extractGooglePlayNotes} from './scripts/google-play-publish.mjs'; writeFileSync('<заметки>', extractGooglePlayNotes(readFileSync('docs/release-notes.md','utf8'),'X.Y.Z')+'\n')"
+   npm exec --offline --call 'node --input-type=module' <<'JS'
+   import { readFileSync, writeFileSync } from 'node:fs'
+   import { extractGooglePlayNotes } from './scripts/google-play-publish.mjs'
+   const notes = extractGooglePlayNotes(readFileSync('docs/release-notes.md', 'utf8'), 'X.Y.Z')
+   writeFileSync('<заметки>', notes + '\n')
+   JS
    ```
 
    Проверь без публикации:
@@ -121,12 +134,24 @@ disable-model-invocation: true
    публикация упала (например, `fetch failed` — смотри строку `cause`), перед
    повтором запусти dry-run: строка «alpha currently has versionCode up to N»
    покажет, попала ли сборка в трек, чтобы не опубликовать её дважды.
+
+   **RuStore (только `rustore`).** Сохрани прямой APK и, если собран, AAB
+   Google Play вне каталога Gradle. Следуй
+   [инструкции RuStore](../../../docs/rustore-release.md).
+   Выполни `npm run mobile:release:rustore -- --api-url=https://chaotika.ru`,
+   затем `npm run mobile:publish:rustore:dry-run`. Проверь именно эту сборку.
+   После отдельного подтверждения RuStore выполни
+   `npm run mobile:publish:rustore -- --confirm=<значение из dry-run>`.
+   Скрипт сам читает ключ, не открывай и не выводи его. Сохрани versionId,
+   проверь `npm run mobile:publish:rustore:status -- --version-id=<versionId>`.
+   Только `ACTIVE` означает публикацию. При сбое проверь статус и консоль,
+   не повторяй запись и не удаляй черновик автоматически.
 10. **Telegram, личный чат.** Подготовь техническую сводку в файл во
     временном каталоге: что изменилось, тег деплоя и commit, результаты
     проверок, статус деплоя, версия и build, имя и размер APK. Затем:
 
     ```bash
-    npm run notify:telegram -- --to=personal --text-file=<сводка> --file=android/app/build/outputs/apk/release/app-release.apk --caption="Chaotika <версия>"
+    npm run notify:telegram -- --to=personal --text-file=<сводка> --file=<копия-arm64-APK> --caption="Chaotika <версия>"
     ```
 
     Для `web` — без `--file` и `--caption`. Сначала можно прогнать с
@@ -138,7 +163,7 @@ disable-model-invocation: true
     Покажи текст, получи подтверждение, затем:
 
     ```bash
-    npm run notify:telegram -- --to=group --text-file=<обзор> --file=android/app/build/outputs/apk/release/app-release.apk --caption="<короткая подпись для пользователей>"
+    npm run notify:telegram -- --to=group --text-file=<обзор> --file=<копия-arm64-APK> --caption="<короткая подпись для пользователей>"
     ```
 
 12. Если скрипт сообщает, что не хватает `TELEGRAM_*`, остановись и назови
@@ -148,5 +173,5 @@ disable-model-invocation: true
 ## Отчёт
 
 Коротко: что вошло в релиз, PR и merge-commit, тег деплоя, какие проверки
-прошли, версия и build, путь к APK, был ли store release, что и куда
-отправлено в Telegram.
+прошли, версия и build, пути к APK, отдельные статусы Google Play и RuStore
+(с versionId), что и куда отправлено в Telegram.

@@ -269,6 +269,7 @@ public class PlannerWidgetTaskRemoteViewsService extends RemoteViewsService {
             Intent fillInIntent = new Intent();
 
             fillInIntent.putExtra(PlannerWidgetStorage.EXTRA_WIDGET_TASK_ID, task.id);
+            fillInIntent.putExtra(PlannerWidgetStorage.EXTRA_WIDGET_TASK_VERSION, task.taskVersion);
             views.setOnClickFillInIntent(viewId, fillInIntent);
         }
 

@@ -17,6 +17,7 @@ import type {
 } from '@planner/contracts'
 import { selfCareItemInputSchema } from '@planner/contracts'
 
+import { withScheduleStart } from './self-care.records.js'
 import {
   buildAnalyticsResponse,
   buildDashboardResponse,
@@ -34,6 +35,7 @@ import {
   mapHabitEntryToSelfCareCompletion,
   mapHabitToSelfCareInput,
   type SelfCareStateSnapshot,
+  shouldDeactivateCompletedFlexibleGoal,
   shouldDeduplicateSelfCareItemCompletion,
 } from './self-care.shared.js'
 
@@ -51,6 +53,136 @@ void test('generateSelfCareOccurrenceDates supports daily recurrences', () => {
       to: '2026-06-04',
     }),
     ['2026-06-01', '2026-06-02', '2026-06-03', '2026-06-04'],
+  )
+})
+
+for (const repeatKind of ['daily', 'interval'] as const) {
+  void test(
+    'старое расписание через день сохраняет отсчёт UTC при чтении ' +
+      repeatKind,
+    () => {
+      const item = selfCareItem({
+        type: 'habit',
+        createdAt: '2026-12-18T17:20:00.000Z',
+      })
+      const scheduleRule = rule({
+        itemId: item.id,
+        repeatKind,
+        intervalValue: 2,
+        intervalUnit: 'day',
+        startDate: null,
+        timezone: 'Asia/Novosibirsk',
+      })
+      const request = {
+        item,
+        scheduleRule,
+        completions: [],
+        courseDetails: null,
+        from: '2027-01-04',
+        to: '2027-01-11',
+        plannerTimeZone: 'Asia/Novosibirsk',
+      }
+      const generated = generateSelfCareOccurrencesForRange({
+        ...request,
+        existingOccurrences: [],
+      })
+      assert.deepEqual(
+        generated.map((row) => row.scheduledFor),
+        ['2027-01-05', '2027-01-07', '2027-01-09', '2027-01-11'],
+      )
+      assert.deepEqual(
+        generateSelfCareOccurrencesForRange({
+          ...request,
+          existingOccurrences: generated,
+        }),
+        [],
+      )
+    },
+  )
+}
+
+void test('начало нового интервала фиксируется при создании и сохраняется при правке без даты', () => {
+  const draft = rule({
+    createdAt: '2026-12-18T17:20:00.000Z',
+    startDate: null,
+    intervalValue: 2,
+  })
+  const first = withScheduleStart(draft, undefined, 'Asia/Novosibirsk')
+  assert.equal(first.startDate, '2026-12-19')
+  assert.equal(
+    withScheduleStart(draft, first.startDate, 'America/Los_Angeles').startDate,
+    first.startDate,
+  )
+  assert.equal(
+    withScheduleStart(draft, null, 'Asia/Novosibirsk').startDate,
+    null,
+  )
+  assert.equal(
+    withScheduleStart({ ...draft, startDate: '2026-12-22' }, first.startDate)
+      .startDate,
+    '2026-12-22',
+  )
+})
+
+void test('повтор без явного старта начинается в местный день создания заботы', () => {
+  const datesFor = (
+    createdAt: string,
+    timezone: string | null,
+    startDate: string | null = null,
+  ) =>
+    generateSelfCareOccurrenceDates({
+      from: '2026-12-26',
+      to: '2026-12-27',
+      completions: [],
+      item: { type: 'habit', createdAt },
+      rule: rule({ startDate, timezone }),
+      plannerTimeZone: 'Asia/Novosibirsk',
+    })
+  const night = '2026-12-26T17:15:00.000Z'
+  assert.deepEqual(datesFor(night, 'Asia/Novosibirsk'), ['2026-12-27'])
+  assert.deepEqual(datesFor(night, null), ['2026-12-27'])
+  assert.deepEqual(
+    datesFor('2026-12-27T02:00:00.000Z', 'America/Los_Angeles'),
+    ['2026-12-26', '2026-12-27'],
+  )
+  assert.deepEqual(datesFor(night, null, '2026-12-26'), [
+    '2026-12-26',
+    '2026-12-27',
+  ])
+})
+
+void test('разовая гибкая цель, созданная в ночь на понедельник, относится к новой неделе', () => {
+  const item = selfCareItem({
+    type: 'flexible_goal',
+    createdAt: '2026-12-27T17:15:00.000Z',
+  })
+  const scheduleRule = rule({
+    itemId: item.id,
+    startDate: null,
+    flexiblePeriod: 'week',
+    flexibleTargetCount: 1,
+    repeatKind: 'none',
+  })
+  const plannerTimeZone = 'Asia/Novosibirsk'
+  const state = selfCareState({ items: [item], scheduleRules: [scheduleRule] })
+  const goals = (date: string) =>
+    buildDashboardResponse({ date, plannerTimeZone, state }).flexibleGoals
+  assert.equal(goals('2026-12-27').length, 0)
+  assert.equal(goals('2026-12-28').length, 1)
+  const completion = selfCareCompletion({
+    itemId: item.id,
+    status: 'done',
+    completedAt: '2026-12-27T17:25:00.000Z',
+  })
+  assert.equal(
+    shouldDeactivateCompletedFlexibleGoal({
+      item,
+      scheduleRule,
+      completion,
+      completions: [completion],
+      plannerTimeZone,
+    }),
+    true,
   )
 })
 

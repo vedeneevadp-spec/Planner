@@ -1,4 +1,9 @@
-import { generateUuidV7 } from '@planner/contracts'
+import {
+  generateUuidV7,
+  getCurrentInstantMs,
+  toIsoUtc,
+  uncheckedItems,
+} from '@planner/contracts'
 
 import { matchesTaskContextFilter } from './task.context-filter.js'
 import {
@@ -14,6 +19,7 @@ import type {
   CreateTaskNextStageCommand,
   DeleteTaskCommand,
   DetachTaskChainCommand,
+  LinkedStatusOptions,
   MoveTaskToPersonalCommand,
   StoredTaskEventRecord,
   StoredTaskRecord,
@@ -27,10 +33,12 @@ import type {
   TaskReadContext,
   UndoTaskNextStageCommand,
   UndoTaskNextStageResult,
+  UpdateChecklistCommand,
   UpdateTaskCommand,
   UpdateTaskScheduleCommand,
   UpdateTaskStatusCommand,
 } from './task.model.js'
+import { buildLinkedOccurrence } from './task.recurrence.js'
 import type { TaskRepository } from './task.repository.js'
 import {
   applyTaskSchedule,
@@ -45,6 +53,24 @@ import {
 } from './task.shared.js'
 
 export class MemoryTaskRepository implements TaskRepository {
+  private readonly updateReceipts = new Map<string, string>()
+  private readonly stageCompletions = new Map<
+    string,
+    {
+      stageId: string
+      version: number
+      previous: StoredTaskRecord['status']
+    }
+  >()
+  private readonly occurrences = new Map<
+    string,
+    {
+      sourceId: string
+      seriesId: string
+      period: string
+      stageId?: string | undefined
+    }
+  >()
   private readonly events: StoredTaskEventRecord[] = []
   private nextEventId = 1
   private readonly tasks = new Map<string, StoredTaskRecord>()
@@ -123,11 +149,14 @@ export class MemoryTaskRepository implements TaskRepository {
   findById(
     context: TaskReadContext,
     taskId: string,
+    updateReceipt?: string,
   ): Promise<StoredTaskRecord | null> {
     const task = this.tasks.get(taskId)
 
     if (
       !task ||
+      (updateReceipt !== undefined &&
+        this.updateReceipts.get(taskId) !== updateReceipt) ||
       task.workspaceId !== context.workspaceId ||
       task.deletedAt !== null
     ) {
@@ -135,6 +164,16 @@ export class MemoryTaskRepository implements TaskRepository {
     }
 
     return Promise.resolve(task)
+  }
+
+  getDeletedTaskKind(
+    context: TaskReadContext,
+    taskId: string,
+  ): Promise<'task' | 'stage' | null> {
+    const task = this.tasks.get(taskId)
+    if (task?.workspaceId !== context.workspaceId || !task.deletedAt)
+      return Promise.resolve(null)
+    return Promise.resolve(task.previousTaskId ? 'stage' : 'task')
   }
 
   listEventsByWorkspace(
@@ -146,7 +185,9 @@ export class MemoryTaskRepository implements TaskRepository {
     const events = this.events
       .filter(
         (event) =>
-          event.workspaceId === context.workspaceId && event.id > afterEventId,
+          event.workspaceId === context.workspaceId &&
+          event.id > afterEventId &&
+          (!filters.taskId || event.taskId === filters.taskId),
       )
       .sort((left, right) => left.id - right.id)
       .slice(0, limit)
@@ -200,6 +241,11 @@ export class MemoryTaskRepository implements TaskRepository {
     return Promise.resolve(task)
   }
 
+  private saveUpdateReceipt(taskId: string, receipt: string | undefined) {
+    if (receipt) this.updateReceipts.set(taskId, receipt)
+    else this.updateReceipts.delete(taskId)
+  }
+
   completeRecurring(
     command: CompleteRecurringTaskCommand,
   ): Promise<StoredTaskRecord> {
@@ -207,47 +253,78 @@ export class MemoryTaskRepository implements TaskRepository {
       command.taskId,
       command.context.workspaceId,
     )
-    const alreadyCompleted = task.status === 'done'
+    this.assertVersion(task, command.expectedVersion)
+    if (task.status === 'done') return Promise.resolve(task)
+    const completedTask = applyTaskStatus(
+      task,
+      'done',
+      undefined,
+      command.completedAt,
+    )
+    this.saveUpdateReceipt(task.id, command.updateReceipt)
+    this.tasks.set(completedTask.id, completedTask)
+    this.appendTaskEvent(command, {
+      eventType: 'task.status_changed',
+      payload: {
+        status: completedTask.status,
+        version: completedTask.version,
+      },
+      taskId: completedTask.id,
+    })
+    this.propagateLinkedTaskStatus(
+      { ...command, status: 'done' },
+      completedTask,
+      { recurrence: command },
+    )
+    return Promise.resolve(completedTask)
+  }
 
-    if (!alreadyCompleted) {
-      this.assertVersion(task, command.expectedVersion)
-    }
-
-    const completedTask = alreadyCompleted
-      ? task
-      : applyTaskStatus(task, 'done')
-
-    if (!alreadyCompleted) {
-      this.tasks.set(completedTask.id, completedTask)
-      this.appendTaskEvent(command, {
-        eventType: 'task.status_changed',
-        payload: {
-          status: completedTask.status,
-          version: completedTask.version,
-        },
-        taskId: completedTask.id,
-      })
-      this.propagateLinkedTaskStatus(
-        { ...command, status: 'done' },
-        completedTask,
-      )
-    }
-
+  private ensureNextOccurrence(
+    command: CompleteRecurringTaskCommand,
+    source: StoredTaskRecord,
+    stageId?: string,
+  ) {
     const existingNextOccurrence = [...this.tasks.values()].some(
-      (candidate) =>
-        candidate.workspaceId === command.context.workspaceId &&
-        candidate.deletedAt === null &&
-        candidate.plannedDate === command.nextPlannedDate &&
-        (candidate.recurrence?.seriesId === command.recurrenceSeriesId ||
-          candidate.routine?.seriesId === command.recurrenceSeriesId),
+      (candidate) => {
+        if (
+          candidate.workspaceId !== command.context.workspaceId ||
+          candidate.deletedAt !== null
+        )
+          return false
+        const origin = this.occurrences.get(candidate.id)
+        return (
+          (origin?.sourceId === command.taskId &&
+            origin.seriesId === command.recurrenceSeriesId) ||
+          (candidate.plannedDate === command.nextPlannedDate &&
+            (candidate.recurrence?.seriesId === command.recurrenceSeriesId ||
+              candidate.routine?.seriesId === command.recurrenceSeriesId))
+        )
+      },
     )
 
     if (!existingNextOccurrence) {
+      const parent = source.linkedTask
+        ? this.findSuccessor(
+            source.linkedTask.id,
+            command.recurrenceSeriesId,
+            command.nextPlannedDate,
+          )
+        : undefined
       const nextTask = createStoredTaskRecord(command.nextTaskInput, {
+        linkedTask: parent
+          ? { id: parent.id, workspaceId: parent.workspaceId }
+          : null,
+        sourceWorkspace: parent ? (source.sourceWorkspace ?? null) : null,
         authorDisplayName: command.context.actorDisplayName,
         authorUserId: command.context.actorUserId,
         clientTimeZone: command.context.clientTimeZone,
         workspaceId: command.context.workspaceId,
+      })
+      this.occurrences.set(nextTask.id, {
+        sourceId: command.taskId,
+        seriesId: command.recurrenceSeriesId,
+        period: command.nextPlannedDate,
+        stageId,
       })
       this.tasks.set(nextTask.id, nextTask)
       this.appendTaskEvent(command, {
@@ -256,8 +333,6 @@ export class MemoryTaskRepository implements TaskRepository {
         taskId: nextTask.id,
       })
     }
-
-    return Promise.resolve(completedTask)
   }
 
   createNextStage(
@@ -274,10 +349,19 @@ export class MemoryTaskRepository implements TaskRepository {
     const nextTaskId = command.input.nextTaskId ?? generateUuidV7()
 
     if (this.tasks.has(nextTaskId)) {
-      throw new Error(`Task "${nextTaskId}" already exists.`)
+      throw new TaskIdConflictError()
     }
 
     const currentStageIndex = task.stageIndex ?? 1
+    let lastIndex = currentStageIndex
+    for (const sibling of this.tasks.values()) {
+      if (
+        !sibling.deletedAt &&
+        sibling.workspaceId === task.workspaceId &&
+        sibling.chainId === chainId
+      )
+        lastIndex = Math.max(lastIndex, sibling.stageIndex ?? 0)
+    }
     const currentStageType = task.stageType ?? 'task'
     const currentTask: StoredTaskRecord = {
       ...task,
@@ -285,7 +369,9 @@ export class MemoryTaskRepository implements TaskRepository {
       completionType: command.input.completeCurrent
         ? 'advanced'
         : task.completionType,
-      completedAt: command.input.completeCurrent ? now : task.completedAt,
+      completedAt: command.input.completeCurrent
+        ? (command.completedAt ?? now)
+        : task.completedAt,
       previousTaskId: task.previousTaskId ?? null,
       stageIndex: currentStageIndex,
       stageType: currentStageType,
@@ -295,6 +381,9 @@ export class MemoryTaskRepository implements TaskRepository {
     }
     const nextTask: StoredTaskRecord = {
       ...task,
+      linkedTask: null,
+      sourceWorkspace: null,
+      checklist: undefined,
       chainId,
       completionType: null,
       completedAt: null,
@@ -315,7 +404,7 @@ export class MemoryTaskRepository implements TaskRepository {
       reminderOffsets: undefined,
       routine: null,
       schedule: null,
-      stageIndex: currentStageIndex + 1,
+      stageIndex: lastIndex + 1,
       stageType: command.input.stageType ?? 'task',
       status: 'todo',
       title: command.input.title?.trim() || task.title,
@@ -347,6 +436,18 @@ export class MemoryTaskRepository implements TaskRepository {
       taskId: nextTask.id,
     })
 
+    if (command.input.completeCurrent && isActiveTaskStatus(task.status)) {
+      this.propagateLinkedTaskStatus(
+        {
+          context: command.recurrence?.context ?? command.context,
+          taskId: task.id,
+          status: 'done',
+          completedAt: currentTask.completedAt ?? now,
+        },
+        currentTask,
+        { recurrence: command.recurrence, stageId: nextTask.id },
+      )
+    }
     return Promise.resolve({
       currentTask,
       nextTask,
@@ -498,6 +599,41 @@ export class MemoryTaskRepository implements TaskRepository {
       taskId: removedTask.id,
     })
 
+    const restored = this.propagateLinkedTaskStatus(
+      { context: command.context, taskId: task.id, status: currentTask.status },
+      currentTask,
+      { undoStageId: createdTask.id },
+    )
+    const removable = new Set<string>()
+    for (const [id, origin] of this.occurrences) {
+      if (
+        !restored.includes(origin.sourceId) ||
+        origin.stageId !== createdTask.id
+      )
+        continue
+      const occurrence = this.tasks.get(id)
+      if (occurrence?.version === 1 && !occurrence.deletedAt) removable.add(id)
+    }
+    // A surviving edited copy must keep its shared counterpart.
+    for (const row of this.tasks.values()) {
+      if (!row.deletedAt && row.linkedTask && !removable.has(row.id))
+        removable.delete(row.linkedTask.id)
+    }
+    for (const id of removable) {
+      const occurrence = this.tasks.get(id)
+      if (occurrence) {
+        const removed = markTaskDeleted(occurrence, now)
+        this.tasks.set(id, removed)
+        this.appendTaskEvent(
+          { context: { ...command.context, workspaceId: removed.workspaceId } },
+          {
+            eventType: 'task.deleted',
+            taskId: id,
+            payload: { deletedAt: now, version: removed.version },
+          },
+        )
+      }
+    }
     return Promise.resolve({
       currentTask,
       removedTaskId: removedTask.id,
@@ -536,6 +672,28 @@ export class MemoryTaskRepository implements TaskRepository {
     return Promise.resolve(nextTask)
   }
 
+  updateChecklist(command: UpdateChecklistCommand): Promise<StoredTaskRecord> {
+    const current = this.getTaskOrThrow(
+      command.task.id,
+      command.context.workspaceId,
+    )
+    this.assertVersion(current, command.task.version)
+    const nextTask = {
+      ...current,
+      checklist: command.checklist,
+      updatedAt: toIsoUtc(getCurrentInstantMs()),
+      version: current.version + 1,
+    }
+    this.tasks.set(current.id, nextTask)
+    this.saveUpdateReceipt(current.id, command.updateReceipt)
+    this.appendTaskEvent(command, {
+      eventType: 'task.updated',
+      payload: { version: nextTask.version },
+      taskId: current.id,
+    })
+    return Promise.resolve(nextTask)
+  }
+
   update(command: UpdateTaskCommand): Promise<StoredTaskRecord> {
     const task = this.getTaskOrThrow(
       command.taskId,
@@ -549,6 +707,7 @@ export class MemoryTaskRepository implements TaskRepository {
       undefined,
       command.context.clientTimeZone,
     )
+    this.saveUpdateReceipt(command.taskId, command.updateReceipt)
     this.tasks.set(nextTask.id, nextTask)
     this.appendTaskEvent(command, {
       eventType: 'task.updated',
@@ -569,7 +728,13 @@ export class MemoryTaskRepository implements TaskRepository {
     )
     this.assertVersion(task, command.expectedVersion)
 
-    const nextTask = applyTaskStatus(task, command.status)
+    const nextTask = applyTaskStatus(
+      task,
+      command.status,
+      undefined,
+      command.completedAt,
+    )
+    this.saveUpdateReceipt(task.id, command.updateReceipt)
     this.tasks.set(nextTask.id, nextTask)
     this.appendTaskEvent(command, {
       eventType: 'task.status_changed',
@@ -601,6 +766,7 @@ export class MemoryTaskRepository implements TaskRepository {
       command.context.clientTimeZone,
     )
     this.tasks.set(nextTask.id, nextTask)
+    this.saveUpdateReceipt(command.taskId, command.updateReceipt)
     this.appendTaskEvent(command, {
       eventType: 'task.updated',
       payload: {
@@ -632,6 +798,34 @@ export class MemoryTaskRepository implements TaskRepository {
       },
       taskId: task.id,
     })
+
+    // A personal copy survives deletion of its shared source. Later periods
+    // have their own links and keep syncing independently.
+    for (const copy of this.tasks.values()) {
+      if (copy.deletedAt || copy.linkedTask?.id !== task.id) continue
+      const version = copy.version + 1
+      this.tasks.set(copy.id, {
+        ...copy,
+        linkedTask: null,
+        sourceWorkspace: null,
+        version,
+        updatedAt: deletedTask.updatedAt,
+      })
+      this.appendTaskEvent(
+        {
+          context: {
+            ...command.context,
+            workspaceId: copy.workspaceId,
+            actorUserId: copy.authorUserId ?? command.context.actorUserId,
+          },
+        },
+        {
+          eventType: 'task.updated',
+          payload: { version },
+          taskId: copy.id,
+        },
+      )
+    }
 
     return Promise.resolve()
   }
@@ -751,10 +945,31 @@ export class MemoryTaskRepository implements TaskRepository {
     }
   }
 
+  private findSuccessor(taskId: string, seriesId?: string, period?: string) {
+    for (const [id, origin] of this.occurrences) {
+      if (
+        origin.sourceId !== taskId ||
+        (seriesId !== undefined &&
+          (origin.seriesId !== seriesId || origin.period !== period))
+      )
+        continue
+      const row = this.tasks.get(id)
+      if (
+        row &&
+        !row.deletedAt &&
+        (row.recurrence?.seriesId ?? row.routine?.seriesId) === origin.seriesId
+      )
+        return row
+    }
+    return undefined
+  }
+
   private propagateLinkedTaskStatus(
     command: UpdateTaskStatusCommand,
     task: StoredTaskRecord,
-  ): void {
+    { recurrence, stageId, undoStageId }: LinkedStatusOptions = {},
+  ) {
+    const changed = [task.id]
     const rootTaskId = task.linkedTask?.id ?? task.id
     const relatedTasks = [...this.tasks.values()].filter(
       (candidate) =>
@@ -764,13 +979,45 @@ export class MemoryTaskRepository implements TaskRepository {
           candidate.linkedTask?.id === rootTaskId),
     )
 
+    // Create the shared successor first, even when the user clicked a copy.
+    if (recurrence && !task.linkedTask)
+      this.ensureNextOccurrence(recurrence, task, stageId)
+    relatedTasks.sort(
+      (a, b) => Number(b.id === rootTaskId) - Number(a.id === rootTaskId),
+    )
     for (const relatedTask of relatedTasks) {
-      if (relatedTask.status === task.status) {
+      const marker = this.stageCompletions.get(relatedTask.id)
+      if (
+        undoStageId &&
+        (marker?.stageId !== undoStageId ||
+          marker.version !== relatedTask.version)
+      )
         continue
-      }
-
-      const nextTask = applyTaskStatus(relatedTask, command.status)
+      const status = undoStageId && marker ? marker.previous : command.status
+      if (
+        relatedTask.status === status ||
+        (status === 'done' &&
+          (!isActiveTaskStatus(relatedTask.status) ||
+            (relatedTask.requiresConfirmation &&
+              relatedTask.authorUserId !== command.context.actorUserId) ||
+            uncheckedItems(relatedTask.checklist).length))
+      )
+        continue
+      const nextTask = applyTaskStatus(
+        relatedTask,
+        status,
+        undefined,
+        task.completedAt ?? undefined,
+      )
       this.tasks.set(nextTask.id, nextTask)
+      changed.push(nextTask.id)
+      if (stageId)
+        this.stageCompletions.set(nextTask.id, {
+          stageId,
+          version: nextTask.version,
+          previous: relatedTask.status,
+        })
+      else this.stageCompletions.delete(nextTask.id)
       this.appendTaskEvent(
         {
           context: {
@@ -787,7 +1034,51 @@ export class MemoryTaskRepository implements TaskRepository {
           taskId: nextTask.id,
         },
       )
+      if (nextTask.completedAt && isActiveTaskStatus(relatedTask.status)) {
+        const occurrence = buildLinkedOccurrence(
+          command.context,
+          relatedTask,
+          nextTask.completedAt,
+        )
+        if (occurrence)
+          this.ensureNextOccurrence(occurrence, relatedTask, stageId)
+      }
     }
+    if (recurrence && task.linkedTask)
+      this.ensureNextOccurrence(recurrence, task, stageId)
+    if (command.status === 'done' && relatedTasks.length) {
+      // The copy may have advanced earlier while the shared list had gaps.
+      const parent = this.findSuccessor(rootTaskId)
+      if (parent)
+        for (const old of [task, ...relatedTasks]) {
+          if (!old.linkedTask) continue
+          const origin = this.occurrences.get(parent.id)!
+          const copy = this.findSuccessor(
+            old.id,
+            origin.seriesId,
+            origin.period,
+          )
+          // A replacement must not take ownership of a detached completed month.
+          if (!copy || copy.linkedTask || copy.status === 'done') continue
+          const linked = {
+            ...copy,
+            version: copy.version + 1,
+            updatedAt: toIsoUtc(getCurrentInstantMs()),
+            linkedTask: { id: parent.id, workspaceId: parent.workspaceId },
+            sourceWorkspace: old.sourceWorkspace ?? null,
+          }
+          this.tasks.set(copy.id, linked)
+          this.appendTaskEvent(
+            { context: { ...command.context, workspaceId: copy.workspaceId } },
+            {
+              eventType: 'task.updated',
+              taskId: copy.id,
+              payload: { version: linked.version },
+            },
+          )
+        }
+    }
+    return changed
   }
 }
 

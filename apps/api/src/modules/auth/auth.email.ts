@@ -77,6 +77,21 @@ export class SmtpAuthEmailSender implements AuthEmailSender {
     })
   }
 
+  async sendFeedbackReply(
+    email: string,
+    number: number,
+    reply: string,
+    messageId: string,
+  ): Promise<void> {
+    await this.transporter.sendMail({
+      messageId: '<feedback-' + messageId + '@chaotika.ru>',
+      from: this.config.emailFrom,
+      to: { address: email, name: '' },
+      subject: 'Хаотика · Ответ на обращение №' + number,
+      text: reply + '\n\nКоманда Хаотики',
+    })
+  }
+
   async sendInactivityEmail(input: InactivityEmail): Promise<void> {
     await this.transporter.sendMail({
       from: this.config.emailFrom,

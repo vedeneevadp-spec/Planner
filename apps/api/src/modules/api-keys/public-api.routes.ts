@@ -177,6 +177,7 @@ export function registerPublicApiRoutes(
       const current = await options.tasks.getTask(ctx, id)
       const input = taskDetailsUpdateInputSchema.parse({
         ...current,
+        checklist: undefined,
         ...patch,
         ...(patch.plannedDate === null
           ? {

@@ -75,6 +75,7 @@ export interface PlannerOfflineMutationBase {
   createdAt: string
   id: string
   lastError: string | null
+  lastFailureStatus?: number | null
   status: PlannerOfflineMutationStatus
   updatedAt: string
   workspaceId: string
@@ -105,18 +106,33 @@ export type PlannerOfflineMutationRecord =
     })
   | (PlannerOfflineMutationBase & {
       expectedVersion: number
+      editedFields?: string[] | undefined
+      baseChecklist?: TaskRecord['checklist']
       input: TaskUpdateInput
       taskId: string
       type: 'task.update'
     })
   | (PlannerOfflineMutationBase & {
       expectedVersion: number
+      checked: boolean
+      itemId: string
+      label?: { task: string; group: string; item: string }
+      taskId: string
+      type: 'task.checklist.update'
+    })
+  | (PlannerOfflineMutationBase & {
+      expectedVersion: number
+      completion?: TaskNextStageInput['completion']
+      confirmedUncheckedIds?: string[] | undefined
+      mutationId?: string
+      possiblySent?: boolean
       statusValue: TaskStatus
       taskId: string
       type: 'task.status.update'
     })
   | (PlannerOfflineMutationBase & {
       expectedVersion: number
+      mutationId?: string
       schedule: TaskScheduleInput
       taskId: string
       type: 'task.schedule.update'
@@ -161,6 +177,8 @@ export type PlannerOfflineMutationInput =
   | {
       actorUserId: string
       expectedVersion: number
+      editedFields?: string[] | undefined
+      baseChecklist?: TaskRecord['checklist']
       input: TaskUpdateInput
       taskId: string
       type: 'task.update'
@@ -169,6 +187,20 @@ export type PlannerOfflineMutationInput =
   | {
       actorUserId: string
       expectedVersion: number
+      checked: boolean
+      itemId: string
+      label?: { task: string; group: string; item: string }
+      taskId: string
+      type: 'task.checklist.update'
+      workspaceId: string
+    }
+  | {
+      actorUserId: string
+      expectedVersion: number
+      completion?: TaskNextStageInput['completion']
+      confirmedUncheckedIds?: string[] | undefined
+      mutationId?: string
+      possiblySent?: boolean
       statusValue: TaskStatus
       taskId: string
       type: 'task.status.update'
@@ -177,6 +209,7 @@ export type PlannerOfflineMutationInput =
   | {
       actorUserId: string
       expectedVersion: number
+      mutationId?: string
       schedule: TaskScheduleInput
       taskId: string
       type: 'task.schedule.update'
@@ -191,6 +224,7 @@ export type PlannerOfflineMutationInput =
     }
 
 export interface EnqueuePlannerOfflineMutationOptions {
+  widgetConflictVersion?: number
   optimisticTask?: TaskRecord | undefined
   optimisticTasks?: readonly TaskRecord[] | undefined
   removeCachedTaskId?: string | undefined

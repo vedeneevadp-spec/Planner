@@ -42,6 +42,7 @@ describe('useWidgetTaskComposerDraft', () => {
 
     expect(onDraft).toHaveBeenCalledWith({
       plannedDate: null,
+      resumeExisting: true,
       requestId: 'request-1',
     })
     await waitFor(() => {
@@ -87,6 +88,7 @@ describe('useWidgetTaskComposerDraft', () => {
     )
     expect(onDraft).toHaveBeenCalledWith({
       plannedDate: null,
+      resumeExisting: true,
       requestId: 'waiting',
     })
     await waitFor(() =>

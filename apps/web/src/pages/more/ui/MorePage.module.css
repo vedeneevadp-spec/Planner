@@ -1,7 +1,65 @@
 .morePage {
-  width: min(100%, 28rem);
-  gap: 0.62rem;
+  width: min(100%, 56rem);
+  margin-inline: auto;
+  padding: 0.32rem 0.32rem 1.5rem;
+  gap: 1.2rem;
   align-items: stretch;
+  overflow-wrap: anywhere;
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 1.5rem;
+}
+
+.column {
+  display: grid;
+  min-width: 0;
+  gap: 1.25rem;
+}
+
+.morePage.singleGroup {
+  max-width: 28rem;
+}
+
+.appearanceHeader h1 {
+  margin: 0;
+  font-family: Georgia, 'Times New Roman', serif;
+  font-size: clamp(1.75rem, 5.5vw, 2.5rem);
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+}
+
+.backLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 2.75rem;
+  border: 0;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+  color: var(--accent-strong);
+  font-weight: 650;
+}
+
+.themeChoice input {
+  width: 1.2rem;
+  height: 1.2rem;
+  margin: 0 0 0 auto;
+  accent-color: var(--accent-fill);
+}
+
+.themeChoice:has(:checked) {
+  color: var(--accent-strong);
+  background: var(--accent-muted);
+  border-color: var(--accent-border-strong);
+}
+
+.themeChoice:has(:checked) .listIcon {
+  color: inherit;
 }
 
 .workspacePanel,
@@ -15,6 +73,7 @@
 
 .workspacePanel {
   display: grid;
+  min-width: 0;
   gap: 0.8rem;
   border-radius: 22px;
   padding: 0.95rem;
@@ -43,11 +102,8 @@
 
 .workspaceCopy h2 {
   margin: 0;
-  overflow: hidden;
   font-size: 1rem;
-  line-height: 1.15;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.25;
 }
 
 .workspaceCopy p,
@@ -97,8 +153,8 @@
 
 .workspaceSettingsButton {
   display: inline-grid;
-  width: 2.1rem;
-  height: 2.1rem;
+  width: 2.75rem;
+  height: 2.75rem;
   place-items: center;
   border: 1px solid var(--accent-border);
   border-radius: 999px;
@@ -166,6 +222,7 @@
 
 .workspaceFormField input {
   width: 100%;
+  min-width: 0;
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 0.64rem 0.74rem;
@@ -176,12 +233,13 @@
 
 .workspaceFormActions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
 }
 
 .formPrimaryButton,
 .formGhostButton {
-  min-height: 2.45rem;
+  min-height: 2.75rem;
   padding: 0.55rem 0.78rem;
 }
 
@@ -252,13 +310,16 @@
 }
 
 .sectionLabel {
-  margin: 0.55rem 0 0.12rem;
+  margin: 0 0 0.12rem;
   padding-left: 0.18rem;
-  font-size: 0.82rem;
+  font-size: 0.9rem;
+  font-weight: 650;
+  line-height: 1.3;
 }
 
 .accountPanel {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: 0.72rem;
   min-height: 4.55rem;
@@ -283,17 +344,11 @@
 }
 
 .accountCopy strong {
-  overflow: hidden;
-  line-height: 1.1;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.25;
 }
 
 .accountCopy span {
-  overflow: hidden;
   font-size: 0.86rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .signOutButton {
@@ -308,17 +363,8 @@
 }
 
 .controlList {
+  min-width: 0;
   gap: 0.58rem;
-}
-
-.fileInput {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  clip-path: inset(50%);
-  white-space: nowrap;
 }
 
 .backupStatus,
@@ -333,6 +379,10 @@
   display: grid;
   gap: 0.32rem;
   min-width: 0;
+}
+
+.backupMessages:empty {
+  display: none;
 }
 
 .backupStatus {
@@ -416,7 +466,29 @@
   overflow-wrap: anywhere;
 }
 
+.choiceState {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-soft);
+  font-size: 0.86rem;
+  font-weight: 650;
+}
+
+.listAction[aria-pressed='true'] .choiceState {
+  color: var(--accent-strong);
+}
+
+@media (hover: hover) {
+  .listAction:hover:not(:disabled),
+  .signOutButton:hover {
+    border-color: var(--accent-border-strong);
+    background: var(--button-ghost-bg-hover);
+  }
+}
+
 .workspaceSettingsButton:focus-visible,
+.backLink:focus-visible,
+.themeChoice:has(:focus-visible),
 .createWorkspaceButton:focus-visible,
 .formPrimaryButton:focus-visible,
 .formGhostButton:focus-visible,
@@ -429,8 +501,14 @@
 
 @media (max-width: 820px) {
   .morePage {
-    width: min(100%, 25rem);
-    gap: 0.55rem;
+    width: min(100%, 32rem);
+    gap: 1rem;
+  }
+
+  .columns,
+  .column {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
   }
 
   .workspacePanel {
@@ -445,10 +523,27 @@
   }
 
   .workspaceHeader {
-    gap: 0.52rem;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0.6rem;
+  }
+
+  .workspaceHeaderActions {
+    display: contents;
+  }
+
+  .workspaceSettingsButton {
+    grid-area: 1 / 2;
   }
 
   .stateBadge {
+    grid-column: 1 / -1;
+    justify-self: start;
     padding-inline: 0.62rem;
+  }
+
+  .listAction {
+    gap: 0.5rem;
+    padding-inline: 0.72rem;
   }
 }

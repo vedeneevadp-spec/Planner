@@ -25,7 +25,9 @@ public class PlannerWidgetPlugin extends Plugin {
     public void readPendingCompletedTasks(PluginCall call) {
         synchronized (PlannerWidgetStorage.class) {
             List<String> taskIds = PlannerWidgetStorage.readPendingCompletedTaskIds(getContext());
-            call.resolve(createTaskIdsResponse(taskIds));
+            JSObject response = createTaskIdsResponse(taskIds);
+            response.put("actions", PlannerWidgetStorage.readPendingActions(getContext()));
+            call.resolve(response);
         }
     }
 

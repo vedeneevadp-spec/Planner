@@ -146,6 +146,7 @@ export const openApiInputContracts = {
   TaskPersonalTransferInput: contracts.taskPersonalTransferInputSchema,
   TaskScheduleInput: contracts.taskScheduleInputSchema,
   TaskScheduleUpdateInput: contracts.taskScheduleUpdateInputSchema,
+  TaskChecklistUpdate: contracts.taskChecklistUpdateSchema,
   TaskStatusUpdateInput: contracts.taskStatusUpdateInputSchema,
   UpdateSharedWorkspaceInput: contracts.updateSharedWorkspaceInputSchema,
   UpdateUserProfileInput: contracts.updateUserProfileInputSchema,
@@ -161,6 +162,10 @@ export const openApiInputContracts = {
 export const openApiOutputContracts = {
   EmailVerificationStatus: contracts.emailVerificationStatusSchema,
   OAuthError: z.object({ error: z.string(), error_description: z.string() }),
+  FeedbackInput: contracts.feedbackInputSchema,
+  FeedbackReceipt: contracts.feedbackReceiptSchema,
+  FeedbackReply: contracts.feedbackReplySchema,
+  FeedbackList: contracts.feedbackListSchema,
   AdminUserListResponse: contracts.adminUserListResponseSchema,
   AdminUserRecord: contracts.adminUserRecordSchema,
   AliceOAuthTokenResponse: aliceOAuthTokenResponseSchema,

@@ -1,7 +1,9 @@
+import type { TaskChecklist } from '@planner/contracts'
 import { type FormEvent, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import {
+  cleanChecklist,
   createDefaultRoutineTaskForm,
   createDefaultTaskRecurrenceForm,
   type NewTaskInput,
@@ -12,6 +14,10 @@ import {
   type TaskReminderOffsetMinutes,
   type TaskTypeValue,
 } from '@/entities/task'
+import {
+  type ChecklistEditorHandle,
+  TaskChecklistEditor,
+} from '@/entities/task/ui'
 import { useUploadedIconAssets } from '@/features/emoji-library'
 import { usePlanner } from '@/features/planner'
 import {
@@ -47,7 +53,22 @@ interface TaskComposerProps {
   onClose?: (() => void) | undefined
 }
 
-export function TaskComposer({
+export function TaskComposer(props: TaskComposerProps) {
+  const { data: session } = usePlannerSession()
+  // Resume only inside the account and workspace that own this draft.
+  return (
+    <TaskComposerForm
+      key={
+        session ? `${session.actorUserId}:${session.workspaceId}` : 'loading'
+      }
+      {...props}
+      isSharedWorkspace={session?.workspace.kind === 'shared'}
+    />
+  )
+}
+
+function TaskComposerForm({
+  isSharedWorkspace,
   desktopOpenButtonHidden = false,
   hideOpenButton = false,
   initialPlannedDate,
@@ -59,12 +80,9 @@ export function TaskComposer({
   defaultTaskType = '',
   onTaskCreated,
   onClose,
-}: TaskComposerProps) {
+}: TaskComposerProps & { isSharedWorkspace: boolean }) {
   const { addTask, spheres } = usePlanner()
   const [isOpen, setIsOpen] = useState(false)
-  const sessionQuery = usePlannerSession()
-  const session = sessionQuery.data
-  const isSharedWorkspace = session?.workspace.kind === 'shared'
   const workspaceUsersQuery = useWorkspaceUsers({
     enabled: isOpen && isSharedWorkspace,
   })
@@ -73,7 +91,7 @@ export function TaskComposer({
   const titleId = useId()
   const confirmationFieldId = useId()
   const openButtonRef = useRef<HTMLButtonElement>(null)
-  const openDraftRequestIdRef = useRef<string | null>(null)
+  const [openedRequestId, setOpenedRequestId] = useState<string | null>(null)
   const reminderAvailabilityRef = useRef(false)
   const submitLockRef = useRef(false)
   const titleInputRef = useRef<HTMLInputElement>(null)
@@ -107,6 +125,8 @@ export function TaskComposer({
   const [reminderOffsets, setReminderOffsets] = useState<
     TaskReminderOffsetMinutes[]
   >([])
+  const [checklist, setChecklist] = useState<TaskChecklist>([])
+  const checklistRef = useRef<ChecklistEditorHandle>(null)
   const [note, setNote] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
 
@@ -190,39 +210,43 @@ export function TaskComposer({
     }
   }, [isOpen, onClose])
 
-  useEffect(() => {
-    if (!openDraft || openDraftRequestIdRef.current === openDraft.requestId) {
-      return
+  if (openDraft && openedRequestId !== openDraft.requestId) {
+    setOpenedRequestId(openDraft.requestId)
+    // The desktop shortcut should resume the current form like the mobile FAB.
+    // A dated calendar slot or imported event still supplies a fresh draft.
+    if (!openDraft.resumeExisting) {
+      setTitle(openDraft.title ?? '')
+      setIcon(openDraft.icon ?? '')
+      const nextTaskType = normalizeTaskComposerTaskType(
+        openDraft.taskType ?? defaultTaskType,
+      )
+      setTaskType(nextTaskType === 'important' ? '' : nextTaskType)
+      setIsImportant(openDraft.isImportant ?? nextTaskType === 'important')
+      setNecessity(openDraft.necessity ?? 'desired')
+      setResource(openDraft.resource ?? '')
+      setRoutineForm(createDefaultRoutineTaskForm())
+      setRecurrenceForm(createDefaultTaskRecurrenceForm())
+      setProjectId(openDraft.projectId ?? '')
+      setAssigneeUserId('')
+      setRequiresConfirmation(false)
+      const draftDate =
+        openDraft.plannedDate === undefined
+          ? (initialPlannedDate ?? '')
+          : (openDraft.plannedDate ?? '')
+      setPlannedDate(draftDate)
+      setPlannedStartTime(openDraft.plannedStartTime ?? '')
+      setDateSource(openDraft.preservePlannedDate ? 'fixedDraft' : 'manual')
+      setPlannedEndTime(openDraft.plannedEndTime ?? '')
+      setReminderOffsets(
+        !isSharedWorkspace && draftDate && openDraft.plannedStartTime
+          ? [15]
+          : [],
+      )
+      setChecklist([])
+      setNote(openDraft.note ?? '')
     }
-
-    openDraftRequestIdRef.current = openDraft.requestId
-    setTitle(openDraft.title ?? '')
-    setIcon(openDraft.icon ?? '')
-    const nextTaskType = normalizeTaskComposerTaskType(
-      openDraft.taskType ?? defaultTaskType,
-    )
-    setTaskType(nextTaskType === 'important' ? '' : nextTaskType)
-    setIsImportant(openDraft.isImportant ?? nextTaskType === 'important')
-    setNecessity(openDraft.necessity ?? 'desired')
-    setResource(openDraft.resource ?? '')
-    setRoutineForm(createDefaultRoutineTaskForm())
-    setRecurrenceForm(createDefaultTaskRecurrenceForm())
-    setProjectId(openDraft.projectId ?? '')
-    setAssigneeUserId('')
-    setRequiresConfirmation(false)
-    setPlannedDate(
-      openDraft.plannedDate === undefined
-        ? (initialPlannedDate ?? '')
-        : (openDraft.plannedDate ?? ''),
-    )
-    setPlannedStartTime(openDraft.plannedStartTime ?? '')
-    setDateSource(openDraft.preservePlannedDate ? 'fixedDraft' : 'manual')
-    setPlannedEndTime(openDraft.plannedEndTime ?? '')
-    setReminderOffsets([])
-    reminderAvailabilityRef.current = false
-    setNote(openDraft.note ?? '')
     setIsOpen(true)
-  }, [defaultTaskType, initialPlannedDate, isSharedWorkspace, openDraft])
+  }
 
   const isReminderAvailable =
     !isSharedWorkspace && Boolean(plannedDate && plannedStartTime)
@@ -233,7 +257,9 @@ export function TaskComposer({
       ? 'Новая рутина'
       : 'Новая задача'
   const titleFieldLabel = 'Задача'
-  const submitLabel = 'Добавить задачу'
+  const compact =
+    checklist.length > 0 && !isSharedWorkspace && !isRoutineLikeTaskType
+  const submitLabel = compact ? 'Создать задачу' : 'Добавить задачу'
 
   useEffect(() => {
     const wasAvailable = reminderAvailabilityRef.current
@@ -286,7 +312,7 @@ export function TaskComposer({
   }
 
   function buildCurrentTaskInput(): NewTaskInput | null {
-    return buildTaskComposerTaskInput({
+    const input = buildTaskComposerTaskInput({
       assigneeUserId,
       canUseRecurrence,
       icon,
@@ -311,6 +337,8 @@ export function TaskComposer({
       title,
       todayKey,
     })
+    const groups = cleanChecklist(checklist)
+    return input && groups.length ? { ...input, checklist: groups } : input
   }
 
   function resetForm() {
@@ -331,13 +359,14 @@ export function TaskComposer({
     setPlannedEndTime('')
     setReminderOffsets([])
     reminderAvailabilityRef.current = false
+    setChecklist([])
     setNote('')
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
-    if (submitLockRef.current) {
+    if (submitLockRef.current || checklistRef.current?.validate() === false) {
       return
     }
 
@@ -379,6 +408,12 @@ export function TaskComposer({
     setIsOpen(true)
   }
 
+  function cancelComposer() {
+    if (submitLockRef.current) return
+    resetForm()
+    closeComposer()
+  }
+
   function closeComposer() {
     if (!submitLockRef.current) {
       setIsOpen(false)
@@ -386,6 +421,42 @@ export function TaskComposer({
     }
   }
 
+  const details = (
+    <TaskComposerDetailsFields
+      compact={compact}
+      assigneeUserId={assigneeUserId}
+      canUseRecurrence={canUseRecurrence}
+      confirmationFieldId={confirmationFieldId}
+      icon={icon}
+      isReminderAvailable={isReminderAvailable}
+      isRoutineLikeTaskType={isRoutineLikeTaskType}
+      isSharedWorkspace={Boolean(isSharedWorkspace)}
+      plannedDate={plannedDate}
+      plannedEndTime={plannedEndTime}
+      plannedStartTime={plannedStartTime}
+      projectId={projectId}
+      necessity={necessity}
+      recurrenceForm={recurrenceForm}
+      reminderOffsets={reminderOffsets}
+      requiresConfirmation={requiresConfirmation}
+      resource={resource}
+      routineForm={routineForm}
+      showTimeFields={showTimeFields}
+      spheres={spheres}
+      uploadedIcons={uploadedIcons}
+      workspaceUsers={workspaceUsers}
+      onAssigneeUserIdChange={setAssigneeUserId}
+      onIconChange={setIcon}
+      onPlannedEndTimeChange={setPlannedEndTime}
+      onProjectIdChange={setProjectId}
+      onNecessityChange={setNecessity}
+      onRecurrenceChange={handleRecurrenceChange}
+      onReminderOffsetsChange={setReminderOffsets}
+      onRequiresConfirmationChange={setRequiresConfirmation}
+      onResourceChange={setResource}
+      onRoutineFormChange={setRoutineForm}
+    />
+  )
   return (
     <>
       {hideOpenButton ? null : (
@@ -419,6 +490,7 @@ export function TaskComposer({
 
               <form
                 className={styles.panel}
+                data-checklist={compact || undefined}
                 onSubmit={(event) => {
                   void handleSubmit(event)
                 }}
@@ -436,6 +508,8 @@ export function TaskComposer({
                 <div className={styles.formScroller}>
                   <div className={styles.formColumns}>
                     <TaskComposerPrimaryFields
+                      details={details}
+                      compact={compact}
                       isImportant={isImportant}
                       note={note}
                       plannedDate={plannedDate}
@@ -453,44 +527,19 @@ export function TaskComposer({
                       onPlannedEndTimeChange={setPlannedEndTime}
                       onPlannedStartTimeChange={handlePlannedStartTimeChange}
                       onTitleChange={setTitle}
-                    />
-
-                    <TaskComposerDetailsFields
-                      assigneeUserId={assigneeUserId}
-                      canUseRecurrence={canUseRecurrence}
-                      confirmationFieldId={confirmationFieldId}
-                      icon={icon}
-                      isReminderAvailable={isReminderAvailable}
-                      isRoutineLikeTaskType={isRoutineLikeTaskType}
-                      isSharedWorkspace={Boolean(isSharedWorkspace)}
-                      plannedDate={plannedDate}
-                      plannedEndTime={plannedEndTime}
-                      plannedStartTime={plannedStartTime}
-                      projectId={projectId}
-                      necessity={necessity}
-                      recurrenceForm={recurrenceForm}
-                      reminderOffsets={reminderOffsets}
-                      requiresConfirmation={requiresConfirmation}
-                      resource={resource}
-                      routineForm={routineForm}
-                      showTimeFields={showTimeFields}
-                      spheres={spheres}
-                      uploadedIcons={uploadedIcons}
-                      workspaceUsers={workspaceUsers}
-                      onAssigneeUserIdChange={setAssigneeUserId}
-                      onIconChange={setIcon}
-                      onPlannedEndTimeChange={setPlannedEndTime}
-                      onProjectIdChange={setProjectId}
-                      onNecessityChange={setNecessity}
-                      onRecurrenceChange={handleRecurrenceChange}
-                      onReminderOffsetsChange={setReminderOffsets}
-                      onRequiresConfirmationChange={setRequiresConfirmation}
-                      onResourceChange={setResource}
-                      onRoutineFormChange={setRoutineForm}
-                    />
+                    >
+                      <TaskChecklistEditor
+                        ref={checklistRef}
+                        className={styles.checklist}
+                        value={checklist}
+                        onChange={setChecklist}
+                        disabled={isSubmitting}
+                      />
+                    </TaskComposerPrimaryFields>
                   </div>
 
                   <TaskComposerFooter
+                    onCancel={compact ? cancelComposer : undefined}
                     isSubmitDisabled={!title.trim() || isSubmitting}
                     isSubmitting={isSubmitting}
                     submitLabel={submitLabel}

@@ -12,6 +12,10 @@ export function getCurrentDeviceTime(): string {
   )
 }
 
+export function getInstantMs(instantUtc: string): number {
+  return Date.parse(instantUtc)
+}
+
 export function getStartOfDayMs(localDate: string, timeZone: string): number {
   const midnight = makeFixedZoneDateTime({
     localDate,

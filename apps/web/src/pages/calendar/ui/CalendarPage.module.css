@@ -1533,6 +1533,11 @@
     font-size: clamp(0.88rem, 3.7vw, 1rem);
   }
 
+  .calendarPage[data-calendar-view='schedule'] .periodTitle {
+    white-space: normal;
+    text-wrap: balance;
+  }
+
   .todayButton {
     min-height: 2.18rem;
     padding: 0.42rem 0.58rem;

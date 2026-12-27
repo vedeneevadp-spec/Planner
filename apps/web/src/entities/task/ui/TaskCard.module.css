@@ -376,6 +376,23 @@
   height: 1.9rem;
 }
 
+.button.checklistReady {
+  color: var(--success);
+  border-color: var(--success);
+  background: var(--success-bg);
+}
+
+.button.checklistReady svg {
+  stroke-width: 2.6;
+}
+.resumeStage {
+  min-height: 2.75rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: var(--accent-muted);
+  color: var(--accent-strong);
+}
+
 .dangerButton {
   border-color: var(--danger-border-strong);
   color: var(--warning);
@@ -394,11 +411,22 @@
   z-index: 8;
   display: grid;
   min-width: 11.5rem;
+  max-width: min(16rem, calc(100vw - 1rem));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0.35rem;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: var(--task-action-menu-bg);
   box-shadow: var(--shadow-elevated);
+}
+
+.actionMenu:popover-open {
+  position: fixed;
+  margin: 0;
+  inset: auto;
+  width: 11.5rem;
+  pointer-events: auto;
 }
 
 .detailCard {
@@ -545,7 +573,7 @@
   display: flex;
   align-items: center;
   width: 100%;
-  min-height: 2.25rem;
+  min-height: 2.75rem;
   border: 0;
   border-radius: 10px;
   padding: 0.5rem 0.62rem;
@@ -750,6 +778,12 @@
 }
 
 .editorSection + .editorSection {
+  border-top: 1px solid var(--line);
+}
+.editorColumnPanel .checklist {
+  margin: 0 0.9rem 0.75rem;
+}
+.checklist + .editorSection {
   border-top: 1px solid var(--line);
 }
 
@@ -1009,6 +1043,10 @@
   z-index: 1;
   display: grid;
   width: min(29rem, 100%);
+  max-height: calc(
+    100dvh - 2rem - var(--safe-area-top) - var(--safe-area-bottom)
+  );
+  overflow: auto;
   gap: 1rem;
   border: 1px solid var(--line);
   border-radius: 22px;
@@ -1017,6 +1055,12 @@
   box-shadow: var(--shadow);
 }
 
+.stageRecurrence {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: 0.94rem;
+  line-height: 1.4;
+}
 .nextStageHeader,
 .nextStageActions {
   display: flex;
@@ -1196,8 +1240,13 @@
     padding: 0;
   }
 
-  .editorSection + .editorSection {
+  .editorSection + .editorSection,
+  .checklist + .editorSection {
     border-top: 0;
+  }
+  .editorColumnPanel .checklist {
+    margin: 0;
+    order: 1;
   }
 
   .titleSection {
@@ -1324,5 +1373,15 @@
     width: 1.35rem;
     height: 1.35rem;
     background: rgba(255, 253, 248, 0.12);
+  }
+}
+
+@media (max-width: 340px) {
+  .scheduleSection .editorGridTimeline,
+  .scheduleSection .editorGridPair {
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  }
+  .scheduleSection input[type='date'] {
+    padding-inline: 0.45rem;
   }
 }

@@ -5,9 +5,11 @@ import {
   habitTargetTypeSchema,
   isoWeekdaySchema,
 } from './habit.js'
+import { taskChecklistSchema } from './task-checklist.js'
 import {
   EMERGENCY_FALLBACK_TIME_ZONE,
   getTodayDate,
+  isValidTimeZone,
 } from './time/time.service.js'
 import { generateUuidV7, uuidV7Schema } from './uuid.js'
 
@@ -201,6 +203,8 @@ export const taskRecurrenceInputSchema = z
   )
 
 export const taskSchema = z.object({
+  checklist: taskChecklistSchema.optional(),
+  version: z.number().int().positive().optional(),
   assigneeDisplayName: nullableStringWithDefault,
   assigneeUserId: nullableStringWithDefault,
   authorDisplayName: nullableStringWithDefault,
@@ -247,6 +251,7 @@ export const taskScheduleInputSchema = z.object({
 })
 
 export const newTaskInputSchema = z.object({
+  checklist: taskChecklistSchema.optional(),
   assigneeUserId: nullableStringWithDefault,
   id: uuidV7Schema.optional(),
   title: z.string().min(1),
@@ -274,10 +279,12 @@ export const newTaskInputSchema = z.object({
 export const taskUpdateInputSchema = newTaskInputSchema
   .omit({ id: true })
   .extend({
+    mutationId: uuidV7Schema.optional(),
     expectedVersion: z.number().int().positive().optional(),
   })
 
 export const taskStatusChangeSchema = z.object({
+  confirmedUncheckedIds: z.array(uuidV7Schema).max(200).optional(),
   taskId: z.string(),
   status: taskStatusSchema,
   expectedVersion: z.number().int().positive().optional(),
@@ -294,7 +301,16 @@ export const taskDeleteSchema = z.object({
   expectedVersion: z.number().int().positive().optional(),
 })
 
+// Capture the wall-clock day at the time of the action, even if replay
+// happens after midnight or after the user changes their time zone.
+export const taskCompletionMomentSchema = z.object({
+  instantUtc: z.iso.datetime({ precision: 3 }),
+  timeZone: z.string().trim().min(1).max(100).refine(isValidTimeZone),
+})
+
 export const taskNextStageInputSchema = z.object({
+  completion: taskCompletionMomentSchema.optional(),
+  confirmedUncheckedIds: z.array(uuidV7Schema).max(200).optional(),
   chainId: uuidV7Schema.optional(),
   completeCurrent: z.boolean().optional().default(false),
   expectedVersion: z.number().int().positive().optional(),

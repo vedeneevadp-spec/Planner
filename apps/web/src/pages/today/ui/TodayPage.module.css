@@ -134,6 +134,12 @@
   }
 }
 
+@media (max-width: 820px) {
+  .taskScroll {
+    margin-bottom: min(var(--task-notification-inset, 0px), 50vh);
+  }
+}
+
 @media (max-width: 560px) {
   .todayPage {
     gap: 0;

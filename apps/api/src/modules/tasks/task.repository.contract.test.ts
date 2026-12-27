@@ -33,6 +33,13 @@ defineTaskRepositoryContractSuite({
 
     return Promise.resolve({
       cleanup: () => Promise.resolve(),
+      secondMember: () =>
+        Promise.resolve({
+          ...sharedContext,
+          actorUserId: randomUUID(),
+          role: 'admin' as const,
+          personalWorkspace: null,
+        }),
       personalContext,
       personalWorkspace,
       projectId: randomUUID(),
