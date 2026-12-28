@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   cleanup,
   fireEvent,
@@ -47,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   session: undefined as
     | undefined
     | {
+        actorUserId: string
         userPreferences: {
           sharedTaskAssignedNotificationsEnabled?: boolean
           sharedTaskCreatedNotificationsEnabled?: boolean
@@ -101,6 +103,14 @@ vi.mock('@/shared/lib/offline-sync', () => ({
   useBrowserOffline: () => mocks.browserOffline,
 }))
 
+function renderSettings(client = new QueryClient()) {
+  return render(<NotificationsSettingsPage />, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  })
+}
+
 describe('NotificationsSettingsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -120,6 +130,7 @@ describe('NotificationsSettingsPage', () => {
       sendTestNotification: mocks.sendTestNotification,
     })
     mocks.session = {
+      actorUserId: 'user-1',
       userPreferences: {},
     }
     mocks.sessionPending = false
@@ -135,7 +146,7 @@ describe('NotificationsSettingsPage', () => {
   })
 
   it('enables all three account preferences by default and saves each toggle', async () => {
-    render(<NotificationsSettingsPage />)
+    renderSettings()
 
     const switches = [
       screen.getByRole('switch', {
@@ -164,8 +175,136 @@ describe('NotificationsSettingsPage', () => {
     })
   })
 
+  it('accepts a second switch immediately and saves it even if the first request fails', async () => {
+    let rejectFirst!: (error: Error) => void
+    mocks.mutateAsync.mockReturnValueOnce(
+      new Promise<void>((_, reject) => {
+        rejectFirst = reject
+      }),
+    )
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { rerender } = renderSettings()
+    const created = screen.getByRole('switch', {
+      name: 'Новые задачи в общих пространствах',
+    })
+    const assigned = screen.getByRole('switch', {
+      name: 'Задачи, назначенные мне',
+    })
+    const review = screen.getByRole('switch', {
+      name: 'Задачи, готовые к проверке',
+    })
+
+    fireEvent.click(created)
+    await waitFor(() => expect(mocks.mutateAsync).toHaveBeenCalledOnce())
+    mocks.updatePending = true
+    rerender(<NotificationsSettingsPage />)
+    expect(created).toBeDisabled()
+    expect(assigned).toBeEnabled()
+    fireEvent.click(assigned)
+    await waitFor(() =>
+      expect(assigned).toHaveAttribute('aria-checked', 'false'),
+    )
+    expect(review).toBeEnabled()
+    expect(mocks.mutateAsync).toHaveBeenCalledOnce()
+
+    rejectFirst(new Error('Save failed'))
+    expect(
+      await screen.findByText(/Не удалось сохранить настройку/),
+    ).toBeVisible()
+    expect(created).toHaveAttribute('aria-checked', 'true')
+    expect(mocks.mutateAsync).toHaveBeenNthCalledWith(2, {
+      sharedTaskAssignedNotificationsEnabled: false,
+    })
+  })
+
+  it('keeps pending switches and the order of writes when returning to settings', async () => {
+    const client = new QueryClient()
+    let finishFirst!: () => void
+    let finishSecond!: () => void
+    mocks.mutateAsync
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishFirst = resolve
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishSecond = resolve
+          }),
+      )
+    const page = renderSettings(client)
+    for (const control of screen.getAllByRole('switch')) {
+      fireEvent.click(control)
+    }
+    await waitFor(() => expect(mocks.mutateAsync).toHaveBeenCalledOnce())
+    page.unmount()
+
+    renderSettings(client)
+    for (const control of screen.getAllByRole('switch')) {
+      expect(control).toHaveAttribute('aria-checked', 'false')
+      expect(control).toBeDisabled()
+    }
+
+    mocks.session = {
+      actorUserId: 'user-1',
+      userPreferences: { sharedTaskCreatedNotificationsEnabled: false },
+    }
+    finishFirst()
+    const created = screen.getByRole('switch', {
+      name: 'Новые задачи в общих пространствах',
+    })
+    await waitFor(() => expect(created).toBeEnabled())
+    fireEvent.click(created)
+    await waitFor(() => expect(created).toHaveAttribute('aria-checked', 'true'))
+    expect(mocks.mutateAsync).toHaveBeenCalledTimes(2)
+    finishSecond()
+    await waitFor(() => expect(mocks.mutateAsync).toHaveBeenCalledTimes(4))
+    expect(mocks.mutateAsync.mock.calls.map(([patch]) => patch)).toEqual([
+      { sharedTaskCreatedNotificationsEnabled: false },
+      { sharedTaskAssignedNotificationsEnabled: false },
+      { sharedTaskReadyForReviewNotificationsEnabled: false },
+      { sharedTaskCreatedNotificationsEnabled: true },
+    ])
+  })
+
+  it('reports a failed write on the reopened page and isolates other accounts', async () => {
+    const client = new QueryClient()
+    let reject!: (error: Error) => void
+    mocks.mutateAsync.mockReturnValueOnce(
+      new Promise<void>((_, rejectSave) => {
+        reject = rejectSave
+      }),
+    )
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const { unmount } = renderSettings(client)
+    const assigned = () =>
+      screen.getByRole('switch', { name: 'Задачи, назначенные мне' })
+    fireEvent.click(assigned())
+    await waitFor(() => expect(mocks.mutateAsync).toHaveBeenCalledOnce())
+    unmount()
+
+    mocks.session = { actorUserId: 'user-2', userPreferences: {} }
+    const other = renderSettings(client)
+    expect(assigned()).toBeEnabled()
+    expect(assigned()).toHaveAttribute('aria-checked', 'true')
+    other.unmount()
+
+    mocks.session = { actorUserId: 'user-1', userPreferences: {} }
+    renderSettings(client)
+    expect(assigned()).toBeDisabled()
+    reject(new Error('Save failed'))
+    expect(
+      await screen.findByText(/Не удалось сохранить настройку/),
+    ).toBeVisible()
+    expect(assigned()).toBeEnabled()
+    expect(assigned()).toHaveAttribute('aria-checked', 'true')
+  })
+
   it('renders saved disabled preferences', () => {
     mocks.session = {
+      actorUserId: 'user-1',
       userPreferences: {
         sharedTaskAssignedNotificationsEnabled: false,
         sharedTaskCreatedNotificationsEnabled: false,
@@ -173,7 +312,7 @@ describe('NotificationsSettingsPage', () => {
       },
     }
 
-    render(<NotificationsSettingsPage />)
+    renderSettings()
 
     for (const control of screen.getAllByRole('switch')) {
       expect(control).toHaveAttribute('aria-checked', 'false')
@@ -183,7 +322,7 @@ describe('NotificationsSettingsPage', () => {
   it('keeps account switches read-only while offline', () => {
     mocks.browserOffline = true
 
-    render(<NotificationsSettingsPage />)
+    renderSettings()
 
     expect(screen.getByText('Нет подключения')).toBeVisible()
     for (const control of screen.getAllByRole('switch')) {
@@ -195,7 +334,7 @@ describe('NotificationsSettingsPage', () => {
     mocks.isAndroidPushNotificationsRuntime.mockReturnValue(true)
     mocks.getNativePushPermissionStatus.mockResolvedValue('granted')
 
-    render(<NotificationsSettingsPage />)
+    renderSettings()
 
     const testButton = await screen.findByRole('button', {
       name: 'Отправить тестовое уведомление',
@@ -221,7 +360,7 @@ describe('NotificationsSettingsPage', () => {
     mocks.isAndroidPushNotificationsRuntime.mockReturnValue(true)
     mocks.getNativePushPermissionStatus.mockResolvedValue('prompt')
 
-    render(<NotificationsSettingsPage />)
+    renderSettings()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Разрешить' }))
 
@@ -232,7 +371,7 @@ describe('NotificationsSettingsPage', () => {
   })
 
   it('explains that native delivery controls are Android-only on web', () => {
-    render(<NotificationsSettingsPage />)
+    renderSettings()
 
     expect(
       screen.getByText(/доступны в приложении Chaotika для Android/),
@@ -249,7 +388,7 @@ describe('NotificationsSettingsPage', () => {
     mocks.isAndroidPushNotificationsRuntime.mockReturnValue(true)
     mocks.getNativePushPermissionStatus.mockResolvedValue('denied')
 
-    render(<NotificationsSettingsPage />)
+    renderSettings()
     fireEvent.click(
       await screen.findByRole('button', { name: 'Открыть настройки' }),
     )
@@ -267,7 +406,7 @@ describe('NotificationsSettingsPage', () => {
     )
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-    render(<NotificationsSettingsPage />)
+    renderSettings()
     const button = await screen.findByRole('button', {
       name: 'Открыть настройки',
     })

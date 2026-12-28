@@ -13,6 +13,7 @@ import {
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { PlannerSearchButton } from './PlannerSearchButton'
 import PlannerSearchDialog from './PlannerSearchDialog'
 
 const mocks = vi.hoisted(() => ({ search: vi.fn(), shared: false }))
@@ -66,6 +67,17 @@ describe('PlannerSearchDialog', () => {
   afterEach(() => {
     cleanup()
     onlineManager.setOnline(true)
+  })
+  it('focuses the input on the first click before the next keystroke', () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <PlannerSearchButton />
+      </QueryClientProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Поиск по Планнеру' }))
+
+    expect(screen.getByRole('searchbox')).toHaveFocus()
   })
   it('closes with Escape while the search input is focused', () => {
     const { onClose } = renderSearch()

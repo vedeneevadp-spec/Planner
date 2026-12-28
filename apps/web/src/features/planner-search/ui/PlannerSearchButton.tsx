@@ -1,9 +1,9 @@
-import { lazy, Suspense, useState } from 'react'
+import { useState } from 'react'
 
 import { usePlannerSession, useSessionAuth } from '@/features/session'
 import { SearchIcon } from '@/shared/ui/Icon'
 
-const PlannerSearchDialog = lazy(() => import('./PlannerSearchDialog'))
+import PlannerSearchDialog from './PlannerSearchDialog'
 
 export function PlannerSearchButton({ className }: { className?: string }) {
   const [open, setOpen] = useState(false)
@@ -21,12 +21,10 @@ export function PlannerSearchButton({ className }: { className?: string }) {
         <SearchIcon size={17} />
       </button>
       {open ? (
-        <Suspense fallback={null}>
-          <PlannerSearchDialog
-            key={`${session?.workspaceId}:${sessionVersion}`}
-            onClose={() => setOpen(false)}
-          />
-        </Suspense>
+        <PlannerSearchDialog
+          key={`${session?.workspaceId}:${sessionVersion}`}
+          onClose={() => setOpen(false)}
+        />
       ) : null}
     </>
   )
