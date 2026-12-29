@@ -3,7 +3,16 @@ import type {
   WorkspaceRole,
   WorkspaceUserRecord,
 } from '@planner/contracts'
-import { type ReactNode, useCallback, useId, useState } from 'react'
+import {
+  memo,
+  type ReactNode,
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 
 import type { Sphere } from '@/entities/sphere'
 import type { Task, TaskStatus, TaskUpdateInput } from '@/entities/task'
@@ -12,8 +21,11 @@ import type { UploadedIconAsset } from '@/shared/ui/Icon'
 
 import { TaskCard } from './TaskCard'
 import styles from './TaskSection.module.css'
+import { useTaskCardSizes } from './useTaskCardSizes'
 
 type TaskCardVariant = 'card' | 'compact'
+
+const SectionTaskCard = memo(TaskCard)
 
 export interface TaskSectionProps {
   title: string
@@ -64,9 +76,9 @@ export function TaskSection({
   isSharedWorkspace = false,
   sharedWorkspaceGroupRole,
   sharedWorkspaceRole,
-  spheres = [],
-  uploadedIcons = [],
-  workspaceUsers = [],
+  spheres,
+  uploadedIcons,
+  workspaceUsers,
   emptyMessage,
   defaultCollapsed = false,
   extraItemCount = 0,
@@ -77,15 +89,28 @@ export function TaskSection({
   tone = 'default',
   isTaskPending,
   openTaskId,
-  onCreateNextStage,
-  onCopyToPersonal,
-  onDetachFromChain,
-  onMoveToPersonal,
-  onSetStatus,
-  onSetPlannedDate,
-  onUpdate,
-  onRemove,
+  ...actions
 }: TaskSectionProps) {
+  // Keep the callbacks stable across planner updates, but always run the
+  // handlers from the last committed render (including workspace changes).
+  const latest = useRef(actions)
+  useLayoutEffect(() => {
+    latest.current = actions
+  })
+  const handlers = useMemo<typeof actions>(
+    () => ({
+      onCreateNextStage: (...args) =>
+        latest.current.onCreateNextStage?.(...args),
+      onCopyToPersonal: (id) => latest.current.onCopyToPersonal?.(id),
+      onDetachFromChain: (id) => latest.current.onDetachFromChain?.(id),
+      onMoveToPersonal: (id) => latest.current.onMoveToPersonal?.(id),
+      onSetStatus: (...args) => latest.current.onSetStatus(...args),
+      onSetPlannedDate: (...args) => latest.current.onSetPlannedDate(...args),
+      onUpdate: (...args) => latest.current.onUpdate(...args),
+      onRemove: (id) => latest.current.onRemove(id),
+    }),
+    [],
+  )
   const containsOpenTask = Boolean(
     openTaskId && tasks.some((task) => task.id === openTaskId),
   )
@@ -99,6 +124,24 @@ export function TaskSection({
   const headingId = useId()
   const itemCount = tasks.length + extraItemCount
   const isCompactList = taskCardVariant === 'compact'
+  const sphereForTask = useMemo(() => {
+    const byId = new Map(spheres?.map((sphere) => [sphere.id, sphere]))
+    return (task: Task) =>
+      task.projectId ? byId.get(task.projectId) : undefined
+  }, [spheres])
+  const stack = useTaskCardSizes(
+    tasks,
+    taskCardVariant,
+    isCollapsed,
+    isCompactList || isSharedWorkspace ? undefined : sphereForTask,
+  )
+  const cardActions = {
+    ...handlers,
+    onCreateNextStage: actions.onCreateNextStage && handlers.onCreateNextStage,
+    onCopyToPersonal: actions.onCopyToPersonal && handlers.onCopyToPersonal,
+    onDetachFromChain: actions.onDetachFromChain && handlers.onDetachFromChain,
+    onMoveToPersonal: actions.onMoveToPersonal && handlers.onMoveToPersonal,
+  }
   const handleActionMenuOpenChange = useCallback(
     (taskId: string, isOpen: boolean) => {
       setOpenActionMenuTaskId((currentTaskId) => {
@@ -155,21 +198,20 @@ export function TaskSection({
             <p className={styles.emptyCopy}>{emptyMessage}</p>
           ) : (
             <div
+              ref={stack}
               className={cx(styles.stack, isCompactList && styles.compactStack)}
             >
               {tasks.map((task) => (
-                <TaskCard
+                <SectionTaskCard
                   key={task.id}
-                  allTasks={allTasks}
+                  allTasks={task.chainId ? allTasks : undefined}
                   task={task}
                   variant={taskCardVariant}
                   todayKey={todayKey}
                   tomorrowKey={tomorrowKey}
                   spheres={spheres}
-                  sphere={spheres.find(
-                    (sphere) => sphere.id === task.projectId,
-                  )}
-                  isPending={isTaskPending?.(task.id)}
+                  sphere={sphereForTask(task)}
+                  isPending={isTaskPending?.(task.id) ?? false}
                   isSharedWorkspace={isSharedWorkspace}
                   currentActorUserId={currentActorUserId}
                   sharedWorkspaceGroupRole={sharedWorkspaceGroupRole}
@@ -178,14 +220,9 @@ export function TaskSection({
                   workspaceUsers={workspaceUsers}
                   tone={tone}
                   openViewer={task.id === openTaskId}
-                  onCreateNextStage={onCreateNextStage}
-                  onCopyToPersonal={onCopyToPersonal}
-                  onDetachFromChain={onDetachFromChain}
-                  onMoveToPersonal={onMoveToPersonal}
-                  onRemove={onRemove}
-                  onSetPlannedDate={onSetPlannedDate}
-                  onSetStatus={onSetStatus}
-                  onUpdate={onUpdate}
+                  {...(task.id === openActionMenuTaskId
+                    ? actions
+                    : cardActions)}
                   onActionMenuOpenChange={handleActionMenuOpenChange}
                 />
               ))}

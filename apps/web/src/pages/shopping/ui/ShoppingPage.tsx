@@ -99,6 +99,12 @@ export function ShoppingPage() {
     () => filterShoppingItems(completedItems, filters),
     [completedItems, filters],
   )
+  // Keep the full list mounted across filter changes, but don't build hidden
+  // rows when opening a filtered URL directly.
+  const showAll = !hasActiveShoppingFilters(filters)
+  const [hasShownAll, setHasShownAll] = useState(showAll)
+  if (showAll && !hasShownAll) setHasShownAll(true)
+
   const completedEmptyMessage =
     completedItems.length === 0 ? 'Куплено пусто.' : 'По фильтру пусто.'
   const errorMessage = useMemo(
@@ -333,7 +339,11 @@ export function ShoppingPage() {
     )
   }
 
-  function renderItemRow(item: ShoppingListItem, isCompleted: boolean) {
+  function renderItemRow(
+    item: ShoppingListItem,
+    isCompleted: boolean,
+    hidden: boolean,
+  ) {
     const category = getShoppingCategoryOption(item.shoppingCategory)
     const productUrl =
       item.productUrl && shoppingProductUrlSchema.safeParse(item.productUrl)
@@ -345,6 +355,7 @@ export function ShoppingPage() {
     return (
       <div
         key={item.id}
+        hidden={hidden}
         className={cx(styles.itemRow, isCompleted && styles.itemRowCompleted)}
         aria-busy={isItemPending}
       >
@@ -461,19 +472,31 @@ export function ShoppingPage() {
     )
   }
 
-  function renderCompletedPanelContent() {
-    if (shoppingListQuery.isLoading) {
-      return null
-    }
-
-    if (filteredCompletedItems.length === 0) {
-      return <p className={styles.emptyCopy}>{completedEmptyMessage}</p>
-    }
-
+  function renderItems(
+    items: ShoppingListItem[],
+    filtered: ShoppingListItem[],
+    isCompleted: boolean,
+    emptyMessage: string,
+  ) {
+    const rows = hasShownAll ? items : filtered
+    const empty = filtered.length === 0
+    const visible =
+      !empty && filtered.length < rows.length ? new Set(filtered) : null
     return (
-      <div className={styles.itemList}>
-        {filteredCompletedItems.map((item) => renderItemRow(item, true))}
-      </div>
+      <>
+        {empty ? <p className={styles.emptyCopy}>{emptyMessage}</p> : null}
+        {rows.length > 0 ? (
+          <div className={styles.itemList} hidden={empty}>
+            {rows.map((item) =>
+              renderItemRow(
+                item,
+                isCompleted,
+                visible ? !visible.has(item) : false,
+              ),
+            )}
+          </div>
+        ) : null}
+      </>
     )
   }
 
@@ -602,14 +625,13 @@ export function ShoppingPage() {
         <section className={styles.panel} aria-label="Актуальные покупки">
           {shoppingListQuery.isLoading ? (
             <p className={styles.emptyCopy}>Загружаем список...</p>
-          ) : filteredActiveItems.length === 0 ? (
-            <p className={styles.emptyCopy}>
-              {activeItems.length === 0 ? 'Список пуст.' : 'По фильтру пусто.'}
-            </p>
           ) : (
-            <div className={styles.itemList}>
-              {filteredActiveItems.map((item) => renderItemRow(item, false))}
-            </div>
+            renderItems(
+              activeItems,
+              filteredActiveItems,
+              false,
+              activeItems.length === 0 ? 'Список пуст.' : 'По фильтру пусто.',
+            )
           )}
         </section>
 
@@ -618,7 +640,14 @@ export function ShoppingPage() {
           aria-label="Купленные покупки"
           data-empty={filteredCompletedItems.length === 0 ? 'true' : undefined}
         >
-          {renderCompletedPanelContent()}
+          {shoppingListQuery.isLoading
+            ? null
+            : renderItems(
+                completedItems,
+                filteredCompletedItems,
+                true,
+                completedEmptyMessage,
+              )}
         </section>
       </div>
     </section>

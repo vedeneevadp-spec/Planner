@@ -7,7 +7,7 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react'
-import { MemoryRouter } from 'react-router'
+import { Link, MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ShoppingPage } from './ShoppingPage'
@@ -338,6 +338,45 @@ describe('ShoppingPage', () => {
 
     expect(screen.getByText('Молоко')).toBeVisible()
     expect(screen.queryByText('Губки')).not.toBeInTheDocument()
+  })
+
+  it('reuses shopping rows across filters and keeps hidden actions inaccessible', async () => {
+    mocks.useShoppingListSummary.mockReturnValue(
+      createShoppingListSummary({
+        activeItems: [
+          createShoppingItem({ id: 'milk', text: 'Молоко' }),
+          createShoppingItem({ id: 'bread', text: 'Хлеб', isFavorite: true }),
+        ],
+        completedItems: [
+          createShoppingItem({ id: 'tea', text: 'Чай', status: 'archived' }),
+        ],
+      }),
+    )
+    render(
+      <MemoryRouter initialEntries={['/shopping']}>
+        <Link to="/shopping?shoppingFavorite=1">Избранное</Link>
+        <Link to="/shopping?shoppingUrgent=1">Срочно</Link>
+        <Link to="/shopping">Все</Link>
+        <ShoppingPage />
+      </MemoryRouter>,
+    )
+
+    const milk = screen.getByRole('checkbox', { name: /Молоко/ })
+    const tea = screen.getByRole('checkbox', { name: /Чай/ })
+    fireEvent.click(screen.getByText('Избранное'))
+    expect(await screen.findByText('По фильтру пусто.')).toBeInTheDocument()
+    expect(screen.getAllByRole('checkbox')).toHaveLength(1)
+    expect(screen.getByText('Хлеб')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Удалить Молоко' })).toBeNull()
+
+    fireEvent.click(screen.getByText('Срочно'))
+    await waitFor(() =>
+      expect(screen.queryAllByRole('checkbox')).toHaveLength(0),
+    )
+    fireEvent.click(screen.getByText('Все'))
+    expect(await screen.findByRole('checkbox', { name: /Молоко/ })).toBe(milk)
+    expect(screen.getByRole('checkbox', { name: /Чай/ })).toBe(tea)
+    expect(tea).toBeChecked()
   })
 
   it('opens a shared product link independently from marking the purchase complete', () => {

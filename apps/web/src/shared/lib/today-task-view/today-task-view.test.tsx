@@ -73,6 +73,22 @@ describe('today-task-view', () => {
     })
   })
 
+  it('skips the intermediate render while the URL still selects the same view', () => {
+    setStoredTodayTaskView('list')
+    const renderView = vi.fn((search: string) =>
+      useTodayTaskView(new URLSearchParams(search)),
+    )
+    const { result, rerender } = renderHook(renderView, {
+      initialProps: 'taskView=list',
+    })
+    renderView.mockClear()
+    act(() => setStoredTodayTaskView('cards'))
+    expect(renderView).not.toHaveBeenCalled()
+    expect(result.current).toBe('list')
+    rerender('')
+    expect(result.current).toBe('cards')
+  })
+
   it('falls back to the stored view for an invalid URL value', () => {
     setStoredTodayTaskView('list')
 

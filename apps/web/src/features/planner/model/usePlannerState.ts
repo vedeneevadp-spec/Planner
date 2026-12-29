@@ -28,6 +28,7 @@ import type {
 } from '@/entities/sphere'
 import type {
   NewTaskInput,
+  Task,
   TaskScheduleInput,
   TaskStatus,
   TaskUpdateInput,
@@ -419,14 +420,21 @@ export function usePlannerState(
       ),
     [taskTemplatesQuery.data],
   )
+  // Query data is immutable. Preserve unchanged cards when one record changes,
+  // and recompute displayed dates and times whenever the planner zone changes.
+  const projectTask = useMemo(() => {
+    const projections = new WeakMap<TaskRecord, Task>()
+    return (record: TaskRecord) => {
+      const cached = projections.get(record)
+      if (cached) return cached
+      const task = toPlannerTask(record, plannerTimeZone)
+      projections.set(record, task)
+      return task
+    }
+  }, [plannerTimeZone])
   const tasks = useMemo(
-    () =>
-      sortTasks(
-        (tasksQuery.data ?? []).map((task) =>
-          toPlannerTask(task, plannerTimeZone),
-        ),
-      ),
-    [plannerTimeZone, tasksQuery.data],
+    () => sortTasks((tasksQuery.data ?? []).map(projectTask)),
+    [projectTask, tasksQuery.data],
   )
 
   function setTaskPending(taskId: string, isPending: boolean): void {

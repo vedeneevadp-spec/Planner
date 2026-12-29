@@ -1,3 +1,9 @@
+import {
+  type MutationState,
+  useMutation,
+  useMutationState,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 
 import {
@@ -19,6 +25,10 @@ type NotificationPreferenceKey =
   | 'sharedTaskAssignedNotificationsEnabled'
   | 'sharedTaskCreatedNotificationsEnabled'
   | 'sharedTaskReadyForReviewNotificationsEnabled'
+
+type NotificationPreferences = Partial<
+  Record<NotificationPreferenceKey, boolean>
+>
 
 type NativePushPermissionStatus =
   'denied' | 'granted' | 'prompt' | 'prompt-with-rationale' | 'unavailable'
@@ -71,6 +81,44 @@ export function NotificationsSettingsPage() {
   const serverSettingsDisabled =
     isBrowserOffline || !readiness.canWriteProtectedData
 
+  // Serialize the entire optimistic update and rollback across route changes.
+  const preferenceScope = `notification-preferences:${session?.actorUserId}`
+  const mutationKey = [preferenceScope]
+  const mutationCache = useQueryClient().getMutationCache()
+  const savePreference = useMutation({
+    mutationKey,
+    scope: { id: preferenceScope },
+    mutationFn: (patch: NotificationPreferences) =>
+      updatePreferences.mutateAsync(patch),
+  })
+  const pendingWrites = useMutationState<
+    MutationState<unknown, Error, NotificationPreferences>
+  >({ filters: { mutationKey, status: 'pending' } })
+  const pendingPreferences: NotificationPreferences = {}
+  for (const write of pendingWrites) {
+    Object.assign(pendingPreferences, write.variables)
+  }
+
+  // The page that initiated a failed write may have already unmounted.
+  useEffect(() => {
+    return mutationCache.subscribe((event) => {
+      if (
+        event.type === 'updated' &&
+        event.action.type === 'error' &&
+        event.mutation.options.scope?.id === preferenceScope
+      ) {
+        console.warn(
+          'Failed to update notification preference.',
+          event.action.error,
+        )
+        setFeedback({
+          kind: 'error',
+          text: 'Не удалось сохранить настройку. Повторите попытку.',
+        })
+      }
+    })
+  }, [mutationCache, preferenceScope])
+
   useEffect(() => {
     if (!isAndroid) {
       return
@@ -115,7 +163,7 @@ export function NotificationsSettingsPage() {
     }
   }, [isAndroid])
 
-  async function updateNotificationPreference(
+  function updateNotificationPreference(
     key: NotificationPreferenceKey,
     enabled: boolean,
   ) {
@@ -124,18 +172,7 @@ export function NotificationsSettingsPage() {
     }
 
     setFeedback(null)
-
-    try {
-      await updatePreferences.mutateAsync({
-        [key]: enabled,
-      })
-    } catch (error) {
-      console.warn('Failed to update notification preference.', error)
-      setFeedback({
-        kind: 'error',
-        text: 'Не удалось сохранить настройку. Повторите попытку.',
-      })
-    }
+    savePreference.mutate({ [key]: enabled })
   }
 
   async function requestPermission() {
@@ -282,12 +319,19 @@ export function NotificationsSettingsPage() {
             {NOTIFICATION_SETTINGS.map((setting) => (
               <SettingsSwitch
                 key={setting.key}
-                checked={session.userPreferences[setting.key] ?? true}
+                checked={
+                  pendingPreferences[setting.key] ??
+                  session.userPreferences[setting.key] ??
+                  true
+                }
                 description={setting.description}
-                disabled={serverSettingsDisabled || updatePreferences.isPending}
+                disabled={
+                  serverSettingsDisabled ||
+                  pendingPreferences[setting.key] !== undefined
+                }
                 label={setting.label}
                 onCheckedChange={(enabled) => {
-                  void updateNotificationPreference(setting.key, enabled)
+                  updateNotificationPreference(setting.key, enabled)
                 }}
               />
             ))}

@@ -103,6 +103,17 @@ describe('SelfCarePage states', () => {
 
   afterEach(() => {
     cleanup()
+    vi.useRealTimers()
+  })
+
+  it('shows analytics as soon as the tab module and data are ready', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    renderPage('/self-care?tab=analytics')
+    expect(screen.getByText('Загружаем аналитику')).toBeInTheDocument()
+
+    await vi.dynamicImportSettled()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(screen.getByText('За выбранный период')).toBeVisible()
   })
 
   it('offers previous periods and a direct history date even when the period is empty', () => {

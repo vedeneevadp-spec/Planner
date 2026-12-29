@@ -12,36 +12,46 @@ import type { Task } from '@/entities/task'
 
 import { TaskSection } from './TaskSection'
 
+const rendered = vi.hoisted(() => vi.fn())
+
 vi.mock('./TaskCard', () => ({
   TaskCard: ({
     isPending,
     onActionMenuOpenChange,
+    onSetStatus,
     sphere,
     task,
   }: {
     isPending?: boolean
     onActionMenuOpenChange: (taskId: string, isOpen: boolean) => void
+    onSetStatus: (taskId: string, status: 'done') => void
     sphere?: { name: string }
     task: Task
-  }) => (
-    <article data-testid={`task-${task.id}`}>
-      <span>{task.title}</span>
-      <span>{sphere?.name ?? 'no-project'}</span>
-      <span>{isPending ? 'pending' : 'ready'}</span>
-      <button
-        type="button"
-        onClick={() => onActionMenuOpenChange(task.id, true)}
-      >
-        open {task.title}
-      </button>
-      <button
-        type="button"
-        onClick={() => onActionMenuOpenChange(task.id, false)}
-      >
-        close {task.title}
-      </button>
-    </article>
-  ),
+  }) => {
+    rendered(task.id)
+    return (
+      <article data-testid={`task-${task.id}`}>
+        <button type="button" onClick={() => onSetStatus(task.id, 'done')}>
+          complete {task.title}
+        </button>
+        <span>{task.title}</span>
+        <span>{sphere?.name ?? 'no-project'}</span>
+        <span>{isPending ? 'pending' : 'ready'}</span>
+        <button
+          type="button"
+          onClick={() => onActionMenuOpenChange(task.id, true)}
+        >
+          open {task.title}
+        </button>
+        <button
+          type="button"
+          onClick={() => onActionMenuOpenChange(task.id, false)}
+        >
+          close {task.title}
+        </button>
+      </article>
+    )
+  },
 }))
 
 function createTask(overrides: Partial<Task> = {}): Task {
@@ -95,6 +105,121 @@ function renderTaskSection(
 describe('TaskSection', () => {
   afterEach(() => {
     cleanup()
+    rendered.mockClear()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('only reuses measured heights for the same task and layout', () => {
+    vi.useFakeTimers()
+    const portrait = { matches: true }
+    const narrow = { matches: false }
+    vi.stubGlobal('matchMedia', (query: string) =>
+      query === '(orientation: portrait)' ? portrait : narrow,
+    )
+    type Measurement = Pick<ResizeObserverEntry, 'target' | 'contentRect'>
+    let report: (entries: Measurement[]) => void
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: typeof report) {
+          report = callback
+        }
+        observe = vi.fn()
+        unobserve = vi.fn()
+        disconnect = vi.fn()
+      },
+    )
+    const task = createTask()
+    const card = () => screen.getByTestId('task-task-1')
+    type Visibility = Pick<
+      IntersectionObserverEntry,
+      'target' | 'isIntersecting'
+    >
+    let reportVisibility!: (entries: Visibility[]) => void
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        constructor(callback: typeof reportVisibility) {
+          reportVisibility = callback
+        }
+        observe = vi.fn()
+        disconnect = vi.fn()
+      },
+    )
+    const first = renderTaskSection({ tasks: [task] })
+    function measure(width: number, height: number, beforePaint?: () => void) {
+      report([
+        { target: card(), contentRect: new DOMRect(0, 0, width, height) },
+      ])
+      beforePaint?.()
+      vi.advanceTimersToNextFrame()
+    }
+
+    expect(card()).not.toHaveAttribute('data-measured')
+    measure(300, 127.5, () => {
+      // Rotation can happen between the measurement and the next frame.
+      portrait.matches = false
+    })
+    expect(card()).not.toHaveAttribute('data-measured')
+    reportVisibility([{ target: card(), isIntersecting: false }])
+    expect(card()).toHaveAttribute('data-measured', 'portrait')
+    expect(card().style.containIntrinsicBlockSize).toBe('127.5px')
+    first.unmount()
+    const list = renderTaskSection({
+      tasks: [task],
+      taskCardVariant: 'compact',
+    })
+    expect(card()).not.toHaveAttribute('data-measured')
+    measure(300, 32)
+    list.unmount()
+    const tiles = renderTaskSection({ tasks: [task] })
+    expect(card().style.containIntrinsicBlockSize).toBe('127.5px')
+    measure(280, 127.5)
+    expect(card()).not.toHaveAttribute('data-measured')
+    measure(280, 160)
+    expect(card().style.containIntrinsicBlockSize).toBe('160px')
+    expect(card()).toHaveAttribute('data-measured', 'landscape')
+    narrow.matches = true
+    measure(280, 160)
+    expect(card()).toHaveAttribute('data-measured', 'landscape-narrow')
+    reportVisibility([{ target: card(), isIntersecting: true }])
+    expect(card()).not.toHaveAttribute('data-measured')
+    tiles.unmount()
+    renderTaskSection({ tasks: [{ ...task, title: 'Другой заголовок' }] })
+    expect(card()).not.toHaveAttribute('data-measured')
+  })
+
+  it('only renders changed cards and uses the latest action on unchanged ones', () => {
+    const first = createTask({ title: 'Первая' })
+    const second = createTask({ id: 'task-2', title: 'Вторая' })
+    const props = {
+      title: 'Сегодня',
+      emptyMessage: '',
+      todayKey: '2026-04-23',
+      tomorrowKey: '2026-04-24',
+      onRemove: vi.fn(),
+      onSetPlannedDate: vi.fn(),
+      onUpdate: vi.fn(() => Promise.resolve(true)),
+    }
+    const { rerender } = render(
+      <TaskSection {...props} tasks={[first, second]} onSetStatus={vi.fn()} />,
+    )
+    rendered.mockClear()
+    const latest = vi.fn()
+    rerender(
+      <TaskSection
+        {...props}
+        tasks={[first, { ...second, title: 'Обновлено' }]}
+        isTaskPending={(id) => id === second.id}
+        onSetStatus={latest}
+      />,
+    )
+    expect(screen.getByTestId('task-task-2')).toHaveTextContent('Обновлено')
+    expect(screen.getByTestId('task-task-2')).toHaveTextContent('pending')
+    fireEvent.click(screen.getByRole('button', { name: 'complete Первая' }))
+    expect(latest).toHaveBeenCalledWith(first.id, 'done')
+    expect(rendered.mock.calls).toEqual([[second.id]])
   })
 
   it('shows empty copy and collapses content', () => {

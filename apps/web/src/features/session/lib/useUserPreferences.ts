@@ -2,7 +2,11 @@ import type {
   SessionResponse,
   UserPreferencesUpdateInput,
 } from '@planner/contracts'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  type QueryFilters,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query'
 
 import { plannerApiConfig } from '@/shared/config/planner-api'
 
@@ -23,8 +27,20 @@ export function useUpdateUserPreferences() {
   const sessionQuery = usePlannerSession()
   const session = sessionQuery.data
   const queryClient = useQueryClient()
+  const actorUserId = session?.actorUserId
+  // Preferences span workspaces, but a pending save can outlive its account.
+  const actorSessionQueries: QueryFilters = {
+    queryKey: ['planner', 'session'],
+    predicate: ({ state: { data } }) =>
+      actorUserId !== undefined &&
+      typeof data === 'object' &&
+      data !== null &&
+      'actorUserId' in data &&
+      data.actorUserId === actorUserId,
+  }
 
   return useMutation({
+    mutationKey: ['planner', 'user-preferences', actorUserId],
     mutationFn: async (input: UserPreferencesUpdateInput) => {
       if (!session) {
         throw new Error('Planner session is required to update preferences.')
@@ -41,16 +57,13 @@ export function useUpdateUserPreferences() {
       ).updateUserPreferences(input)
     },
     onMutate: async (input): Promise<UserPreferencesMutationContext> => {
-      await queryClient.cancelQueries({ queryKey: ['planner', 'session'] })
+      await queryClient.cancelQueries(actorSessionQueries)
 
-      const previousSessions = queryClient.getQueriesData<SessionResponse>({
-        queryKey: ['planner', 'session'],
-      })
+      const previousSessions =
+        queryClient.getQueriesData<SessionResponse>(actorSessionQueries)
 
       queryClient.setQueriesData<SessionResponse>(
-        {
-          queryKey: ['planner', 'session'],
-        },
+        actorSessionQueries,
         (current) =>
           current
             ? {
@@ -98,14 +111,16 @@ export function useUpdateUserPreferences() {
     },
     onError: (_error, _input, context) => {
       for (const [queryKey, snapshot] of context?.previousSessions ?? []) {
-        queryClient.setQueryData(queryKey, snapshot)
+        queryClient.setQueryData<SessionResponse>(queryKey, (current) =>
+          current && snapshot && current.actorUserId === snapshot.actorUserId
+            ? { ...current, userPreferences: snapshot.userPreferences }
+            : undefined,
+        )
       }
     },
     onSuccess: async (preferences) => {
       queryClient.setQueriesData<SessionResponse>(
-        {
-          queryKey: ['planner', 'session'],
-        },
+        actorSessionQueries,
         (current) =>
           current
             ? {
@@ -114,9 +129,7 @@ export function useUpdateUserPreferences() {
               }
             : current,
       )
-      await queryClient.invalidateQueries({
-        queryKey: ['planner', 'session'],
-      })
+      await queryClient.invalidateQueries(actorSessionQueries)
     },
   })
 }

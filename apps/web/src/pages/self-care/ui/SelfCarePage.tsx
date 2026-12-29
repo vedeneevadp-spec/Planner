@@ -15,6 +15,7 @@ import {
   useSelfCareOfflineQueue,
 } from '@/features/self-care'
 import { useSessionAuth, useSessionFeatureReadiness } from '@/features/session'
+import { deferComponent } from '@/shared/lib/deferComponent'
 import {
   isBrowserRetryableOfflineError,
   useBrowserOffline,
@@ -95,10 +96,18 @@ const SelfCareSettingsTab = lazy(() =>
   })),
 )
 
-const SelfCareAnalyticsTab = lazy(() =>
-  import('./SelfCarePage.analytics').then((module) => ({
-    default: module.SelfCareAnalyticsTab,
-  })),
+const SelfCareAnalyticsTab = deferComponent(
+  () =>
+    import('./SelfCarePage.analytics').then(
+      (module) => module.SelfCareAnalyticsTab,
+    ),
+  () => (
+    <PageStateView
+      kind="loading"
+      skeletonVariant="cards"
+      title="Загружаем аналитику"
+    />
+  ),
 )
 
 export function SelfCarePage() {
@@ -1100,23 +1109,13 @@ export function SelfCarePage() {
       ) : null}
 
       {hasActiveTabData && activeTab === 'analytics' ? (
-        <Suspense
-          fallback={
-            <PageStateView
-              kind="loading"
-              skeletonVariant="cards"
-              title="Загружаем аналитику"
-            />
-          }
-        >
-          <SelfCareAnalyticsTab
-            analytics={analytics}
-            detailSelection={routeState.analyticsDetailSelection}
-            defaultCurrency={defaultCurrency}
-            onBackToOverview={showAnalyticsOverview}
-            onShowAll={showAnalyticsDetail}
-          />
-        </Suspense>
+        <SelfCareAnalyticsTab
+          analytics={analytics}
+          detailSelection={routeState.analyticsDetailSelection}
+          defaultCurrency={defaultCurrency}
+          onBackToOverview={showAnalyticsOverview}
+          onShowAll={showAnalyticsDetail}
+        />
       ) : null}
 
       {hasActiveTabData && activeTab === 'settings' ? (

@@ -1,4 +1,5 @@
 import type { SelfCareTodayItem } from '@planner/contracts'
+import { memo } from 'react'
 
 import {
   canRenderIconValue,
@@ -17,7 +18,7 @@ interface SelfCareTodayTaskCardProps {
   variant: 'card' | 'compact'
 }
 
-export function SelfCareTodayTaskCard({
+export const SelfCareTodayTaskCard = memo(function SelfCareTodayTaskCard({
   entry,
   plannerTimeZone,
   uploadedIcons,
@@ -42,4 +43,4 @@ export function SelfCareTodayTaskCard({
       variant={variant}
     />
   )
-}
+})

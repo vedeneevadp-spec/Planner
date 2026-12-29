@@ -6,6 +6,7 @@ import {
 } from '@planner/contracts'
 import {
   type QueryClient,
+  replaceEqualDeep,
   useQuery,
   type UseQueryResult,
 } from '@tanstack/react-query'
@@ -36,6 +37,31 @@ export const PLANNER_TASK_SNAPSHOT_LIMITS = {
   historyLimit: 100,
   rangeLimit: 250,
 } as const
+
+function hasTaskIds(value: unknown): value is Pick<TaskRecord, 'id'>[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (item: unknown) =>
+        typeof item === 'object' &&
+        item !== null &&
+        'id' in item &&
+        typeof item.id === 'string',
+    )
+  )
+}
+
+// An optimistic insert and the server snapshot can put the same task at
+// different positions. Keep its reference only if all fields still match.
+function shareTaskRecords(previous: unknown, next: unknown) {
+  if (previous === next || !hasTaskIds(previous) || !hasTaskIds(next))
+    return next
+  if (next.every((task, index) => task.id === previous[index]?.id)) {
+    return replaceEqualDeep(previous, next)
+  }
+  const byId = new Map(previous.map((task) => [task.id, task]))
+  return next.map((task) => replaceEqualDeep(byId.get(task.id), task))
+}
 
 export type PlannerTaskQueryKey = readonly ['planner', 'tasks', string, number]
 export type PlannerSphereQueryKey = readonly [
@@ -230,6 +256,7 @@ export function usePlannerQueries({
       return mergedRecords
     },
     queryKey: taskQueryKey,
+    structuralSharing: shareTaskRecords,
     retry: (failureCount, error) =>
       !isUnauthorizedPlannerApiError(error) && failureCount < 2,
   })

@@ -12,6 +12,32 @@
   box-shadow: var(--shadow-soft);
 }
 
+/* Use natural heights on the first frame after rotation or a change in
+   section padding. Waiting for ResizeObserver would shift the scroll anchor. */
+@media (orientation: portrait) and (width > 560px) {
+  .card[data-measured='portrait']:not(.cardMenuOpen, :focus-within) {
+    content-visibility: auto;
+  }
+}
+
+@media (orientation: landscape) and (width > 560px) {
+  .card[data-measured='landscape']:not(.cardMenuOpen, :focus-within) {
+    content-visibility: auto;
+  }
+}
+
+@media (orientation: portrait) and (max-width: 560px) {
+  .card[data-measured='portrait-narrow']:not(.cardMenuOpen, :focus-within) {
+    content-visibility: auto;
+  }
+}
+
+@media (orientation: landscape) and (max-width: 560px) {
+  .card[data-measured='landscape-narrow']:not(.cardMenuOpen, :focus-within) {
+    content-visibility: auto;
+  }
+}
+
 .card::before,
 .card::after {
   content: '';

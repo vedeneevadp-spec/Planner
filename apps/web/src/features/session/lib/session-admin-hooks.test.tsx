@@ -321,6 +321,14 @@ describe('session admin hooks', () => {
 
     const { queryClient, wrapper } = createQueryWrapperWithClient()
     queryClient.setQueryData(['planner', 'session'], createSessionResponse())
+    const workspaceKey = ['planner', 'session', 'user-1', 'workspace-2']
+    const otherKey = ['planner', 'session', 'user-2']
+    const other = createSessionResponse('user-2')
+    queryClient.setQueryData(workspaceKey, {
+      ...createSessionResponse(),
+      workspaceId: 'workspace-2',
+    })
+    queryClient.setQueryData(otherKey, other)
     const { result } = renderHook(() => useUpdateUserPreferences(), {
       wrapper,
     })
@@ -338,6 +346,11 @@ describe('session admin hooks', () => {
           ?.userPreferences.sharedTaskReadyForReviewNotificationsEnabled,
       ).toBe(false)
     })
+    expect(
+      queryClient.getQueryData<SessionResponse>(workspaceKey)?.userPreferences
+        .sharedTaskReadyForReviewNotificationsEnabled,
+    ).toBe(false)
+    const otherWhileSaving = queryClient.getQueryData(otherKey)
 
     response.resolve(
       jsonResponse({
@@ -355,7 +368,65 @@ describe('session admin hooks', () => {
     await act(async () => {
       await mutationPromise
     })
+    expect(
+      queryClient.getQueryData<SessionResponse>(workspaceKey)?.userPreferences
+        .sharedTaskCreatedNotificationsEnabled,
+    ).toBe(true)
+    expect(otherWhileSaving).toBe(other)
+    expect(queryClient.getQueryData(otherKey)).toBe(other)
+    expect(queryClient.getQueryState(otherKey)?.isInvalidated).toBe(false)
   })
+
+  it.each([200, 503])(
+    'ignores a late preferences response (%i) after switching accounts',
+    async (status) => {
+      const response = createDeferred<Response>()
+      fetchMock.mockReturnValueOnce(response.promise)
+      const { queryClient, wrapper } = createQueryWrapperWithClient()
+      const firstKey = ['planner', 'session', 'user-1']
+      const nextKey = ['planner', 'session', 'user-2']
+      const first = createSessionResponse()
+      const next = createSessionResponse('user-2')
+      const patch = { sharedTaskCreatedNotificationsEnabled: false }
+      queryClient.setQueryData(firstKey, first)
+      const { result, rerender } = renderHook(
+        () => useUpdateUserPreferences(),
+        {
+          wrapper,
+        },
+      )
+      let save: ReturnType<typeof result.current.mutateAsync>
+      act(() => {
+        save = result.current.mutateAsync(patch)
+      })
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
+
+      queryClient.clear()
+      queryClient.setQueryData(nextKey, next)
+      mocks.useSessionAuth.mockReturnValue(
+        createAuthState({ userId: 'user-2' }),
+      )
+      mocks.usePlannerSession.mockReturnValue({
+        ...mocks.usePlannerSession(),
+        data: next,
+      })
+      rerender()
+
+      response.resolve(
+        jsonResponse({ ...first.userPreferences, ...patch }, status),
+      )
+      await act(async () => {
+        if (status === 200) {
+          await save
+        } else {
+          await expect(save).rejects.toMatchObject({ status })
+        }
+      })
+      expect(queryClient.getQueryData(nextKey)).toBe(next)
+      expect(queryClient.getQueryState(nextKey)?.isInvalidated).toBe(false)
+      expect(queryClient.getQueryData(firstKey)).toBeUndefined()
+    },
+  )
 
   it('updates profile data in the cached planner session', async () => {
     fetchMock.mockResolvedValueOnce(
@@ -556,15 +627,15 @@ function createAuthState(
   }
 }
 
-function createSessionResponse(): SessionResponse {
+function createSessionResponse(actorUserId = 'user-1'): SessionResponse {
   return {
     actor: {
       avatarUrl: null,
       displayName: 'Planner User',
       email: 'user@example.test',
-      id: 'user-1',
+      id: actorUserId,
     },
-    actorUserId: 'user-1',
+    actorUserId,
     appRole: 'owner',
     groupRole: null,
     role: 'owner',
