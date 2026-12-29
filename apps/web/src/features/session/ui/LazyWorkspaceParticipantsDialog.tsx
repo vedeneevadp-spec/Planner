@@ -1,29 +1,22 @@
-import { lazy, Suspense } from 'react'
-
+import { deferComponent } from '@/shared/lib/deferComponent'
 import { PlannerDialog } from '@/shared/ui/PlannerDialog/PlannerDialog'
 
 import type { WorkspaceParticipantsDialogProps } from './WorkspaceParticipantsDialog'
 
-const ParticipantsDialog = lazy(() =>
-  import('./WorkspaceParticipantsDialog').then((module) => ({
-    default: module.WorkspaceParticipantsDialog,
-  })),
+const ParticipantsDialog = deferComponent(
+  () =>
+    import('./WorkspaceParticipantsDialog').then(
+      (module) => module.WorkspaceParticipantsDialog,
+    ),
+  ({ onClose }) => (
+    <PlannerDialog title="Участники пространства" onClose={onClose}>
+      <p role="status">Загружаем участников…</p>
+    </PlannerDialog>
+  ),
 )
 
 export function LazyWorkspaceParticipantsDialog(
   props: WorkspaceParticipantsDialogProps,
 ) {
-  if (!props.isOpen) return null
-
-  return (
-    <Suspense
-      fallback={
-        <PlannerDialog title="Участники пространства" onClose={props.onClose}>
-          <p role="status">Загружаем участников…</p>
-        </PlannerDialog>
-      }
-    >
-      <ParticipantsDialog {...props} />
-    </Suspense>
-  )
+  return props.isOpen ? <ParticipantsDialog {...props} /> : null
 }

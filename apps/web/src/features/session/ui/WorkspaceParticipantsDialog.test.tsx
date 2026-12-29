@@ -8,6 +8,7 @@ import {
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { LazyWorkspaceParticipantsDialog } from './LazyWorkspaceParticipantsDialog'
 import { WorkspaceParticipantsDialog } from './WorkspaceParticipantsDialog'
 
 interface MutationStub<Input = unknown> {
@@ -134,7 +135,18 @@ describe('WorkspaceParticipantsDialog', () => {
 
   afterEach(() => {
     cleanup()
+    vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it('shows participants as soon as the dialog module is ready', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    render(<LazyWorkspaceParticipantsDialog isOpen onClose={vi.fn()} />)
+    expect(screen.getByRole('status')).toHaveTextContent('Загружаем участников')
+
+    await vi.dynamicImportSettled()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(screen.getByText('Alex')).toBeVisible()
   })
 
   it('renders nothing while closed', () => {
