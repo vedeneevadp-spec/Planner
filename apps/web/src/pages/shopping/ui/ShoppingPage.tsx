@@ -2,6 +2,7 @@ import { shoppingProductUrlSchema } from '@planner/contracts'
 import {
   type FormEvent,
   type ReactNode,
+  useCallback,
   useMemo,
   useRef,
   useState,
@@ -67,7 +68,14 @@ type ShoppingBlockingState = 'error' | 'loading' | 'offline' | null
 export function ShoppingPage() {
   const [searchParams] = useSearchParams()
   const auth = useSessionAuth()
-  const [draft, setDraft] = useState('')
+  const draftInput = useRef<HTMLInputElement | null>(null)
+  const savedDraft = useRef('')
+  // The field owns its text. Preserve it if a loading/error screen replaces it.
+  const attachDraftInput = useCallback((input: HTMLInputElement | null) => {
+    if (input) input.value = savedDraft.current
+    else savedDraft.current = draftInput.current?.value ?? ''
+    draftInput.current = input
+  }, [])
   const [draftCategory, setDraftCategory] = useState<ShoppingCategory | null>(
     null,
   )
@@ -244,7 +252,7 @@ export function ShoppingPage() {
       return
     }
 
-    const text = formatShoppingListText(draft)
+    const text = formatShoppingListText(draftInput.current?.value ?? '')
 
     if (!text) {
       setFormError('Введите покупку.')
@@ -276,18 +284,16 @@ export function ShoppingPage() {
               : { shoppingCategory: draftCategory }),
           },
         })
-        setDraft('')
-        setDraftCategory(null)
-        return
+      } else {
+        await createItemMutation.mutateAsync({
+          isFavorite: false,
+          priority: null,
+          shoppingCategory: draftCategory ?? 'other',
+          text,
+        })
       }
-
-      await createItemMutation.mutateAsync({
-        isFavorite: false,
-        priority: null,
-        shoppingCategory: draftCategory ?? 'other',
-        text,
-      })
-      setDraft('')
+      savedDraft.current = ''
+      if (draftInput.current) draftInput.current.value = ''
       setDraftCategory(null)
     } catch {
       // handled through mutation state
@@ -514,13 +520,12 @@ export function ShoppingPage() {
           <div className={styles.composerField}>
             <input
               type="text"
-              value={draft}
+              ref={attachDraftInput}
               maxLength={5000}
               placeholder="Добавить покупку"
               disabled={isSubmitting || !canMutate}
-              onChange={(event) => {
-                setDraft(event.target.value)
-                setFormError(null)
+              onChange={() => {
+                if (formError) setFormError(null)
               }}
             />
             <div className={styles.inputCategoryControls}>

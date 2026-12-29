@@ -379,6 +379,39 @@ describe('ShoppingPage', () => {
     expect(tea).toBeChecked()
   })
 
+  it('does not reprocess visible or hidden items while typing a draft', async () => {
+    const readText = vi.fn(() => 'Молоко')
+    const item = createShoppingItem({ id: 'milk', text: 'Молоко' })
+    Object.defineProperty(item, 'text', { get: readText })
+    mocks.useShoppingListSummary.mockReturnValue(
+      createShoppingListSummary({ activeItems: [item] }),
+    )
+    render(
+      <MemoryRouter initialEntries={['/shopping']}>
+        <Link to="/shopping?shoppingFavorite=1">Избранное</Link>
+        <ShoppingPage />
+      </MemoryRouter>,
+    )
+
+    const input = screen.getByPlaceholderText('Добавить покупку')
+    expect(screen.getByText('Молоко')).toBeVisible()
+    readText.mockClear()
+    fireEvent.change(input, { target: { value: 'Сыр' } })
+    expect(readText).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByText('Избранное'))
+    await waitFor(() => expect(screen.getByText('Молоко')).not.toBeVisible())
+    expect(input).toHaveValue('Сыр')
+    readText.mockClear()
+    fireEvent.change(input, { target: { value: 'Сыр мягкий' } })
+    expect(readText).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Добавить покупку' }))
+    await waitFor(() => expect(input).toHaveValue(''))
+    expect(mocks.createItem).toHaveBeenCalledWith(
+      expect.objectContaining({ text: 'Сыр мягкий' }),
+    )
+  })
+
   it('opens a shared product link independently from marking the purchase complete', () => {
     mocks.useShoppingListSummary.mockReturnValue(
       createShoppingListSummary({
@@ -423,6 +456,44 @@ describe('ShoppingPage', () => {
     expect(
       screen.getByText('2 ждут синхронизации, конфликтов: 1'),
     ).toBeVisible()
+  })
+
+  it('keeps the draft through loading and a failed save, then clears it on retry', async () => {
+    mocks.createItem.mockRejectedValueOnce(new Error('Ошибка сохранения'))
+    const { rerender } = renderShoppingPage('/shopping')
+    const field = () => screen.getByPlaceholderText('Добавить покупку')
+    const submit = () =>
+      fireEvent.click(screen.getByLabelText('Добавить покупку'))
+    fireEvent.change(field(), { target: { value: 'Сыр' } })
+    fireEvent.click(screen.getByLabelText('Выбрать вид: Продукты'))
+
+    function reload(isLoading: boolean) {
+      mocks.useShoppingListSummary.mockReturnValue(
+        createShoppingListSummary({
+          isLoading,
+          data: isLoading ? undefined : [],
+        }),
+      )
+      rerender(
+        <MemoryRouter>
+          <ShoppingPage />
+        </MemoryRouter>,
+      )
+    }
+
+    reload(true)
+    expect(screen.queryByPlaceholderText('Добавить покупку')).toBeNull()
+    reload(false)
+    expect(field()).toHaveValue('Сыр')
+    submit()
+    await waitFor(() => expect(field()).toBeEnabled())
+    expect(field()).toHaveValue('Сыр')
+    submit()
+    await waitFor(() => expect(field()).toHaveValue(''))
+    expect(mocks.createItem).toHaveBeenCalledTimes(2)
+    expect(mocks.createItem).toHaveBeenLastCalledWith(
+      expect.objectContaining({ text: 'Сыр', shoppingCategory: 'groceries' }),
+    )
   })
 
   it('submits a shopping draft only once while the local save is pending', async () => {
