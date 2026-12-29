@@ -68,6 +68,24 @@ describe('TaskComposer', () => {
     vi.useRealTimers()
   })
 
+  it('resizes only the open composer when the viewport changes', () => {
+    render(<TaskComposer initialPlannedDate={null} />)
+    const property = '--task-composer-viewport-height'
+    const root = document.documentElement.style
+    const previous = root.getPropertyValue(property)
+    fireEvent.click(screen.getByRole('button', { name: 'Новая задача' }))
+    const dialog = screen.getByRole('dialog')
+    dialog.style.removeProperty(property)
+    fireEvent.resize(window)
+    expect(root.getPropertyValue(property)).toBe(previous)
+    expect(dialog.style.getPropertyValue(property)).toBe(
+      `${window.visualViewport?.height ?? window.innerHeight}px`,
+    )
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(root.getPropertyValue(property)).toBe(previous)
+  })
+
   it('creates a flexible task without opening scheduling and resets to that default', async () => {
     mocks.addTask.mockResolvedValue(true)
     render(<TaskComposer initialPlannedDate={null} />)

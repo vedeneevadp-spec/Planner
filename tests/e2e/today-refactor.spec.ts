@@ -1,4 +1,4 @@
-import { getTodayDate } from '@planner/contracts'
+import { getTodayDate, lifeSphereRecordSchema } from '@planner/contracts'
 import { expect, type Page, test } from '@playwright/test'
 
 test.use({ extraHTTPHeaders: { 'x-forwarded-for': '192.0.2.14' } })
@@ -150,6 +150,145 @@ test('keeps the personal Today flow intact after the refactor', async ({
     'aria-pressed',
     'true',
   )
+})
+
+async function openScrolledToday(
+  page: Page,
+  viewport: { width: number; height: number },
+  { delaySpheres = false } = {},
+) {
+  const read = page.waitForRequest(
+    (request) => new URL(request.url()).pathname === '/api/v1/tasks/read-model',
+  )
+  await registerUser({ ...createE2eUser('today-scroll'), page })
+  const request = await read
+  const observed = await request.allHeaders()
+  const headers = Object.fromEntries(
+    [
+      'authorization',
+      'x-workspace-id',
+      'x-actor-user-id',
+      'x-client-timezone',
+    ].flatMap((key) => (observed[key] ? [[key, observed[key]]] : [])),
+  )
+  const url = new URL('/api/v1/tasks', request.url()).href
+  const plannedDate = getTodayDate(
+    await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone),
+  )
+  let sphereId: string | undefined
+  if (delaySpheres) {
+    const result = await page.request.post(new URL('life-spheres', url).href, {
+      headers,
+      data: { name: 'Дом' },
+    })
+    sphereId = lifeSphereRecordSchema.parse(await result.json()).id
+  }
+  // Mixed heights above the viewport exercise text wrapping in both layouts.
+  for (let i = 0; i < 60; i++) {
+    const result = await page.request.post(url, {
+      headers,
+      data: {
+        title: `Задача ${i} — проверить результаты перед отправкой на согласование`,
+        note: 'Текст задачи '.repeat(i % 7),
+        plannedDate,
+        project: sphereId ? 'Дом' : '',
+        projectId: sphereId,
+        sphereId,
+        resource: -1,
+      },
+    })
+    expect(result.status()).toBe(201)
+  }
+  const cards = page.locator('main article')
+  const card = cards.nth(42)
+  const position = () =>
+    card.evaluate(async (element) => {
+      // Let layout and both observers settle before checking the final frame.
+      await document.fonts.ready
+      for (let i = 0; i < 6; i++) {
+        await new Promise<number>(requestAnimationFrame)
+      }
+      return element.getBoundingClientRect().top
+    })
+  await page.setViewportSize(viewport)
+  if (delaySpheres) {
+    await page.route('**/api/v1/life-spheres', async (route) => {
+      // Let the cards settle without their sphere icons first.
+      await position()
+      await route.continue()
+    })
+  }
+  await page.reload()
+  await expect(cards).toHaveCount(60)
+  if (delaySpheres) {
+    await expect(cards.locator('[class*="projectIcon"]')).toHaveCount(60)
+  }
+  await card.evaluate((element) => element.scrollIntoView({ block: 'center' }))
+  const start = await position()
+  await expect(card).toBeInViewport()
+  return { card, position, start }
+}
+
+test('после поворота экрана туда и обратно карточка остаётся на месте', async ({
+  page,
+}) => {
+  const portrait = { width: 390, height: 844 }
+  const { position, start } = await openScrolledToday(page, portrait)
+  for (let i = 0; i < 4; i++) {
+    await page.setViewportSize({ width: 844, height: 390 })
+    await position()
+    await page.setViewportSize(portrait)
+    expect(Math.abs((await position()) - start)).toBeLessThan(1)
+  }
+})
+
+test('если сферы пришли после задач, поворот сохраняет позицию карточки', async ({
+  page,
+}) => {
+  const landscape = { width: 844, height: 390 }
+  const { position, start } = await openScrolledToday(page, landscape, {
+    delaySpheres: true,
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  await position()
+  await page.setViewportSize(landscape)
+  expect(Math.abs((await position()) - start)).toBeLessThan(1)
+})
+
+test('при переходе с планшетной ширины на мобильную список не прокручивается повторно', async ({
+  page,
+}) => {
+  const tablet = { width: 768, height: 1024 }
+  const { position, start } = await openScrolledToday(page, tablet)
+  const scrollTop = () =>
+    page.locator('[class*="taskScroll_"]').evaluate((list) => list.scrollTop)
+  const initialScroll = await scrollTop()
+  expect(initialScroll).toBeGreaterThan(0)
+
+  await page.setViewportSize({ width: 530, height: tablet.height })
+  await position()
+  // Text can wrap differently, but the list must keep its scroll offset.
+  expect(Math.abs((await scrollTop()) - initialScroll)).toBeLessThan(1)
+  await page.setViewportSize(tablet)
+  expect(Math.abs((await position()) - start)).toBeLessThan(1)
+})
+
+test('после прокрутки и сужения окна кнопки задачи остаются видны', async ({
+  page,
+}) => {
+  const { card, position } = await openScrolledToday(page, {
+    width: 1280,
+    height: 800,
+  })
+  await page.setViewportSize({ width: 900, height: 800 })
+  await position()
+  // Clicking first would let Playwright scroll hidden buttons into view.
+  await expect(
+    card.getByRole('button', { name: 'Завершить задачу' }),
+  ).toBeInViewport({ ratio: 1 })
+  await expect(
+    card.getByRole('button', { name: /Действия с задачей/ }),
+  ).toBeInViewport({ ratio: 1 })
 })
 
 test('keeps shared Today free of personal resource and self-care blocks', async ({

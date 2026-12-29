@@ -51,14 +51,14 @@ export function getTodayTaskViewFromSearchParams(
 export function useTodayTaskView(
   searchParams: URLSearchParams | null,
 ): TodayTaskView {
-  const storedTaskView = useSyncExternalStore(
-    subscribeTodayTaskView,
-    getStoredTodayTaskView,
-    () => DEFAULT_TODAY_TASK_VIEW,
-  )
   const queryTaskView = searchParams
     ? getTodayTaskViewFromSearchParams(searchParams)
     : null
+  const taskView = useSyncExternalStore(
+    subscribeTodayTaskView,
+    () => queryTaskView ?? getStoredTodayTaskView(),
+    () => queryTaskView ?? DEFAULT_TODAY_TASK_VIEW,
+  )
 
   useEffect(() => {
     if (queryTaskView) {
@@ -66,7 +66,7 @@ export function useTodayTaskView(
     }
   }, [queryTaskView])
 
-  return queryTaskView ?? storedTaskView
+  return taskView
 }
 
 function parseTodayTaskView(value: string | null): TodayTaskView | null {

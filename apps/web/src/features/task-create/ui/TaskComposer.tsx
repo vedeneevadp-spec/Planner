@@ -136,13 +136,8 @@ function TaskComposerForm({
     }
 
     const previousOverflow = document.body.style.overflow
-    const rootStyle = document.documentElement.style
-    const previousViewportHeight = rootStyle.getPropertyValue(
-      '--task-composer-viewport-height',
-    )
-    const previousViewportOffsetTop = rootStyle.getPropertyValue(
-      '--task-composer-viewport-offset-top',
-    )
+    const overlayStyle =
+      titleInputRef.current?.closest<HTMLElement>('[role="dialog"]')?.style
     const returnFocusElement =
       document.activeElement instanceof HTMLElement &&
       document.activeElement !== document.body
@@ -155,11 +150,11 @@ function TaskComposerForm({
       const viewportHeight = visualViewport?.height ?? window.innerHeight
       const viewportOffsetTop = visualViewport?.offsetTop ?? 0
 
-      rootStyle.setProperty(
+      overlayStyle?.setProperty(
         '--task-composer-viewport-height',
         `${viewportHeight}px`,
       )
-      rootStyle.setProperty(
+      overlayStyle?.setProperty(
         '--task-composer-viewport-offset-top',
         `${viewportOffsetTop}px`,
       )
@@ -193,16 +188,6 @@ function TaskComposerForm({
       visualViewport?.removeEventListener('resize', syncVisualViewport)
       visualViewport?.removeEventListener('scroll', syncVisualViewport)
       window.removeEventListener('resize', syncVisualViewport)
-      restoreCssVariable(
-        rootStyle,
-        '--task-composer-viewport-height',
-        previousViewportHeight,
-      )
-      restoreCssVariable(
-        rootStyle,
-        '--task-composer-viewport-offset-top',
-        previousViewportOffsetTop,
-      )
       window.removeEventListener('keydown', handleKeyDown)
       if (returnFocusElement?.isConnected) {
         returnFocusElement.focus({ preventScroll: true })
@@ -552,19 +537,6 @@ function TaskComposerForm({
         : null}
     </>
   )
-}
-
-function restoreCssVariable(
-  style: CSSStyleDeclaration,
-  propertyName: string,
-  previousValue: string,
-): void {
-  if (previousValue) {
-    style.setProperty(propertyName, previousValue)
-    return
-  }
-
-  style.removeProperty(propertyName)
 }
 
 function normalizeTaskComposerTaskType(
