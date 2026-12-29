@@ -206,6 +206,30 @@ describe('commands on tasks loaded only by cursor pages', () => {
     vi.restoreAllMocks()
   })
 
+  it('keeps unchanged cards when a new task shifts the snapshot and the server reorders it', async () => {
+    const { result } = await setup()
+    const original = createTaskRecord()
+    const other = { ...original, id: 'task-2', title: 'Other' }
+    const added = { ...original, id: 'task-3', title: 'Added' }
+    const update = async (records: TaskRecord[]) => {
+      act(() => {
+        queryClient.setQueryData(taskKey, records)
+      })
+      await waitFor(() => {
+        expect(result.current.planner.tasks.map((task) => task.title)).toEqual(
+          records.map((record) => record.title),
+        )
+      })
+    }
+
+    await update([original, other])
+    const card = result.current.planner.tasks[0]
+    await update([added, original, other])
+    expect(result.current.planner.tasks[1]).toBe(card)
+    await update([{ ...original }, { ...added, title: 'Confirmed' }])
+    expect(result.current.planner.tasks[0]).toBe(card)
+  })
+
   it.each([true, false])(
     'edits a paged task and refreshes both page caches (offline storage: %s)',
     async (withStorage) => {
