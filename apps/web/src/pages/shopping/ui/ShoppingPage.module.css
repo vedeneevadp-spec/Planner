@@ -280,7 +280,12 @@
   cursor: pointer;
 }
 
-.itemList > .itemRow:last-child {
+.itemList[hidden],
+.itemRow[hidden] {
+  display: none;
+}
+
+.itemList > .itemRow:nth-last-child(1 of :not([hidden])) {
   border-bottom: none;
 }
 
