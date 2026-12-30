@@ -58,7 +58,7 @@ export function SpherePage() {
   const workspaceUsersQuery = useWorkspaceUsers({
     enabled: isSharedWorkspace,
   })
-  const workspaceUsers = workspaceUsersQuery.data?.users ?? []
+  const workspaceUsers = workspaceUsersQuery.data?.users
   const [isEditing, setIsEditing] = useState(false)
   const sphere = spheres.find((candidate) => candidate.id === sphereId)
   const isOffline = isBrowserOffline || isLifeSphereOffline || isTaskOffline

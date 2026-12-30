@@ -2,7 +2,14 @@ import type {
   SelfCareListResponse,
   SelfCareTodayItem,
 } from '@planner/contracts'
-import { useMemo, useState } from 'react'
+import {
+  type ComponentProps,
+  memo,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 
 import type {
   useSelfCareDashboard,
@@ -73,7 +80,44 @@ import {
 } from './SelfCarePage.schedule'
 import { SelfCareSection } from './SelfCarePage.sections'
 
-export function SelfCareTodayTab({
+const TodayContent = memo(SelfCareTodayContent)
+
+export function SelfCareTodayTab(props: ComponentProps<typeof TodayContent>) {
+  // Keep the tab stable across query updates, but use the latest committed
+  // actions (including current ritual drafts and permissions) on each click.
+  const latest = useRef(props)
+  useLayoutEffect(() => {
+    latest.current = props
+  })
+  const actions = useMemo(
+    () => ({
+      onAddCare: () => latest.current.onAddCare(),
+      onCardAction: (entry: SelfCareTodayItem) =>
+        latest.current.onCardAction(entry),
+      onArchiveItem: (entry: SelfCareTodayItem) =>
+        latest.current.onArchiveItem(entry),
+      onEditItem: (entry: SelfCareTodayItem) =>
+        latest.current.onEditItem(entry),
+      onTogglePauseItem: (entry: SelfCareTodayItem) =>
+        latest.current.onTogglePauseItem(entry),
+      onRestartCourse: (entry: SelfCareTodayItem) =>
+        latest.current.onRestartCourse(entry),
+      onScheduleItem: (entry: SelfCareTodayItem) =>
+        latest.current.onScheduleItem(entry),
+      onSkipOccurrence: (entry: SelfCareTodayItem) =>
+        latest.current.onSkipOccurrence(entry),
+      onShowHistory: () => latest.current.onShowHistory(),
+      onShowPlan: () => latest.current.onShowPlan(),
+      onToggleRitualStep: (entry: SelfCareTodayItem, stepId: string) =>
+        latest.current.onToggleRitualStep(entry, stepId),
+    }),
+    [],
+  )
+
+  return <TodayContent {...props} {...actions} />
+}
+
+function SelfCareTodayContent({
   canAddCare,
   dashboard,
   history,
