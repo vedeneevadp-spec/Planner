@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo } from 'react'
+import { type ReactNode, useDeferredValue, useMemo } from 'react'
 import { useSearchParams } from 'react-router'
 
 import { useUploadedIconAssets } from '@/features/emoji-library'
@@ -51,7 +51,7 @@ export function SharedTodayPage({
   const plannerTimeZone = usePlannerTimeZone()
   const todayKey = getTodayDate(plannerTimeZone)
   const tomorrowKey = addDateDays(todayKey, 1)
-  const taskView = useTodayTaskView(searchParams)
+  const taskView = useDeferredValue(useTodayTaskView(searchParams))
   const routineSummary = useTodayRoutineSummary(todayKey)
   const closedTaskPagination = useTodayClosedTaskPagination({
     initialCursor: taskReadModelCoverage?.historyNextCursor ?? null,

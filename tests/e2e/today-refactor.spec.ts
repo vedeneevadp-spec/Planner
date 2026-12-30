@@ -240,6 +240,33 @@ test('после поворота экрана туда и обратно кар
     await page.setViewportSize(portrait)
     expect(Math.abs((await position()) - start)).toBeLessThan(1)
   }
+
+  const header = page.getByRole('button', { name: 'Сегодня', exact: true })
+  const firstTask = page.locator('main article').first()
+  for (const action of ['Enter', 'щелчок мышью']) {
+    await test.step(`быстрый ${action} → Tab переводит фокус на первую задачу`, async () => {
+      await header.click()
+      await expect(header).toHaveAttribute('aria-expanded', 'false')
+      if (action === 'Enter') {
+        await header.press('Enter')
+      } else {
+        await header.click()
+      }
+      // Tab must find the first task even while expansion is pending.
+      await page.keyboard.press('Tab')
+      await expect(
+        firstTask.getByRole('button', { name: /Открыть карточку задачи/ }),
+      ).toBeFocused()
+    })
+  }
+
+  await test.step('Tab после двойного щелчка оставляет раздел свёрнутым', async () => {
+    await header.click()
+    await expect(header).toHaveAttribute('aria-expanded', 'false')
+    await header.dblclick()
+    await page.keyboard.press('Tab')
+    await expect(header).toHaveAttribute('aria-expanded', 'false')
+  })
 })
 
 test('если сферы пришли после задач, поворот сохраняет позицию карточки', async ({

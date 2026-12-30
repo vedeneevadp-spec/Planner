@@ -218,6 +218,7 @@ function renderTaskSection({
       emptyMessage={emptyMessage}
       isTaskPending={actions.isTaskPending}
       defaultCollapsed={options.defaultCollapsed}
+      deferExpansion={sectionTasks.length > 50}
       extraItemCount={options.extraItemCount}
       extraItems={options.extraItems}
       taskCardVariant={taskView === 'list' ? 'compact' : 'card'}

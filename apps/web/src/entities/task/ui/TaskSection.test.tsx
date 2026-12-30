@@ -112,6 +112,7 @@ describe('TaskSection', () => {
 
   it('only reuses measured heights for the same task and layout', () => {
     vi.useFakeTimers()
+    vi.stubGlobal('innerWidth', 844)
     const portrait = { matches: true }
     const narrow = { matches: false }
     vi.stubGlobal('matchMedia', (query: string) =>
@@ -181,8 +182,23 @@ describe('TaskSection', () => {
     expect(card().style.containIntrinsicBlockSize).toBe('160px')
     expect(card()).toHaveAttribute('data-measured', 'landscape')
     narrow.matches = true
+    vi.stubGlobal('innerWidth', 530)
     measure(280, 160)
     expect(card()).toHaveAttribute('data-measured', 'landscape-narrow')
+    // Only the exact previous width with an identical height is reusable.
+    portrait.matches = true
+    vi.stubGlobal('innerWidth', 390)
+    measure(330, 160)
+    expect(card()).toHaveAttribute('data-rotation-stable')
+    expect(
+      card().parentElement?.style.getPropertyValue('--task-return-width'),
+    ).toBe('530px')
+    narrow.matches = false
+    portrait.matches = false
+    vi.stubGlobal('innerWidth', 768)
+    measure(700, 125)
+    expect(card()).not.toHaveAttribute('data-rotation-stable')
+    expect(card().style.containIntrinsicBlockSize).toBe('125px')
     reportVisibility([{ target: card(), isIntersecting: true }])
     expect(card()).not.toHaveAttribute('data-measured')
     tiles.unmount()

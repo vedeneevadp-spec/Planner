@@ -12,8 +12,22 @@
   box-shadow: var(--shadow-soft);
 }
 
-/* Use natural heights on the first frame after rotation or a change in
-   section padding. Waiting for ResizeObserver would shift the scroll anchor. */
+/* Reuse an equal height only at the exact width where it was measured.
+   Browsers without style queries fall back to the layout rules below. */
+@property --task-return-width {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@container style(--task-return-width: 100vw) {
+  .card[data-rotation-stable]:not(.cardMenuOpen, :focus-within) {
+    content-visibility: auto;
+  }
+}
+
+/* Use natural heights on the first frame at a new layout. Waiting for
+   ResizeObserver would shift the scroll anchor. */
 @media (orientation: portrait) and (width > 560px) {
   .card[data-measured='portrait']:not(.cardMenuOpen, :focus-within) {
     content-visibility: auto;

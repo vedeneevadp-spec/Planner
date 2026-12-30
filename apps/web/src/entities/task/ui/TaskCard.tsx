@@ -461,7 +461,10 @@ export function TaskCard({
         />
       ) : null}
 
-      <div className={cx(styles.main, isCompactView && styles.compactMain)}>
+      <div
+        key={variant}
+        className={cx(styles.main, isCompactView && styles.compactMain)}
+      >
         {isCompactView ? (
           <div className={styles.compactRow}>
             <h4 className={styles.compactTitle}>{task.title}</h4>
