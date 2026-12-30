@@ -56,6 +56,24 @@ async function fixture() {
   }
 }
 
+void test('первый фильтр открывается после двух полных месяцев без ранней отправки', async () => {
+  const { reader, owner, repository, run, visit, emails } = await fixture()
+  const member = async () =>
+    (await repository.listAdminUsers(owner)).find(
+      (user) => user.id === reader.id,
+    )
+  await run('2025-11-30')
+  assert.equal((await member())?.firstNoticePreview, false)
+  await run('2025-12-01')
+  assert.equal((await member())?.firstNoticePreview, true)
+  assert.equal((await member())?.inactivity, null)
+  await run('2025-12-30')
+  assert.equal((await member())?.firstNoticePreview, true)
+  assert.equal(emails.length, 0)
+  await visit()
+  assert.equal((await member())?.firstNoticePreview, false)
+})
+
 void test('legacy accounts get a full calendar month, two distinct notices and only a manual flag', async () => {
   const { run, state, emails, reader, repository, owner } = await fixture()
   await run('2025-12-30')
@@ -186,11 +204,22 @@ void test('manual exception lasts until new activity, a return clears even a rea
   assert.equal(emails.length, 4)
 })
 
-void test('no mail for owners of shared workspaces or the global owner', async () => {
+void test('a lone shared workspace owner gets both notices while the global owner gets none', async () => {
   const { visit, run, repository, emails, state } = await fixture()
   const reader = await visit()
   await repository.createSharedWorkspace(reader, { name: 'Дом' })
-  await run('2026-10-01')
+  await run('2025-12-30')
   assert.equal(emails.length, 0)
-  assert.equal(await state(), null)
+  await run('2025-12-31')
+  assert.equal((await state())?.stage, 'waiting')
+  await run('2026-01-23')
+  assert.equal(emails.length, 1)
+  await run('2026-01-24')
+  assert.equal((await state())?.stage, 'reminded')
+  await run('2026-02-01')
+  assert.equal((await state())?.stage, 'ready')
+  assert.deepEqual(emails, [
+    { email: reader.actor.email, reminder: false, keepThrough: '2026-01-31' },
+    { email: reader.actor.email, reminder: true, keepThrough: '2026-01-31' },
+  ])
 })

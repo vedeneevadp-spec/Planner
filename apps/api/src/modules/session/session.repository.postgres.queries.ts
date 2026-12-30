@@ -21,6 +21,9 @@ export function createAdminUserQuery(executor: DatabaseExecutor) {
       'actor.email as email',
       'actor.id as id',
       'actor.updated_at as updatedAt',
+      sql<boolean>`app.admin_first_notice_preview(actor.id)`.as(
+        'firstNoticePreview',
+      ),
       sql<AdminUserRecord['inactivity']>`app.admin_inactivity(actor.id)`.as(
         'inactivity',
       ),

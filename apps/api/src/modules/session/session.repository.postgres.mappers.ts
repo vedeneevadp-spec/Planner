@@ -21,6 +21,7 @@ export function mapAdminUserRecord(row: AdminUserRow): AdminUserRecord {
     appRole: row.appRole,
     displayName: row.displayName,
     email: row.email,
+    firstNoticePreview: row.firstNoticePreview,
     id: row.id,
     inactivity: row.inactivity,
     lastSeenAt: serializeNullableTimestamp(row.lastSeenAt),

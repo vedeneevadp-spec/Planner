@@ -60,6 +60,49 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
+it('показывает в первом фильтре будущих получателей и очередь без пояснения под фильтрами', () => {
+  const user: AdminUserRecord = {
+    id: 'later',
+    displayName: 'Мария',
+    email: 'later@example.test',
+    appRole: 'user',
+    lastSeenAt: null,
+    taskCount: 0,
+    updatedAt: '2026-10-01T10:00:00Z',
+    inactivity: null,
+  }
+  const queued = {
+    stage: 'queued',
+    cycleId: null,
+    firstSentOn: null,
+    reminderSentOn: null,
+    keepThrough: null,
+    deliveryFailed: false,
+  } as const
+  mocks.users = [
+    { ...user, firstNoticePreview: true },
+    { ...user, id: 'due', displayName: 'Сергей', inactivity: queued },
+    { ...user, id: 'recent', displayName: 'Павел' },
+    {
+      ...user,
+      id: 'sent',
+      displayName: 'Анна',
+      inactivity: { ...queued, stage: 'waiting', firstSentOn: '2026-12-01' },
+    },
+  ]
+  render(<AdminPage />)
+  expect(screen.queryByText(/Рассылка включена/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'К первому письму 2' }))
+  expect(screen.getByText('Мария')).toBeVisible()
+  expect(screen.getByText('Сергей')).toBeVisible()
+  expect(screen.queryByText('Павел')).toBeNull()
+  expect(screen.queryByText('Анна')).toBeNull()
+  expect(screen.getByText('В очереди на первое письмо')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Ждём возвращения 1' }))
+  expect(screen.getByText('Анна')).toBeVisible()
+  expect(screen.queryByText('Мария')).toBeNull()
+})
+
 it.each(['queued', 'waiting', 'reminded', 'ready', 'cancelled'] as const)(
   'allows confirmed manual deletion at the %s stage without cancelling first',
   async (stage) => {

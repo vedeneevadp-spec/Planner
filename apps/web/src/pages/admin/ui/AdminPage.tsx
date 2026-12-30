@@ -553,7 +553,6 @@ export function AdminPage() {
               users={adminUsers}
               selected={userFilter}
               onSelect={setUserFilter}
-              enabled={adminUsersQuery.data.inactivityEmailsEnabled}
             />
           ) : null}
           {userError ? <p className={styles.formError}>{userError}</p> : null}

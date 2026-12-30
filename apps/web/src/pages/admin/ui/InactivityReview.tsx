@@ -20,39 +20,30 @@ export function InactivityFilters({
   users,
   selected,
   onSelect,
-  enabled,
 }: {
   users: AdminUserRecord[]
   selected: UserFilter
   onSelect: (filter: UserFilter) => void
-  enabled: boolean
 }) {
   return (
-    <div className={styles.reviewSummary}>
-      <div
-        role="group"
-        aria-label="Фильтр пользователей"
-        className={styles.reviewFilters}
-      >
-        {filters.map(({ id, label }) => (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={selected === id}
-            onClick={() => onSelect(id)}
-          >
-            {label}{' '}
-            <strong>
-              {users.filter((user) => matchesFilter(user, id)).length}
-            </strong>
-          </button>
-        ))}
-      </div>
-      <p className={styles.reviewHelp}>
-        {enabled ? 'Рассылка включена.' : 'Рассылка выключена.'} Первое письмо —
-        после трёх месяцев без активности. На возвращение даём месяц с первого
-        письма и минимум неделю с напоминания. Удаление только вручную.
-      </p>
+    <div
+      role="group"
+      aria-label="Фильтр пользователей"
+      className={styles.reviewFilters}
+    >
+      {filters.map(({ id, label }) => (
+        <button
+          key={id}
+          type="button"
+          aria-pressed={selected === id}
+          onClick={() => onSelect(id)}
+        >
+          {label}{' '}
+          <strong>
+            {users.filter((user) => matchesFilter(user, id)).length}
+          </strong>
+        </button>
+      ))}
     </div>
   )
 }

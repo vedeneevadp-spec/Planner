@@ -7,6 +7,7 @@ export function matchesFilter(user: AdminUserRecord, filter: UserFilter) {
   return (
     filter === 'all' ||
     stage === filter ||
+    (filter === 'queued' && !stage && user.firstNoticePreview === true) ||
     (filter === 'waiting' && stage === 'reminded')
   )
 }

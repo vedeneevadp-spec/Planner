@@ -29,7 +29,7 @@ function row(
 
 afterEach(cleanup)
 
-it('shows separate recipient and review counts even when sending is off', () => {
+it('показывает счётчики фильтров без подписи о рассылке', () => {
   const select = vi.fn()
   render(
     <InactivityFilters
@@ -40,12 +40,11 @@ it('shows separate recipient and review counts even when sending is off', () => 
         row('ready'),
         row('cancelled'),
       ]}
-      enabled={false}
       selected="all"
       onSelect={select}
     />,
   )
-  expect(screen.getByText(/Рассылка выключена/)).toBeVisible()
+  expect(screen.queryByText(/Рассылка (включена|выключена)/)).toBeNull()
   expect(
     screen.getByRole('button', { name: 'К первому письму 1' }),
   ).toBeVisible()
