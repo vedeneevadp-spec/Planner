@@ -89,8 +89,20 @@
 }
 
 .sideTabIcon {
+  position: relative;
   display: grid;
   place-items: center;
+}
+
+.invitationDot {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 0 2px var(--tab-bg);
 }
 
 .visuallyHidden {

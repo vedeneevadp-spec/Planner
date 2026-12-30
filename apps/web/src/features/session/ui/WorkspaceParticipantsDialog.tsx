@@ -19,6 +19,7 @@ import {
   useWorkspaceInvitations,
   useWorkspaceUsers,
 } from '../lib/useWorkspaceParticipants'
+import { WorkspaceParticipantsApiError } from '../lib/workspace-participants-api'
 import styles from './WorkspaceParticipantsDialog.module.css'
 
 const MANAGEABLE_WORKSPACE_ROLES = [
@@ -49,17 +50,23 @@ export function WorkspaceParticipantsDialog({
   isOpen,
   onClose,
 }: WorkspaceParticipantsDialogProps) {
-  const sessionQuery = usePlannerSession()
-  const session = sessionQuery.data
+  const { data: session, refetch: refreshSession } = usePlannerSession()
   const isSharedWorkspace = session?.workspace.kind === 'shared'
-  const canManage =
-    isSharedWorkspace &&
-    (session?.role === 'owner' || session?.groupRole === 'group_admin')
   const usersQuery = useWorkspaceUsers({
     enabled: isOpen && isSharedWorkspace,
+    staleTime: 0,
   })
+  const users = usersQuery.isError ? [] : (usersQuery.data?.users ?? [])
+  const viewer =
+    usersQuery.isFetchedAfterMount === false
+      ? undefined
+      : users.find((user) => user.id === session?.actorUserId)
+  const isOwner = viewer?.isOwner ?? session?.role === 'owner'
+  const groupRole = viewer ? viewer.groupRole : session?.groupRole
+  const hasManagementRole =
+    isSharedWorkspace && (isOwner || groupRole === 'group_admin')
   const invitationsQuery = useWorkspaceInvitations({
-    enabled: isOpen && canManage,
+    enabled: isOpen && hasManagementRole,
   })
   const createWorkspaceInvitation = useCreateWorkspaceInvitation()
   const updateWorkspaceUserGroupRole = useUpdateWorkspaceUserGroupRole()
@@ -70,6 +77,27 @@ export function WorkspaceParticipantsDialog({
     useState<AssignableWorkspaceGroupRole>('member')
   const [formError, setFormError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (
+      isOpen &&
+      viewer &&
+      !viewer.isOwner &&
+      viewer.groupRole !== session?.groupRole
+    ) {
+      void refreshSession({ cancelRefetch: false })
+    }
+  }, [isOpen, refreshSession, session?.groupRole, viewer])
+
+  useEffect(() => {
+    if (
+      isOpen &&
+      usersQuery.error instanceof WorkspaceParticipantsApiError &&
+      usersQuery.error.code === 'workspace_access_denied'
+    ) {
+      onClose()
+    }
+  }, [isOpen, onClose, usersQuery.error])
 
   useEffect(() => {
     if (!isOpen) {
@@ -97,14 +125,33 @@ export function WorkspaceParticipantsDialog({
     return null
   }
 
-  const users = usersQuery.data?.users ?? []
-  const invitations = invitationsQuery.data?.invitations ?? []
+  const checkingAccess =
+    usersQuery.isFetchedAfterMount === false ||
+    (usersQuery.isFetching && !viewer) ||
+    (hasManagementRole && invitationsQuery.isFetchedAfterMount === false)
+  const invitationAccessDenied =
+    invitationsQuery.error instanceof WorkspaceParticipantsApiError &&
+    (invitationsQuery.error.status === 401 ||
+      invitationsQuery.error.status === 403)
+  const canManage =
+    Boolean(viewer) &&
+    hasManagementRole &&
+    !checkingAccess &&
+    !usersQuery.isError &&
+    !invitationAccessDenied
+  const canListInvitations = canManage && !invitationsQuery.isError
+  const invitations = canListInvitations
+    ? (invitationsQuery.data?.invitations ?? [])
+    : []
   const usersError = usersQuery.error
     ? getWorkspaceParticipantsErrorMessage(usersQuery.error)
     : null
-  const invitationsError = invitationsQuery.error
-    ? getWorkspaceParticipantsErrorMessage(invitationsQuery.error)
-    : null
+  const invitationsError =
+    hasManagementRole && invitationsQuery.error
+      ? invitationAccessDenied
+        ? getWorkspaceParticipantsErrorMessage(invitationsQuery.error)
+        : 'Не удалось загрузить список приглашений.'
+      : null
 
   async function handleInviteSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -221,6 +268,10 @@ export function WorkspaceParticipantsDialog({
               открыт personal workspace.
             </p>
           </section>
+        ) : checkingAccess ? (
+          <p role="status" className={styles.emptyState}>
+            Загружаем участников...
+          </p>
         ) : (
           <>
             <section className={styles.summaryGrid}>
@@ -230,14 +281,16 @@ export function WorkspaceParticipantsDialog({
               </article>
               <article className={styles.metricCard}>
                 <span>Приглашения</span>
-                <strong>{canManage ? invitations.length : '—'}</strong>
+                <strong>{canListInvitations ? invitations.length : '—'}</strong>
               </article>
               <article className={styles.metricCard}>
                 <span>Моя роль</span>
                 <strong>
-                  {session?.role === 'owner'
-                    ? GROUP_ROLE_LABELS.owner
-                    : GROUP_ROLE_LABELS[session?.groupRole ?? 'member']}
+                  {viewer
+                    ? GROUP_ROLE_LABELS[
+                        isOwner ? 'owner' : (groupRole ?? 'member')
+                      ]
+                    : '—'}
                 </strong>
               </article>
             </section>
@@ -317,7 +370,9 @@ export function WorkspaceParticipantsDialog({
               <p className={styles.errorText}>{usersError}</p>
             ) : null}
             {invitationsError ? (
-              <p className={styles.errorText}>{invitationsError}</p>
+              <p role="alert" className={styles.errorText}>
+                {invitationsError}
+              </p>
             ) : null}
 
             <section className={styles.panel}>
@@ -433,7 +488,7 @@ export function WorkspaceParticipantsDialog({
               )}
             </section>
 
-            {canManage ? (
+            {canListInvitations ? (
               <section className={styles.panel}>
                 <div className={styles.panelHeader}>
                   <h3>Инвайты</h3>

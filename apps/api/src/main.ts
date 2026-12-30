@@ -127,6 +127,19 @@ export interface ApiKernel {
   stopBackgroundJobs: () => Promise<void>
 }
 
+function createMemoryWorkspaceRepositories() {
+  const sessionRepository = new MemorySessionRepository()
+  const taskRepository = new MemoryTaskRepository(
+    ({ workspaceId, actorUserId }, userId) =>
+      sessionRepository.getWorkspaceAssigneeName(
+        workspaceId,
+        userId,
+        actorUserId,
+      ),
+  )
+  return { sessionRepository, taskRepository }
+}
+
 export function createApiKernel(
   env: NodeJS.ProcessEnv = process.env,
 ): ApiKernel {
@@ -141,9 +154,12 @@ export function createApiKernel(
   const backupRestoreExecutor = config.userBackupRestoreHelper
     ? new HttpUserBackupRestoreClient(config.userBackupRestoreHelper)
     : null
-  const taskRepository = database
-    ? new PostgresTaskRepository(database.db)
-    : new MemoryTaskRepository()
+  const { sessionRepository, taskRepository } = database
+    ? {
+        sessionRepository: new PostgresSessionRepository(database.db),
+        taskRepository: new PostgresTaskRepository(database.db),
+      }
+    : createMemoryWorkspaceRepositories()
   const chaosInboxRepository = database
     ? new PostgresChaosInboxRepository(database.db)
     : new MemoryChaosInboxRepository(taskRepository)
@@ -171,9 +187,6 @@ export function createApiKernel(
   const pushNotificationsRepository = database
     ? new PostgresPushNotificationsRepository(database.db)
     : new MemoryPushNotificationsRepository()
-  const sessionRepository = database
-    ? new PostgresSessionRepository(database.db)
-    : new MemorySessionRepository()
   const authRepository =
     database && config.plannerAuth
       ? new PostgresAuthRepository(database.db)

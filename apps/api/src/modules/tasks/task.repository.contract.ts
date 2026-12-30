@@ -17,7 +17,10 @@ import { TaskService } from './task.service.js'
 
 export interface TaskRepositoryContractHarness {
   cleanup: () => Promise<void>
-  secondMember: () => Promise<TaskWriteContext>
+  secondMember: (
+    groupRole?: 'group_admin' | 'member',
+  ) => Promise<TaskWriteContext>
+  removeMember: (userId: string) => Promise<void>
   // Persistent stores may contain occurrences created before taskOccurrence.
   removeOccurrenceLink?: (taskId: string) => Promise<void>
   personalContext: TaskWriteContext
@@ -36,6 +39,212 @@ export function defineTaskRepositoryContractSuite(input: {
   name: string
 }): void {
   void describe(input.name, () => {
+    void test('участник видит имя автора задачи владельца в списках, карточке и после смены статуса', async () => {
+      const harness = await input.createHarness()
+      try {
+        const member = await harness.secondMember('member')
+        const owner = harness.sharedContext
+        const service = new TaskService(harness.repository)
+        const task = await service.createTask(
+          owner,
+          createTaskInput({ assigneeUserId: member.actorUserId }),
+        )
+        const today = await service.getTaskReadModel(member, {
+          activeLimit: 10,
+          dateFrom: '2026-12-29',
+          dateTo: '2026-12-30',
+          historyLimit: 10,
+          rangeLimit: 10,
+        })
+        const records = [
+          today.items[0],
+          (await service.listTasks(member))[0],
+          (await service.listTaskPage(member)).items[0],
+          await service.getTask(member, task.id),
+          await service.setTaskStatus(
+            member,
+            task.id,
+            'in_progress',
+            task.version,
+          ),
+        ]
+        for (const record of records) {
+          assert.equal(record?.authorUserId, owner.actorUserId)
+          assert.equal(record.authorDisplayName, owner.actorDisplayName)
+          assert.equal(record.assigneeDisplayName, member.actorDisplayName)
+        }
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('после удаления исполнителя его имя скрыто при чтении без JWT и создании этапа', async () => {
+      const harness = await input.createHarness()
+      try {
+        const member = await harness.secondMember('member')
+        const owner = harness.sharedContext
+        const service = new TaskService(harness.repository)
+        const task = await service.createTask(
+          owner,
+          createTaskInput({ assigneeUserId: member.actorUserId }),
+        )
+        const reader = { auth: null, workspaceId: owner.workspaceId }
+        assert.equal(
+          (await service.getTask(reader, task.id)).assigneeDisplayName,
+          member.actorDisplayName,
+        )
+        await harness.removeMember(member.actorUserId)
+        assert.equal(
+          (await service.getTask(reader, task.id)).assigneeDisplayName,
+          null,
+        )
+        assert.equal(
+          (await service.listTasks(reader))[0]?.assigneeDisplayName,
+          null,
+        )
+        const stage = await service.createNextTaskStage(owner, task.id, {
+          completeCurrent: false,
+          expectedVersion: task.version,
+          plannedDate: null,
+        })
+        assert.equal(stage.currentTask.assigneeDisplayName, null)
+        assert.equal(stage.nextTask.assigneeDisplayName, null)
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('после удаления исполнителя можно сохранить задачу, но нельзя назначить его заново', async () => {
+      const harness = await input.createHarness()
+      try {
+        const { actorUserId: assigneeUserId } =
+          await harness.secondMember('member')
+        const owner = harness.sharedContext
+        const service = new TaskService(harness.repository)
+        const item = { id: generateUuidV7(), title: 'Чай', checked: false }
+        const task = await service.createTask(
+          owner,
+          createTaskInput({
+            assigneeUserId,
+            checklist: [
+              { id: generateUuidV7(), title: 'Список', items: [item] },
+            ],
+          }),
+        )
+        await harness.removeMember(assigneeUserId)
+
+        assert.equal(
+          (await service.getTask(owner, task.id)).assigneeDisplayName,
+          null,
+        )
+        assert.equal(
+          (await service.listTasks(owner))[0]?.assigneeDisplayName,
+          null,
+        )
+        const moved = await service.setTaskSchedule(
+          owner,
+          task.id,
+          {
+            plannedDate: '2099-02-12',
+            plannedStartTime: null,
+            plannedEndTime: null,
+          },
+          task.version,
+        )
+        assert.equal(moved.assigneeDisplayName, null)
+        const started = await service.setTaskStatus(
+          owner,
+          task.id,
+          'in_progress',
+          moved.version,
+        )
+        assert.equal(started.assigneeDisplayName, null)
+        assert.equal(started.authorDisplayName, owner.actorDisplayName)
+        const marked = await service.updateChecklist(owner, task.id, {
+          expectedVersion: started.version,
+          itemId: item.id,
+          checked: true,
+        })
+        assert.equal(marked.assigneeDisplayName, null)
+        assert.equal(marked.authorDisplayName, owner.actorDisplayName)
+        assert.equal(marked.checklist?.[0]?.items[0]?.checked, true)
+        const saved = await service.getTask(owner, task.id)
+        assert.equal(saved.assigneeDisplayName, null)
+        assert.deepEqual(saved.checklist, marked.checklist)
+        const input = createTaskUpdateInput({
+          assigneeUserId,
+          expectedVersion: marked.version,
+          title: 'Новое название',
+        })
+        const updated = await service.updateTask(owner, task.id, input)
+        assert.equal(updated.title, input.title)
+        assert.equal(updated.assigneeUserId, null)
+        assert.equal(
+          (await service.getTask(owner, task.id)).assigneeUserId,
+          null,
+        )
+        await assert.rejects(
+          service.updateTask(owner, task.id, {
+            ...input,
+            expectedVersion: updated.version,
+          }),
+          (error: unknown) =>
+            hasHttpErrorCode(error, 'task_assignee_not_found'),
+        )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('участник назначает задачу другому участнику только своей группы', async () => {
+      const harness = await input.createHarness()
+      try {
+        const member = await harness.secondMember('member')
+        const owner = harness.sharedContext
+        const service = new TaskService(harness.repository)
+        const assigneeUserId = owner.actorUserId
+        const task = await service.createTask(
+          member,
+          createTaskInput({ assigneeUserId }),
+        )
+        assert.equal(task.assigneeDisplayName, owner.actorDisplayName)
+        const updated = await service.updateTask(
+          member,
+          task.id,
+          createTaskUpdateInput({
+            assigneeUserId,
+            expectedVersion: task.version,
+            title: 'Проверить исполнителя',
+          }),
+        )
+        assert.equal(updated.assigneeUserId, assigneeUserId)
+        assert.equal(updated.assigneeDisplayName, owner.actorDisplayName)
+        assert.equal(
+          (await service.getTask(member, task.id)).assigneeDisplayName,
+          owner.actorDisplayName,
+        )
+        assert.equal(
+          (await service.listTasks(member))[0]?.assigneeDisplayName,
+          owner.actorDisplayName,
+        )
+        assert.equal(
+          (await service.getTask(owner, task.id)).assigneeUserId,
+          assigneeUserId,
+        )
+        await assert.rejects(
+          async () =>
+            service.createTask(
+              member,
+              createTaskInput({ assigneeUserId: randomUUID() }),
+            ),
+          (error: unknown) =>
+            hasHttpErrorCode(error, 'task_assignee_not_found'),
+        )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
     void test('принимает только собственный повтор отметки или смены статуса в точной версии', async () => {
       const harness = await input.createHarness()
       const { repository, personalContext: context } = harness

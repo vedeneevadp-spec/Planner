@@ -69,6 +69,11 @@ interface SessionAuthStub {
 }
 
 const mocks = vi.hoisted(() => ({
+  accept: vi.fn(),
+  decline: vi.fn(),
+  refreshInvitations: vi.fn(),
+  received: vi.fn<() => { data: { invitations: unknown[] } }>(),
+  verification: vi.fn<() => { status: { data: { verified: boolean } } }>(),
   createSharedWorkspace: {
     isPending: false,
     mutateAsync: vi.fn(() => Promise.resolve(undefined)),
@@ -109,6 +114,14 @@ vi.mock('@/features/user-backup', () => ({
 }))
 
 vi.mock('@/features/session', () => ({
+  useAcceptWorkspaceInvitation: () => ({ mutateAsync: mocks.accept }),
+  useDeclineWorkspaceInvitation: () => ({ mutateAsync: mocks.decline }),
+  useEmailVerification: mocks.verification,
+  useReceivedWorkspaceInvitations: () => ({
+    ...mocks.received(),
+    refetch: mocks.refreshInvitations,
+  }),
+  getWorkspaceParticipantsErrorMessage: () => 'Приглашение уже недоступно.',
   getCreateSharedWorkspaceErrorMessage: () =>
     'Не удалось создать пространство.',
   getSessionReadinessConnectionView: (
@@ -246,6 +259,8 @@ function renderMorePage(
 describe('MorePage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.received.mockReturnValue({ data: { invitations: [] } })
+    mocks.verification.mockReturnValue({ status: { data: { verified: true } } })
     mocks.prepareWorkspaceForUserBackupRestore
       .mockReset()
       .mockResolvedValue(undefined)
@@ -298,6 +313,97 @@ describe('MorePage', () => {
   afterEach(() => {
     cleanup()
     vi.useRealTimers()
+  })
+
+  it('показывает входящие приглашения без открытия настроек пространства', async ({
+    onTestFinished,
+  }) => {
+    const scroll = vi.fn()
+    const prototype = HTMLElement.prototype
+    const original = Object.getOwnPropertyDescriptor(
+      prototype,
+      'scrollIntoView',
+    )
+    prototype.scrollIntoView = scroll
+    onTestFinished(() => {
+      if (original) Object.defineProperty(prototype, 'scrollIntoView', original)
+      else Reflect.deleteProperty(prototype, 'scrollIntoView')
+    })
+    mocks.received.mockReturnValue({
+      data: {
+        invitations: [
+          {
+            id: 'a',
+            workspace: { id: 'home', name: 'Семья' },
+            groupRole: 'member',
+          },
+          {
+            id: 'b',
+            workspace: { id: 'team', name: 'Проект' },
+            groupRole: 'group_admin',
+          },
+        ],
+      },
+    })
+    renderMorePage()
+    const home = within(screen.getByRole('article', { name: 'Семья' }))
+    const team = within(screen.getByRole('article', { name: 'Проект' }))
+    expect(scroll.mock.contexts).toEqual([
+      screen.getByRole('article', { name: 'Семья' }),
+    ])
+    fireEvent.click(team.getByRole('button', { name: 'Отклонить' }))
+    expect(mocks.decline).toHaveBeenCalledWith('b')
+    expect(mocks.accept).not.toHaveBeenCalled()
+    fireEvent.click(home.getByRole('button', { name: 'Вступить' }))
+    expect(mocks.accept).toHaveBeenCalledWith({
+      invitationId: 'a',
+      workspaceId: 'home',
+    })
+    await waitFor(() =>
+      expect(
+        screen.getByRole('heading', { name: 'Personal Workspace' }),
+      ).toHaveFocus(),
+    )
+  })
+
+  it('обновляет список, если владелец успел отозвать приглашение', async () => {
+    mocks.received.mockReturnValue({
+      data: {
+        invitations: [
+          {
+            id: 'a',
+            workspace: { id: 'home', name: 'Семья' },
+            groupRole: 'member',
+          },
+        ],
+      },
+    })
+    mocks.accept.mockRejectedValueOnce({
+      code: 'workspace_invitation_not_found',
+    })
+    renderMorePage()
+    fireEvent.click(screen.getByRole('button', { name: 'Вступить' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Приглашение уже недоступно.',
+    )
+    expect(mocks.refreshInvitations).toHaveBeenCalledOnce()
+  })
+
+  it('подсказывает, как открыть приглашения при неподтверждённой почте', () => {
+    mocks.verification.mockReturnValue({
+      status: { data: { verified: false } },
+    })
+    renderMorePage()
+    expect(
+      screen.getByRole('link', { name: 'Подтвердить почту' }),
+    ).toHaveAttribute('href', '/profile')
+    expect(screen.queryByRole('button', { name: 'Вступить' })).toBeNull()
+  })
+
+  it('не показывает пустой раздел приглашений при подтверждённой почте', () => {
+    renderMorePage()
+    expect(screen.queryByText('Приглашения')).toBeNull()
+    expect(screen.queryByText('Подтвердить почту')).toBeNull()
   })
 
   it('keeps seasonal visibility and motion settings separate on this device', () => {

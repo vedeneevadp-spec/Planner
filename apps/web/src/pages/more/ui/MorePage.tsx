@@ -59,6 +59,7 @@ import { AppearancePage } from './AppearancePage'
 import { FeedbackPage } from './FeedbackPage'
 import { MoreGroup } from './MoreGroup'
 import styles from './MorePage.module.css'
+import { WorkspaceInvitations } from './WorkspaceInvitations'
 
 export function MorePage({
   section = 'more',
@@ -66,6 +67,7 @@ export function MorePage({
   section?: 'more' | 'appearance' | 'feedback'
 }) {
   const appearanceLink = useRef<HTMLAnchorElement>(null)
+  const workspaceTitle = useRef<HTMLHeadingElement>(null)
   const feedbackLink = useRef<HTMLAnchorElement>(null)
   const previous = useRef(section)
   useLayoutEffect(() => {
@@ -414,7 +416,9 @@ export function MorePage({
       <section className={styles.workspacePanel} aria-label="Workspace">
         <div className={styles.workspaceHeader}>
           <div className={styles.workspaceCopy}>
-            <h2>{session?.workspace.name ?? 'Определяем workspace'}</h2>
+            <h2 ref={workspaceTitle} tabIndex={-1}>
+              {session?.workspace.name ?? 'Определяем workspace'}
+            </h2>
             <p>{session?.actor.displayName ?? 'Загружаем профиль'}</p>
           </div>
 
@@ -527,6 +531,16 @@ export function MorePage({
           />
         ) : null}
       </section>
+
+      {session ? (
+        <WorkspaceInvitations
+          canOpenProfile={isProfileVisible}
+          onRespond={() => {
+            if (document.activeElement === document.body)
+              workspaceTitle.current?.focus()
+          }}
+        />
+      ) : null}
 
       <div className={styles.columns}>
         <div className={styles.column}>

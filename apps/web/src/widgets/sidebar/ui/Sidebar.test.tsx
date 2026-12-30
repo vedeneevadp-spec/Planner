@@ -252,6 +252,7 @@ function renderSidebar(
     includeNativeBackButton?: boolean
     initialEntries?: string[]
     initialIndex?: number
+    invitations?: unknown[]
     navigationMode?: 'full' | 'service'
     planner?: Partial<PlannerStub>
   } = {},
@@ -327,7 +328,7 @@ function renderSidebar(
   mocks.useLeaveSharedWorkspace.mockReturnValue(createMutationStub())
   mocks.useReceivedWorkspaceInvitations.mockReturnValue({
     data: {
-      invitations: [],
+      invitations: options.invitations ?? [],
     },
   })
   mocks.useAcceptWorkspaceInvitation.mockReturnValue(createMutationStub())
@@ -661,6 +662,20 @@ describe('Sidebar', () => {
     expect(
       within(plannerNavigation).getAllByRole('link', { name: 'Ещё' })[0],
     ).toHaveAttribute('href', '/more')
+  })
+
+  it('отмечает обе вкладки «Ещё», когда есть входящие приглашения', () => {
+    renderSidebar(createSession('personal'), {
+      navigationMode: 'service',
+      invitations: [{ id: 'pending' }],
+    })
+    const links = screen.getAllByRole('link', { name: 'Ещё' })
+    expect(links).toHaveLength(2)
+    for (const link of links) {
+      expect(link).toHaveAccessibleDescription(
+        'Есть приглашения в общие пространства',
+      )
+    }
   })
 
   it('keeps cleaning zone settings out of service side tabs on cleaning', () => {

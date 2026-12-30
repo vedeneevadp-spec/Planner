@@ -400,7 +400,36 @@ export class MemorySessionRepository
     return Promise.resolve()
   }
 
+  private findSharedMember(workspaceId: string, userId: string) {
+    if (this.getWorkspaceById(workspaceId)?.kind !== 'shared') return
+    return this.memberships.find(
+      (membership) =>
+        membership.workspaceId === workspaceId &&
+        membership.userId === userId &&
+        membership.deletedAt === null,
+    )
+  }
+
+  getWorkspaceAssigneeName(
+    workspaceId: string,
+    userId: string,
+    actorUserId?: string,
+  ) {
+    // При чтении без JWT в контексте есть только ID пространства.
+    if (actorUserId && !this.findSharedMember(workspaceId, actorUserId)) return
+    if (!this.findSharedMember(workspaceId, userId)) return
+    return this.getUserById(userId)?.displayName
+  }
+
   listWorkspaceUsers(session: SessionSnapshot): Promise<WorkspaceUserRecord[]> {
+    const viewer = this.findSharedMember(
+      session.workspaceId,
+      session.actorUserId,
+    )
+    if (!viewer) return Promise.resolve([])
+
+    const canManage =
+      viewer.role === 'owner' || viewer.groupRole === 'group_admin'
     const users = this.memberships
       .filter(
         (membership) =>
@@ -408,22 +437,10 @@ export class MemorySessionRepository
           membership.deletedAt === null,
       )
       .map((membership) => {
-        const user = this.getUserById(membership.userId)
-
-        if (!user) {
-          throw new Error(`Missing memory user "${membership.userId}".`)
-        }
-
-        return {
-          displayName: user.displayName,
-          email: user.email,
-          groupRole: membership.groupRole,
-          id: user.id,
-          isOwner: membership.role === 'owner',
-          joinedAt: membership.joinedAt,
-          membershipId: membership.id,
-          updatedAt: membership.updatedAt,
-        } satisfies WorkspaceUserRecord
+        const user = this.requireWorkspaceUserRecord(membership)
+        return canManage || user.id === viewer.userId
+          ? user
+          : { ...user, email: '' }
       })
       .sort(compareWorkspaceUsers)
 
@@ -1050,7 +1067,11 @@ export class MemorySessionRepository
       : memberships[0]
 
     if (!selectedMembership) {
-      if (requestedWorkspaceId) {
+      // Тестовая сессия владельца не должна заменять членство в группе.
+      if (
+        requestedWorkspaceId &&
+        this.getWorkspaceById(requestedWorkspaceId)?.kind !== 'shared'
+      ) {
         return this.buildFallbackSnapshot(
           actor,
           requestedWorkspaceId,

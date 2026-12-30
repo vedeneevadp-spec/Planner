@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Link, useLocation } from 'react-router'
 
+import { useReceivedWorkspaceInvitations } from '@/features/session'
 import type {
   NavigationRouteDefinition,
   PlannerTabColor,
@@ -19,6 +20,17 @@ interface PlannerSideTabsProps {
 
 export function PlannerSideTabs({ isMoreActive, items }: PlannerSideTabsProps) {
   const location = useLocation()
+  const { data } = useReceivedWorkspaceInvitations({ poll: true })
+  const hasInvitations = Boolean(data?.invitations.length)
+  const moreTitle = hasInvitations
+    ? 'Есть приглашения в общие пространства'
+    : 'Ещё'
+  const moreIcon = (
+    <span className={styles.sideTabIcon} aria-hidden="true">
+      <MoreIcon />
+      {hasInvitations ? <span className={styles.invitationDot} /> : null}
+    </span>
+  )
   const sideItems = items
     .filter((item) => item.plannerTabPlacement === 'side')
     .sort(
@@ -65,12 +77,10 @@ export function PlannerSideTabs({ isMoreActive, items }: PlannerSideTabsProps) {
             isMoreTabActive && styles.sideTabActive,
           )}
           data-color={'gray' satisfies PlannerTabColor}
-          title="Ещё"
+          title={moreTitle}
           to="/more"
         >
-          <span className={styles.sideTabIcon} aria-hidden="true">
-            <MoreIcon />
-          </span>
+          {moreIcon}
           <span className={styles.visuallyHidden}>Ещё</span>
         </Link>
 
@@ -83,12 +93,10 @@ export function PlannerSideTabs({ isMoreActive, items }: PlannerSideTabsProps) {
             isMoreTabActive && styles.sideTabActive,
           )}
           data-color={'gray' satisfies PlannerTabColor}
-          title="Ещё"
+          title={moreTitle}
           to="/more"
         >
-          <span className={styles.sideTabIcon} aria-hidden="true">
-            <MoreIcon />
-          </span>
+          {moreIcon}
           <span className={styles.visuallyHidden}>Ещё</span>
         </Link>
       </nav>

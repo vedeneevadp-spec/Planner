@@ -133,7 +133,7 @@ export class PostgresTaskRepository implements TaskRepository {
       `.execute(trx)
         const deferred: PendingStageUndo[] = []
         const actorDisplayName = pending.rows.length
-          ? await loadUserDisplayName(trx, actorUserId)
+          ? await loadUserDisplayName(trx, workspaceId, actorUserId)
           : null
         const owner = {
           ...context,
@@ -439,8 +439,12 @@ export class PostgresTaskRepository implements TaskRepository {
         ] = await Promise.all([
           loadPrimaryTimeBlock(executor, context.workspaceId, taskId),
           loadProjectTitle(executor, context.workspaceId, taskRow.project_id),
-          loadAssigneeDisplayName(executor, taskRow.assignee_user_id),
-          loadUserDisplayName(executor, taskRow.created_by),
+          loadAssigneeDisplayName(executor, taskRow),
+          loadUserDisplayName(
+            executor,
+            taskRow.workspace_id,
+            taskRow.created_by,
+          ),
         ])
 
         return mapTaskRecord(
@@ -659,14 +663,11 @@ export class PostgresTaskRepository implements TaskRepository {
           command.context.workspaceId,
           task.project_id,
         )
-        const assigneeDisplayName = await loadAssigneeDisplayName(
-          trx,
-          task.assignee_user_id,
-        )
+        const assigneeDisplayName = await loadAssigneeDisplayName(trx, task)
         const authorDisplayName =
           task.created_by === command.context.actorUserId
             ? command.context.actorDisplayName
-            : await loadUserDisplayName(trx, task.created_by)
+            : await loadUserDisplayName(trx, task.workspace_id, task.created_by)
         const record = mapTaskRecord(
           task,
           timeBlock,
@@ -769,10 +770,11 @@ export class PostgresTaskRepository implements TaskRepository {
         )
         const currentAssigneeDisplayName = await loadAssigneeDisplayName(
           trx,
-          completedTask.assignee_user_id,
+          completedTask,
         )
         const currentAuthorDisplayName = await loadUserDisplayName(
           trx,
+          completedTask.workspace_id,
           completedTask.created_by,
         )
         const completedRecord = mapTaskRecord(
@@ -1084,14 +1086,18 @@ export class PostgresTaskRepository implements TaskRepository {
               command.context.workspaceId,
               sourceTaskRow.project_id,
             ),
-            loadAssigneeDisplayName(trx, sourceTaskRow.assignee_user_id),
+            loadAssigneeDisplayName(trx, sourceTaskRow),
           ])
         const sourceRecord = mapTaskRecord(
           sourceTaskRow,
           sourceTimeBlock,
           sourceProjectTitle,
           assigneeDisplayName,
-          await loadUserDisplayName(trx, sourceTaskRow.created_by),
+          await loadUserDisplayName(
+            trx,
+            sourceTaskRow.workspace_id,
+            sourceTaskRow.created_by,
+          ),
         )
         const chainId =
           sourceTaskRow.chain_id ?? command.input.chainId ?? generateUuidV7()
@@ -1433,12 +1439,10 @@ export class PostgresTaskRepository implements TaskRepository {
           command.context.workspaceId,
           taskRow.project_id,
         )
-        const assigneeDisplayName = await loadAssigneeDisplayName(
-          trx,
-          taskRow.assignee_user_id,
-        )
+        const assigneeDisplayName = await loadAssigneeDisplayName(trx, taskRow)
         const authorDisplayName = await loadUserDisplayName(
           trx,
+          taskRow.workspace_id,
           taskRow.created_by,
         )
 
@@ -1664,10 +1668,11 @@ export class PostgresTaskRepository implements TaskRepository {
         )
         const assigneeDisplayName = await loadAssigneeDisplayName(
           trx,
-          restoredTask.assignee_user_id,
+          restoredTask,
         )
         const authorDisplayName = await loadUserDisplayName(
           trx,
+          restoredTask.workspace_id,
           restoredTask.created_by,
         )
         const record = mapTaskRecord(
@@ -1787,10 +1792,11 @@ export class PostgresTaskRepository implements TaskRepository {
         )
         const assigneeDisplayName = await loadAssigneeDisplayName(
           trx,
-          updatedTask.assignee_user_id,
+          updatedTask,
         )
         const authorDisplayName = await loadUserDisplayName(
           trx,
+          updatedTask.workspace_id,
           updatedTask.created_by,
         )
         const record = mapTaskRecord(
@@ -1883,6 +1889,7 @@ export class PostgresTaskRepository implements TaskRepository {
       this.db,
       command.context,
       normalizedInput.assigneeUserId,
+      command.taskId,
     )
     const metadata = buildTaskMetadata(
       project ? '' : normalizedInput.project,
@@ -2022,10 +2029,11 @@ export class PostgresTaskRepository implements TaskRepository {
         )
         const assigneeDisplayName = await loadAssigneeDisplayName(
           trx,
-          updatedTask.assignee_user_id,
+          updatedTask,
         )
         const authorDisplayName = await loadUserDisplayName(
           trx,
+          updatedTask.workspace_id,
           updatedTask.created_by,
         )
         const record = mapTaskRecord(
@@ -2141,10 +2149,11 @@ export class PostgresTaskRepository implements TaskRepository {
         )
         const assigneeDisplayName = await loadAssigneeDisplayName(
           trx,
-          updatedTask.assignee_user_id,
+          updatedTask,
         )
         const authorDisplayName = await loadUserDisplayName(
           trx,
+          updatedTask.workspace_id,
           updatedTask.created_by,
         )
         const record = mapTaskRecord(
@@ -2310,10 +2319,11 @@ export class PostgresTaskRepository implements TaskRepository {
         )
         const assigneeDisplayName = await loadAssigneeDisplayName(
           trx,
-          updatedTask.assignee_user_id,
+          updatedTask,
         )
         const authorDisplayName = await loadUserDisplayName(
           trx,
+          updatedTask.workspace_id,
           updatedTask.created_by,
         )
         const record = mapTaskRecord(

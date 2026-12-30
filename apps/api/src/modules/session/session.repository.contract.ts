@@ -148,6 +148,11 @@ export function defineSessionRepositoryContractSuite(input: {
         assert.ok(inviteeUser)
         assert.ok(ownerUser)
         assert.equal(inviteeUser.groupRole, 'senior_member')
+        assert.equal(inviteeUser.email, inviteeEmail)
+        assert.deepEqual(
+          await harness.repository.listWorkspaceUsers(inviteeSharedSession),
+          [{ ...ownerUser, email: '' }, inviteeUser],
+        )
 
         await assert.rejects(
           async () => {
@@ -231,9 +236,33 @@ export function defineSessionRepositoryContractSuite(input: {
           inviteeUser.membershipId,
         )
 
+        await assert.rejects(
+          async () =>
+            harness.repository.resolve(
+              createAuthenticatedSessionContext({
+                email: inviteeEmail,
+                userId: inviteeUserId,
+                workspaceId: sharedWorkspace.id,
+              }),
+            ),
+          { code: 'workspace_access_denied', statusCode: 403 },
+        )
+        await assert.rejects(
+          async () =>
+            harness.resolveActorSession({
+              userId: inviteeUserId,
+              workspaceId: sharedWorkspace.id,
+            }),
+          { code: 'session_not_found', statusCode: 404 },
+        )
+
         const workspaceUsersAfterRemoval =
           await harness.repository.listWorkspaceUsers(ownerSharedSession)
 
+        assert.deepEqual(
+          await harness.repository.listWorkspaceUsers(inviteeSharedSession),
+          [],
+        )
         assert.equal(
           workspaceUsersAfterRemoval.some(
             (user) => user.id === inviteeSession.actorUserId,

@@ -487,6 +487,29 @@ void test('PostgresSessionRepository keeps session lifecycle working under runti
       auth: inviteeAuth,
       workspaceId: sharedWorkspace.id,
     })
+    const participants = await repository.listWorkspaceUsers(
+      inviteeSharedSession,
+      inviteeAuth,
+    )
+    assert.deepEqual(
+      participants.map(({ id, email }) => ({ id, email })),
+      [
+        { id: ownerUserId, email: '' },
+        { id: inviteeUserId, email: inviteeEmail },
+      ],
+    )
+    const other = await repository.createSharedWorkspace(
+      ownerSession,
+      { name: 'Another workspace' },
+      ownerAuth,
+    )
+    assert.deepEqual(
+      await repository.listWorkspaceUsers(
+        { ...inviteeSharedSession, workspaceId: other.id },
+        inviteeAuth,
+      ),
+      [],
+    )
     const profile = await repository.updateUserProfile(
       inviteeSharedSession,
       { avatarUrl: null, displayName: 'Runtime Invitee' },
@@ -496,6 +519,10 @@ void test('PostgresSessionRepository keeps session lifecycle working under runti
     assert.equal(profile.displayName, 'Runtime Invitee')
 
     await repository.leaveSharedWorkspace(inviteeSharedSession, inviteeAuth)
+    assert.deepEqual(
+      await repository.listWorkspaceUsers(inviteeSharedSession, inviteeAuth),
+      [],
+    )
     await repository.deleteSharedWorkspace(ownerSharedSession, ownerAuth)
   } finally {
     await cleanupUsers([ownerUserId, inviteeUserId])

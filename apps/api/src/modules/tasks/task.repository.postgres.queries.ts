@@ -377,11 +377,17 @@ export async function loadAssigneeDisplayNamesForTasks(
     (taskRow) => taskRow.assignee_user_id,
   )
 
-  if (assigneeUserIds.length === 0) {
+  const workspaceId = taskRows[0]?.workspace_id
+  if (!workspaceId || assigneeUserIds.length === 0) {
     return new Map()
   }
 
-  return loadUserDisplayNames(executor, assigneeUserIds)
+  const assignees = await loadWorkspaceParticipants(
+    executor,
+    workspaceId,
+    assigneeUserIds,
+  )
+  return new Map(assignees.map(({ id, displayName }) => [id, displayName]))
 }
 
 export async function loadAuthorDisplayNamesForTasks(
@@ -393,11 +399,12 @@ export async function loadAuthorDisplayNamesForTasks(
     (taskRow) => taskRow.created_by,
   )
 
-  if (authorUserIds.length === 0) {
+  const workspaceId = taskRows[0]?.workspace_id
+  if (!workspaceId || authorUserIds.length === 0) {
     return new Map()
   }
 
-  return loadUserDisplayNames(executor, authorUserIds)
+  return loadUserDisplayNames(executor, workspaceId, authorUserIds)
 }
 
 export function loadPrimaryTimeBlock(
@@ -458,12 +465,18 @@ export async function resolveTaskAssignee(
   db: Kysely<DatabaseSchema>,
   context: CreateTaskCommand['context'],
   assigneeUserId: string | null,
+  updatingTaskId?: string,
 ): Promise<ResolvedTaskAssignee | null> {
   return withOptionalRls(
     db,
     context.auth,
     (executor) =>
-      resolveTaskAssigneeInExecutor(executor, context, assigneeUserId),
+      resolveTaskAssigneeInExecutor(
+        executor,
+        context,
+        assigneeUserId,
+        updatingTaskId,
+      ),
     context.actorUserId,
   )
 }
@@ -472,6 +485,7 @@ export async function resolveTaskAssigneeInExecutor(
   executor: DatabaseExecutor,
   context: CreateTaskCommand['context'],
   assigneeUserId: string | null,
+  updatingTaskId?: string,
 ): Promise<ResolvedTaskAssignee | null> {
   if (!assigneeUserId) {
     return null
@@ -485,12 +499,25 @@ export async function resolveTaskAssigneeInExecutor(
     )
   }
 
-  const assignee = await loadActiveWorkspaceAssignee(
+  const [assignee] = await loadWorkspaceParticipants(
     executor,
     context.workspaceId,
-    assigneeUserId,
+    [assigneeUserId],
   )
 
+  // Редактор или офлайн-очередь могут вернуть прежний ID после выхода участника.
+  // Снимаем только уже существующее назначение этой задачи.
+  if (!assignee && updatingTaskId) {
+    const previous = await executor
+      .selectFrom('app.tasks')
+      .select('id')
+      .where('workspace_id', '=', context.workspaceId)
+      .where('id', '=', updatingTaskId)
+      .where('assignee_user_id', '=', assigneeUserId)
+      .where('deleted_at', 'is', null)
+      .executeTakeFirst()
+    if (previous) return null
+  }
   if (!assignee) {
     throw new HttpError(
       400,
@@ -531,49 +558,54 @@ export function loadActiveProject(
     .executeTakeFirst()
 }
 
-export function loadActiveWorkspaceAssignee(
+async function loadWorkspaceParticipants(
   executor: DatabaseExecutor,
   workspaceId: string,
-  assigneeUserId: string,
-): Promise<ResolvedTaskAssignee | undefined> {
-  return executor
-    .selectFrom('app.workspace_members as membership')
-    .innerJoin('app.users as actor', 'actor.id', 'membership.user_id')
-    .select(['actor.display_name as displayName', 'actor.id as id'])
-    .where('membership.workspace_id', '=', workspaceId)
-    .where('membership.user_id', '=', assigneeUserId)
-    .where('membership.deleted_at', 'is', null)
-    .where('actor.deleted_at', 'is', null)
-    .executeTakeFirst()
+  ids: string[],
+): Promise<ResolvedTaskAssignee[]> {
+  // В режиме без JWT сохраняем прежнее чтение с правами текущего подключения.
+  const { rows } = await sql<ResolvedTaskAssignee>`
+    select user_id as id, display_name as "displayName"
+    from app.list_shared_workspace_participants(${workspaceId}::uuid)
+    where user_id = any(${ids}::uuid[])
+    union all
+    select actor.id, actor.display_name
+    from app.workspace_members as membership
+    join app.users as actor on actor.id = membership.user_id
+    where (select app.current_user_id()) is null
+      and membership.workspace_id = ${workspaceId}::uuid
+      and membership.user_id = any(${ids}::uuid[])
+      and membership.deleted_at is null and actor.deleted_at is null
+  `.execute(executor)
+  return rows
 }
 
 export async function loadAssigneeDisplayName(
   executor: DatabaseExecutor,
-  assigneeUserId: string | null,
+  task: Pick<TaskRow, 'workspace_id' | 'assignee_user_id'>,
 ): Promise<string | null> {
-  return loadUserDisplayName(executor, assigneeUserId)
+  if (!task.assignee_user_id) return null
+  const [assignee] = await loadWorkspaceParticipants(
+    executor,
+    task.workspace_id,
+    [task.assignee_user_id],
+  )
+  return assignee?.displayName ?? null
 }
 
 export async function loadUserDisplayName(
   executor: DatabaseExecutor,
+  workspaceId: string,
   userId: string | null,
 ): Promise<string | null> {
-  if (!userId) {
-    return null
-  }
-
-  const user = await executor
-    .selectFrom('app.users')
-    .select('display_name')
-    .where('id', '=', userId)
-    .where('deleted_at', 'is', null)
-    .executeTakeFirst()
-
-  return user?.display_name ?? null
+  if (!userId) return null
+  const names = await loadUserDisplayNames(executor, workspaceId, [userId])
+  return names.get(userId) ?? null
 }
 
 export async function loadUserDisplayNames(
   executor: DatabaseExecutor,
+  workspaceId: string,
   userIds: string[],
 ): Promise<Map<string, string>> {
   const rows = await executor
@@ -583,7 +615,18 @@ export async function loadUserDisplayNames(
     .where('deleted_at', 'is', null)
     .execute()
 
-  return new Map(rows.map((row) => [row.id, row.display_name]))
+  const names = new Map(rows.map((row) => [row.id, row.display_name]))
+  // RLS скрывает чужой профиль, но имя участника доступно внутри его группы.
+  const missing = userIds.filter((id) => !names.has(id))
+  if (missing.length) {
+    const participants = await loadWorkspaceParticipants(
+      executor,
+      workspaceId,
+      missing,
+    )
+    for (const { id, displayName } of participants) names.set(id, displayName)
+  }
+  return names
 }
 
 export function loadCurrentTask(

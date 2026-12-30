@@ -96,7 +96,7 @@ export function createWorkspaceInvitationQuery(
     .where('invitation.deleted_at', 'is', null)
 }
 
-export function createWorkspaceUserQuery(
+function createWorkspaceUserQuery(
   executor: DatabaseExecutor,
   workspaceId: string,
 ) {
