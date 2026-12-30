@@ -272,6 +272,22 @@
   border-bottom: 1px solid var(--line);
 }
 
+/* A cached landscape width must not stretch the grid after rotation. */
+.itemRow[data-deferred]:not(:focus-within) {
+  min-width: 0;
+  content-visibility: auto;
+}
+
+@media (width < 821px) {
+  /* Match the action buttons, leaving padding and the optional divider
+     to the row. Desktop rows already have an explicit height. */
+  .itemRow[data-deferred]:not(:focus-within) {
+    box-sizing: content-box;
+    min-height: 0;
+    height: 2rem;
+  }
+}
+
 .itemToggle {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

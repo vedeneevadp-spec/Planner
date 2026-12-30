@@ -492,7 +492,11 @@ export function ShoppingPage() {
       <>
         {empty ? <p className={styles.emptyCopy}>{emptyMessage}</p> : null}
         {rows.length > 0 ? (
-          <div className={styles.itemList} hidden={empty}>
+          <div
+            ref={deferDistantRows}
+            className={styles.itemList}
+            hidden={empty}
+          >
             {rows.map((item) =>
               renderItemRow(
                 item,
@@ -657,6 +661,37 @@ export function ShoppingPage() {
       </div>
     </section>
   )
+}
+
+// Keep the first screen in normal flow without reading layout during mount.
+// Paint containment can round text positions, so release it before scrolling
+// a row into view. The browser still handles jumps, find-in-page and Tab.
+function deferDistantRows(list: HTMLDivElement | null) {
+  const initialRows = 32
+  if (
+    !list ||
+    list.childElementCount <= initialRows ||
+    typeof IntersectionObserver === 'undefined'
+  ) {
+    return
+  }
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting) continue
+        target.removeAttribute('data-deferred')
+        observer.unobserve(target)
+      }
+    },
+    { rootMargin: '100% 0px', scrollMargin: '100% 0px' },
+  )
+  for (let i = initialRows; i < list.children.length; i++) {
+    const row = list.children[i]
+    if (!row) continue
+    row.setAttribute('data-deferred', '')
+    observer.observe(row)
+  }
+  return () => observer.disconnect()
 }
 
 function ShoppingSyncNotice({ children }: { children: ReactNode }) {
