@@ -1,6 +1,5 @@
 .card {
   position: relative;
-  display: grid;
   isolation: isolate;
   z-index: 0;
   min-width: 0;
@@ -10,6 +9,13 @@
   background-clip: padding-box;
   border: 1px solid var(--line);
   box-shadow: var(--shadow-soft);
+}
+
+/* Обычная карточка состоит из одной колонки. При первой смене ширины
+   две вложенные сетки пришлось бы пересчитать для всего списка. */
+.compactCard,
+.detailCard {
+  display: grid;
 }
 
 /* Reuse an equal height only at the exact width where it was measured.
@@ -133,9 +139,15 @@
 .main {
   position: relative;
   z-index: 3;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 0.58rem;
   min-width: 0;
+}
+
+.compactMain,
+.detailCard > .main {
+  display: grid;
 }
 
 .card:not(.detailCard) .main {

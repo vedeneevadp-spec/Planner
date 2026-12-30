@@ -143,10 +143,15 @@ describe('CalendarDayScheduleDialog', () => {
       expect(reserved).toHaveStyle({ height: '165px' })
 
       first.focus()
-      for (let i = initial; i < tasks.length; i += initial) {
+      for (let frame = 0; frame < 10; frame++) {
+        const before = container.querySelectorAll('form').length
+        if (before === tasks.length) break
         act(() => {
           vi.advanceTimersToNextFrame()
         })
+        const added = container.querySelectorAll('form').length - before
+        expect(added).toBeGreaterThan(0)
+        expect(added).toBeLessThanOrEqual(16)
       }
       expect(container.querySelectorAll('form')).toHaveLength(tasks.length)
       expect(reserved).not.toBeInTheDocument()

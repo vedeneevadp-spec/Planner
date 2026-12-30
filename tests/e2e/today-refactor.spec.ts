@@ -234,6 +234,11 @@ test('после поворота экрана туда и обратно кар
 }) => {
   const portrait = { width: 390, height: 844 }
   const { position, start } = await openScrolledToday(page, portrait)
+  // На первой смене ширины браузер заново измеряет даже дальние карточки.
+  // Проверяем объём работы без зависимости от скорости машины в CI.
+  const offscreen = page.locator('main article[data-measured]').first()
+  await expect(offscreen).toBeAttached()
+  await expect(offscreen).not.toHaveCSS('display', 'grid')
   for (let i = 0; i < 4; i++) {
     await page.setViewportSize({ width: 844, height: 390 })
     await position()

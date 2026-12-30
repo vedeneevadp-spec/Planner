@@ -339,7 +339,9 @@ function CalendarDayScheduleTask({
 }
 
 const ScheduleTask = memo(CalendarDayScheduleTask)
-const FORMS_PER_FRAME = 32
+const IMMEDIATE_FORM_LIMIT = 32
+// В каждой форме два поля времени. Оставляем кадру запас на их отрисовку.
+const FORMS_PER_FRAME = 12
 // Оба края доступны сразу, в том числе при End и переходе по Shift+Tab.
 const EDGE_FORMS = 8
 
@@ -348,7 +350,7 @@ function useScheduleForms(tasks: Task[]) {
   const list = useRef<HTMLDivElement>(null)
   const [count, setCount] = useState(EDGE_FORMS)
   const [revealed, setRevealed] = useState(() => new Set<number>())
-  const loading = total > FORMS_PER_FRAME && count + EDGE_FORMS < total
+  const loading = total > IMMEDIATE_FORM_LIMIT && count + EDGE_FORMS < total
 
   // Заголовки и заметки переносятся по-разному. Резервируем место только
   // под одинаковые пустые формы, чтобы длина прокрутки сразу была точной.
