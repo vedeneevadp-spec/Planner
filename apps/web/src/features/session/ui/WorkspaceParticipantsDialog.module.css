@@ -245,6 +245,7 @@
 
 .avatar {
   display: inline-grid;
+  flex-shrink: 0;
   place-items: center;
   width: 2.6rem;
   height: 2.6rem;

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
@@ -101,6 +101,103 @@ describe('CalendarDayScheduleDialog', () => {
     )
 
     expect(mocks.onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('reserves the full list height while mounting time fields in batches', () => {
+    vi.useFakeTimers()
+    const measure = vi
+      .spyOn(HTMLFormElement.prototype, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(0, 0, 680, 68))
+    try {
+      const tasks = Array.from({ length: 100 }, (_, i) =>
+        createTask({ id: String(i), title: `Задача ${i + 1}` }),
+      )
+      const { container } = renderDialog({ tasks })
+      const first = screen.getAllByLabelText('Старт')[0]
+      if (!first) throw new Error('Missing first time field')
+      const initial = container.querySelectorAll('form').length
+      expect(initial).toBeGreaterThan(0)
+      expect(initial).toBeLessThan(tasks.length)
+      expect(screen.getByText('Распределить 100 задач')).toBeVisible()
+      const cards = container.querySelectorAll('article')
+      expect(cards).toHaveLength(tasks.length)
+      const reserved = cards[50]?.querySelector(
+        ':scope > div[aria-hidden="true"]',
+      )
+      expect(reserved).toHaveStyle({ height: '68px' })
+
+      // Окно уже сузилось, но браузер доставляет End раньше resize.
+      measure.mockReturnValue(new DOMRect(0, 0, 320, 118.5))
+      const focused = document.activeElement ?? document.body
+      expect(fireEvent.keyDown(focused, { key: 'End' })).toBe(true)
+      expect(focused).toHaveFocus()
+      expect(reserved).toHaveStyle({ height: '118.5px' })
+
+      setTimeWithKeyboard(first, '10:05')
+      // На узком экране «Сбросить» переносится на новую строку.
+      measure.mockImplementation(function (this: HTMLFormElement) {
+        const height = this.textContent?.includes('Сбросить') ? 216 : 165
+        return new DOMRect(0, 0, 260, height)
+      })
+      fireEvent.resize(window)
+      expect(reserved).toHaveStyle({ height: '165px' })
+
+      first.focus()
+      for (let frame = 0; frame < 10; frame++) {
+        const before = container.querySelectorAll('form').length
+        if (before === tasks.length) break
+        act(() => {
+          vi.advanceTimersToNextFrame()
+        })
+        const added = container.querySelectorAll('form').length - before
+        expect(added).toBeGreaterThan(0)
+        expect(added).toBeLessThanOrEqual(16)
+      }
+      expect(container.querySelectorAll('form')).toHaveLength(tasks.length)
+      expect(reserved).not.toBeInTheDocument()
+      expect(screen.getAllByLabelText('Старт')[0]).toBe(first)
+      expect(first).toHaveFocus()
+      expect(first).toHaveAttribute('aria-description', '10:05')
+      expect(screen.getByText('Задача 100')).toBeVisible()
+    } finally {
+      measure.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the last form ready and prioritizes cards scrolled into view', () => {
+    const tasks = Array.from({ length: 60 }, (_, i) =>
+      createTask({ id: String(i), title: `Задача ${i + 1}` }),
+    )
+    renderDialog({ tasks })
+    expect(
+      screen.getAllByLabelText('Старт').at(-1)?.closest('article'),
+    ).toHaveTextContent('Задача 60')
+    const middle = screen.getByText('Задача 35').closest('article')
+    if (!middle) throw new Error('Missing middle task')
+    expect(middle.querySelector('form')).toBeNull()
+    vi.spyOn(middle, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 100, 320, 200),
+    )
+    fireEvent.scroll(screen.getByRole('dialog'))
+    expect(middle.querySelector('form')).toBeVisible()
+    expect(
+      screen.getByText('Задача 36').closest('article')?.querySelector('form'),
+    ).toBeNull()
+  })
+
+  it('lets Shift+Tab reach the last task immediately after opening', () => {
+    const tasks = Array.from({ length: 60 }, (_, i) =>
+      createTask({ id: String(i), title: `Задача ${i + 1}` }),
+    )
+    renderDialog({ tasks })
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: 'Tab',
+      shiftKey: true,
+    })
+    expect(document.activeElement?.closest('article')).toHaveTextContent(
+      'Задача 60',
+    )
   })
 
   it('saves and clears the task schedule', () => {

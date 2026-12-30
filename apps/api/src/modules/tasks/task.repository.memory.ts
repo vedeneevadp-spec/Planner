@@ -5,6 +5,7 @@ import {
   uncheckedItems,
 } from '@planner/contracts'
 
+import { HttpError } from '../../bootstrap/http-error.js'
 import { matchesTaskContextFilter } from './task.context-filter.js'
 import {
   TaskIdConflictError,
@@ -53,6 +54,43 @@ import {
 } from './task.shared.js'
 
 export class MemoryTaskRepository implements TaskRepository {
+  constructor(
+    private readonly findAssignee?: (
+      context: Pick<TaskReadContext, 'actorUserId' | 'workspaceId'>,
+      userId: string,
+    ) => string | undefined,
+  ) {}
+
+  private resolveAssignee(
+    context: CreateTaskCommand['context'],
+    task: StoredTaskRecord,
+    previousAssigneeUserId?: string | null,
+  ) {
+    if (!task.assigneeUserId || !this.findAssignee) return
+    const name = this.findAssignee(context, task.assigneeUserId)
+    if (name === undefined) {
+      if (task.assigneeUserId === previousAssigneeUserId) {
+        task.assigneeUserId = null
+        return
+      }
+      throw new HttpError(
+        400,
+        'task_assignee_not_found',
+        'The selected assignee is not a participant of this workspace.',
+      )
+    }
+    task.assigneeDisplayName = name
+  }
+
+  private withCurrentAssignee(
+    context: TaskReadContext,
+    task: StoredTaskRecord,
+  ) {
+    if (!task.assigneeUserId || !this.findAssignee) return task
+    const name = this.findAssignee(context, task.assigneeUserId)
+    return { ...task, assigneeDisplayName: name ?? null }
+  }
+
   private readonly updateReceipts = new Map<string, string>()
   private readonly stageCompletions = new Map<
     string,
@@ -88,13 +126,19 @@ export class MemoryTaskRepository implements TaskRepository {
     const sortedTasks = sortStoredTasks(tasks)
 
     if (filters?.limit === undefined && filters?.offset === undefined) {
-      return Promise.resolve(sortedTasks)
+      return Promise.resolve(
+        sortedTasks.map((task) => this.withCurrentAssignee(context, task)),
+      )
     }
 
     const offset = filters.offset ?? 0
     const limit = filters.limit ?? 100
 
-    return Promise.resolve(sortedTasks.slice(offset, offset + limit))
+    return Promise.resolve(
+      sortedTasks
+        .slice(offset, offset + limit)
+        .map((task) => this.withCurrentAssignee(context, task)),
+    )
   }
 
   listPageByWorkspace(
@@ -114,7 +158,7 @@ export class MemoryTaskRepository implements TaskRepository {
 
     return Promise.resolve({
       hasMore: nextOffset < sortedTasks.length,
-      items,
+      items: items.map((task) => this.withCurrentAssignee(context, task)),
       limit,
       nextOffset: nextOffset < sortedTasks.length ? nextOffset : null,
       offset,
@@ -141,7 +185,7 @@ export class MemoryTaskRepository implements TaskRepository {
 
     return Promise.resolve({
       hasMore: afterCursor.length > items.length,
-      items,
+      items: items.map((task) => this.withCurrentAssignee(context, task)),
       totalCount,
     })
   }
@@ -163,7 +207,7 @@ export class MemoryTaskRepository implements TaskRepository {
       return Promise.resolve(null)
     }
 
-    return Promise.resolve(task)
+    return Promise.resolve(this.withCurrentAssignee(context, task))
   }
 
   getDeletedTaskKind(
@@ -216,7 +260,9 @@ export class MemoryTaskRepository implements TaskRepository {
       existingTask.workspaceId === command.context.workspaceId &&
       existingTask.deletedAt === null
     ) {
-      return Promise.resolve(existingTask)
+      return Promise.resolve(
+        this.withCurrentAssignee(command.context, existingTask),
+      )
     }
 
     if (existingTask) throw new TaskIdConflictError()
@@ -228,6 +274,7 @@ export class MemoryTaskRepository implements TaskRepository {
       workspaceId: command.context.workspaceId,
     })
 
+    this.resolveAssignee(command.context, task)
     this.tasks.set(task.id, task)
     this.appendTaskEvent(command, {
       eventType: 'task.created',
@@ -249,10 +296,7 @@ export class MemoryTaskRepository implements TaskRepository {
   completeRecurring(
     command: CompleteRecurringTaskCommand,
   ): Promise<StoredTaskRecord> {
-    const task = this.getTaskOrThrow(
-      command.taskId,
-      command.context.workspaceId,
-    )
+    const task = this.getTaskOrThrow(command.taskId, command.context)
     this.assertVersion(task, command.expectedVersion)
     if (task.status === 'done') return Promise.resolve(task)
     const completedTask = applyTaskStatus(
@@ -338,10 +382,7 @@ export class MemoryTaskRepository implements TaskRepository {
   createNextStage(
     command: CreateTaskNextStageCommand,
   ): Promise<TaskNextStageResult> {
-    const task = this.getTaskOrThrow(
-      command.taskId,
-      command.context.workspaceId,
-    )
+    const task = this.getTaskOrThrow(command.taskId, command.context)
     this.assertVersion(task, command.input.expectedVersion)
 
     const now = new Date().toISOString()
@@ -467,10 +508,7 @@ export class MemoryTaskRepository implements TaskRepository {
   }
 
   closeChain(command: CloseTaskChainCommand): Promise<StoredTaskRecord> {
-    const task = this.getTaskOrThrow(
-      command.taskId,
-      command.context.workspaceId,
-    )
+    const task = this.getTaskOrThrow(command.taskId, command.context)
 
     this.assertVersion(task, command.expectedVersion)
 
@@ -480,10 +518,7 @@ export class MemoryTaskRepository implements TaskRepository {
   copyToPersonal(
     command: CopyTaskToPersonalCommand,
   ): Promise<StoredTaskRecord> {
-    const sourceTask = this.getTaskOrThrow(
-      command.task.id,
-      command.context.workspaceId,
-    )
+    const sourceTask = this.getTaskOrThrow(command.task.id, command.context)
     this.assertVersion(sourceTask, command.expectedVersion)
 
     const task = this.createPersonalTaskFromSource(command, {
@@ -508,10 +543,7 @@ export class MemoryTaskRepository implements TaskRepository {
   moveToPersonal(
     command: MoveTaskToPersonalCommand,
   ): Promise<StoredTaskRecord> {
-    const sourceTask = this.getTaskOrThrow(
-      command.task.id,
-      command.context.workspaceId,
-    )
+    const sourceTask = this.getTaskOrThrow(command.task.id, command.context)
     this.assertVersion(sourceTask, command.expectedVersion)
 
     const task = this.createPersonalTaskFromSource(command, {
@@ -546,13 +578,10 @@ export class MemoryTaskRepository implements TaskRepository {
   undoCreateNextStage(
     command: UndoTaskNextStageCommand,
   ): Promise<UndoTaskNextStageResult> {
-    const task = this.getTaskOrThrow(
-      command.taskId,
-      command.context.workspaceId,
-    )
+    const task = this.getTaskOrThrow(command.taskId, command.context)
     const createdTask = this.getTaskOrThrow(
       command.input.createdTaskId,
-      command.context.workspaceId,
+      command.context,
     )
     this.assertVersion(task, command.input.previousTaskExpectedVersion)
     this.assertVersion(createdTask, command.input.createdTaskExpectedVersion)
@@ -641,10 +670,7 @@ export class MemoryTaskRepository implements TaskRepository {
   }
 
   detachFromChain(command: DetachTaskChainCommand): Promise<StoredTaskRecord> {
-    const task = this.getTaskOrThrow(
-      command.taskId,
-      command.context.workspaceId,
-    )
+    const task = this.getTaskOrThrow(command.taskId, command.context)
     this.assertVersion(task, command.expectedVersion)
 
     const now = new Date().toISOString()
@@ -673,10 +699,7 @@ export class MemoryTaskRepository implements TaskRepository {
   }
 
   updateChecklist(command: UpdateChecklistCommand): Promise<StoredTaskRecord> {
-    const current = this.getTaskOrThrow(
-      command.task.id,
-      command.context.workspaceId,
-    )
+    const current = this.getTaskOrThrow(command.task.id, command.context)
     this.assertVersion(current, command.task.version)
     const nextTask = {
       ...current,
@@ -695,10 +718,7 @@ export class MemoryTaskRepository implements TaskRepository {
   }
 
   update(command: UpdateTaskCommand): Promise<StoredTaskRecord> {
-    const task = this.getTaskOrThrow(
-      command.taskId,
-      command.context.workspaceId,
-    )
+    const task = this.getTaskOrThrow(command.taskId, command.context)
     this.assertVersion(task, command.expectedVersion)
 
     const nextTask = applyTaskUpdate(
@@ -707,6 +727,7 @@ export class MemoryTaskRepository implements TaskRepository {
       undefined,
       command.context.clientTimeZone,
     )
+    this.resolveAssignee(command.context, nextTask, task.assigneeUserId)
     this.saveUpdateReceipt(command.taskId, command.updateReceipt)
     this.tasks.set(nextTask.id, nextTask)
     this.appendTaskEvent(command, {
@@ -722,10 +743,7 @@ export class MemoryTaskRepository implements TaskRepository {
   }
 
   updateStatus(command: UpdateTaskStatusCommand): Promise<StoredTaskRecord> {
-    const task = this.getTaskOrThrow(
-      command.taskId,
-      command.context.workspaceId,
-    )
+    const task = this.getTaskOrThrow(command.taskId, command.context)
     this.assertVersion(task, command.expectedVersion)
 
     const nextTask = applyTaskStatus(
@@ -753,10 +771,7 @@ export class MemoryTaskRepository implements TaskRepository {
   updateSchedule(
     command: UpdateTaskScheduleCommand,
   ): Promise<StoredTaskRecord> {
-    const task = this.getTaskOrThrow(
-      command.taskId,
-      command.context.workspaceId,
-    )
+    const task = this.getTaskOrThrow(command.taskId, command.context)
     this.assertVersion(task, command.expectedVersion)
 
     const nextTask = applyTaskSchedule(
@@ -782,10 +797,7 @@ export class MemoryTaskRepository implements TaskRepository {
   }
 
   remove(command: DeleteTaskCommand): Promise<void> {
-    const task = this.getTaskOrThrow(
-      command.taskId,
-      command.context.workspaceId,
-    )
+    const task = this.getTaskOrThrow(command.taskId, command.context)
     this.assertVersion(task, command.expectedVersion)
 
     const deletedTask = markTaskDeleted(task)
@@ -832,15 +844,19 @@ export class MemoryTaskRepository implements TaskRepository {
 
   private getTaskOrThrow(
     taskId: string,
-    workspaceId: string,
+    context: TaskReadContext,
   ): StoredTaskRecord {
     const task = this.tasks.get(taskId)
 
-    if (!task || task.workspaceId !== workspaceId || task.deletedAt !== null) {
+    if (
+      !task ||
+      task.workspaceId !== context.workspaceId ||
+      task.deletedAt !== null
+    ) {
       throw new TaskNotFoundError(taskId)
     }
 
-    return task
+    return this.withCurrentAssignee(context, task)
   }
 
   private assertVersion(

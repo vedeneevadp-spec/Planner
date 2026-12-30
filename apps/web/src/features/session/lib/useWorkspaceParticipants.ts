@@ -2,7 +2,12 @@ import type {
   AssignableWorkspaceGroupRole,
   WorkspaceInvitationCreateInput,
 } from '@planner/contracts'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  type QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 
 import { plannerApiConfig } from '@/shared/config/planner-api'
 
@@ -10,10 +15,10 @@ import { assertCanUseProtectedSessionApi } from './session-auth-lifecycle'
 import { usePlannerSession } from './usePlannerSession'
 import { useSessionAuth } from './useSessionAuth'
 import { useSessionFeatureReadiness } from './useSessionFeatureReadiness'
-import type { WorkspaceParticipantsApiError } from './workspace-participants-api'
 import {
   createWorkspaceParticipantsApiClient,
   type WorkspaceParticipantsApiClientConfig,
+  WorkspaceParticipantsApiError,
 } from './workspace-participants-api'
 import { setSelectedWorkspaceIdForActors } from './workspace-selection'
 
@@ -25,6 +30,38 @@ function workspaceInvitationsQueryKey(workspaceId: string) {
   return ['workspace-invitations', workspaceId] as const
 }
 
+function workspaceErrorHandler(
+  client: QueryClient,
+  workspaceId: string,
+  source: 'users' | 'invitations' | 'mutation' = 'mutation',
+) {
+  return (error: unknown): never => {
+    if (
+      !(error instanceof WorkspaceParticipantsApiError) ||
+      error.status !== 403
+    ) {
+      throw error
+    }
+
+    // После отказа React Query сохраняет последний успешный ответ.
+    const usersKey = workspaceUsersQueryKey(workspaceId)
+    const invitationsKey = workspaceInvitationsQueryKey(workspaceId)
+    if (source !== 'invitations') {
+      void client.cancelQueries({ queryKey: invitationsKey })
+    }
+    client.setQueryData(usersKey, { users: [] })
+    client.setQueryData(invitationsKey, { invitations: [] })
+    if (source !== 'users') {
+      void client.invalidateQueries({ queryKey: usersKey })
+    }
+    void client.invalidateQueries(
+      { queryKey: ['planner', 'session'] },
+      { cancelRefetch: false },
+    )
+    throw error
+  }
+}
+
 function receivedWorkspaceInvitationsQueryKey(actorUserId: string | undefined) {
   return [
     'workspace-invitations',
@@ -33,7 +70,10 @@ function receivedWorkspaceInvitationsQueryKey(actorUserId: string | undefined) {
   ] as const
 }
 
-export function useWorkspaceUsers(options: { enabled?: boolean } = {}) {
+export function useWorkspaceUsers(
+  options: { enabled?: boolean; staleTime?: number } = {},
+) {
+  const client = useQueryClient()
   const { apiConfig, isApiEnabled, workspaceId } = useSessionFeatureReadiness({
     enabled: options.enabled,
   })
@@ -45,16 +85,17 @@ export function useWorkspaceUsers(options: { enabled?: boolean } = {}) {
         throw new Error('Workspace users API is not ready.')
       }
 
-      return createWorkspaceParticipantsApiClient(apiConfig).listWorkspaceUsers(
-        signal,
-      )
+      return createWorkspaceParticipantsApiClient(apiConfig)
+        .listWorkspaceUsers(signal)
+        .catch(workspaceErrorHandler(client, workspaceId, 'users'))
     },
     queryKey: workspaceUsersQueryKey(workspaceId),
-    staleTime: 30_000,
+    staleTime: options.staleTime ?? 30_000,
   })
 }
 
 export function useWorkspaceInvitations(options: { enabled?: boolean } = {}) {
+  const client = useQueryClient()
   const { apiConfig, isApiEnabled, workspaceId } = useSessionFeatureReadiness({
     enabled: options.enabled,
   })
@@ -66,17 +107,17 @@ export function useWorkspaceInvitations(options: { enabled?: boolean } = {}) {
         throw new Error('Workspace invitations API is not ready.')
       }
 
-      return createWorkspaceParticipantsApiClient(
-        apiConfig,
-      ).listWorkspaceInvitations(signal)
+      return createWorkspaceParticipantsApiClient(apiConfig)
+        .listWorkspaceInvitations(signal)
+        .catch(workspaceErrorHandler(client, workspaceId, 'invitations'))
     },
     queryKey: workspaceInvitationsQueryKey(workspaceId),
-    staleTime: 30_000,
+    staleTime: 0,
   })
 }
 
 export function useReceivedWorkspaceInvitations(
-  options: { enabled?: boolean } = {},
+  options: { enabled?: boolean; poll?: boolean } = {},
 ) {
   const { apiConfig, isApiEnabled } = useSessionFeatureReadiness({
     enabled: options.enabled,
@@ -94,7 +135,8 @@ export function useReceivedWorkspaceInvitations(
       ).listReceivedWorkspaceInvitations(signal)
     },
     queryKey: receivedWorkspaceInvitationsQueryKey(apiConfig?.actorUserId),
-    staleTime: 30_000,
+    refetchInterval: options.poll ? 60_000 : false,
+    staleTime: 0,
   })
 }
 
@@ -118,7 +160,9 @@ export function useCreateWorkspaceInvitation() {
           actorUserId: session.actorUserId,
           workspaceId: session.workspaceId,
         }),
-      ).createWorkspaceInvitation(input)
+      )
+        .createWorkspaceInvitation(input)
+        .catch(workspaceErrorHandler(queryClient, session.workspaceId))
     },
     onSuccess: async () => {
       if (!session) {
@@ -162,7 +206,9 @@ export function useUpdateWorkspaceUserGroupRole() {
           actorUserId: session.actorUserId,
           workspaceId: session.workspaceId,
         }),
-      ).updateWorkspaceUserGroupRole(input.membershipId, input.groupRole)
+      )
+        .updateWorkspaceUserGroupRole(input.membershipId, input.groupRole)
+        .catch(workspaceErrorHandler(queryClient, session.workspaceId))
     },
     onSuccess: async () => {
       if (!session) {
@@ -201,7 +247,9 @@ export function useRemoveWorkspaceUser() {
           actorUserId: session.actorUserId,
           workspaceId: session.workspaceId,
         }),
-      ).removeWorkspaceUser(membershipId)
+      )
+        .removeWorkspaceUser(membershipId)
+        .catch(workspaceErrorHandler(queryClient, session.workspaceId))
     },
     onSuccess: async () => {
       if (!session) {
@@ -240,7 +288,9 @@ export function useRevokeWorkspaceInvitation() {
           actorUserId: session.actorUserId,
           workspaceId: session.workspaceId,
         }),
-      ).revokeWorkspaceInvitation(invitationId)
+      )
+        .revokeWorkspaceInvitation(invitationId)
+        .catch(workspaceErrorHandler(queryClient, session.workspaceId))
     },
     onSuccess: async () => {
       if (!session) {
@@ -273,13 +323,34 @@ export function useAcceptWorkspaceInvitation() {
 
       assertCanUseProtectedSessionApi(auth)
 
-      await createWorkspaceParticipantsApiClient(
+      const client = createWorkspaceParticipantsApiClient(
         createWorkspaceParticipantsApiClientConfig({
           accessToken: auth.accessToken,
           actorUserId: session.actorUserId,
           workspaceId: session.workspaceId,
         }),
-      ).acceptWorkspaceInvitation(input.invitationId)
+      )
+      try {
+        await client.acceptWorkspaceInvitation(input.invitationId)
+      } catch (error) {
+        if (
+          error instanceof WorkspaceParticipantsApiError &&
+          error.status < 500
+        ) {
+          throw error
+        }
+        // Запись могла пройти до обрыва связи. Проверяем членство без повторного POST.
+        const fresh = await sessionQuery.refetch()
+        if (
+          !fresh.isSuccess ||
+          fresh.data.actorUserId !== session.actorUserId ||
+          !fresh.data.workspaces.some(
+            (workspace) => workspace.id === input.workspaceId,
+          )
+        ) {
+          throw error
+        }
+      }
 
       return input
     },
@@ -342,6 +413,10 @@ export function getWorkspaceParticipantsErrorMessage(error: unknown): string {
     error && typeof error === 'object'
       ? (error as Partial<WorkspaceParticipantsApiError>)
       : null
+
+  if (apiError?.code === 'workspace_access_denied') {
+    return 'Доступ к этому пространству закрыт.'
+  }
 
   if (apiError?.code === 'shared_workspace_required') {
     return 'Участниками можно управлять только в общем workspace.'

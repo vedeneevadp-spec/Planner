@@ -41,6 +41,7 @@ import {
 import {
   isUnauthorizedPlannerApiError,
   type PlannerApiClient,
+  PlannerApiError,
 } from '../lib/planner-api'
 import {
   getErrorMessage,
@@ -256,6 +257,20 @@ export function usePlannerOfflineSync({
     try {
       await taskEventCursorSyncRef.current
     } catch (error) {
+      if (scopeRef.current !== scope) return
+      if (
+        error instanceof PlannerApiError &&
+        error.code === 'workspace_access_denied' &&
+        error.status === 403
+      ) {
+        // Участника исключили из группы. Обновляем доступные пространства.
+        await queryClient.invalidateQueries(
+          { queryKey: ['planner', 'session'] },
+          { cancelRefetch: false },
+        )
+        return
+      }
+
       if (isUnauthorizedPlannerApiError(error)) {
         const recoveryResult = await recoverSession()
 
@@ -279,6 +294,7 @@ export function usePlannerOfflineSync({
     queryClient,
     recoverSession,
     readiness.canWriteProtectedData,
+    scope,
     setMutationErrorMessage,
     taskQueryKey,
     workspaceId,

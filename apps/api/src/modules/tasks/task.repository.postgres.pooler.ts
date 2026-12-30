@@ -35,6 +35,32 @@ import {
   type TaskTimeFields,
 } from './task.shared.js'
 
+function taskDisplayNames(task: 'selected_task' | 'updated_task') {
+  const workspaceId = sql.ref(`${task}.workspace_id`)
+  const assignee = sql.ref(`${task}.assignee_user_id`)
+  const author = sql.ref(`${task}.created_by`)
+  return sql`
+    case
+      when ${assignee} is null then null
+      when (select app.current_user_id()) is null then (
+        select actor.display_name
+        from app.workspace_members as membership
+        join app.users as actor on actor.id = membership.user_id
+        where membership.workspace_id = ${workspaceId}
+          and membership.user_id = ${assignee}
+          and membership.deleted_at is null and actor.deleted_at is null
+      )
+      else (select display_name from app.list_shared_workspace_participants(${workspaceId})
+            where user_id = ${assignee})
+    end as assignee_display_name,
+    coalesce(
+      author_user.display_name,
+      (select display_name from app.list_shared_workspace_participants(${workspaceId})
+       where user_id = ${author})
+    ) as author_display_name
+  `
+}
+
 export class PostgresTaskPoolerWriteFallback {
   constructor(private readonly db: Kysely<DatabaseSchema>) {}
 
@@ -182,16 +208,12 @@ export class PostgresTaskPoolerWriteFallback {
           task_with_time_block as (
             select
               selected_task.*,
-              assignee_user.display_name as assignee_display_name,
-              author_user.display_name as author_display_name,
+              ${taskDisplayNames('selected_task')},
               project.title as project_title,
               coalesce(inserted_time_block.starts_at, time_block.starts_at) as time_block_starts_at,
               coalesce(inserted_time_block.ends_at, time_block.ends_at) as time_block_ends_at,
               coalesce(inserted_time_block.timezone, time_block.timezone) as time_block_timezone
             from selected_task
-            left join app.users as assignee_user
-              on assignee_user.id = selected_task.assignee_user_id
-              and assignee_user.deleted_at is null
             left join app.users as author_user
               on author_user.id = selected_task.created_by
               and author_user.deleted_at is null
@@ -481,16 +503,12 @@ export class PostgresTaskPoolerWriteFallback {
           task_with_time_block as (
             select
               updated_task.*,
-              assignee_user.display_name as assignee_display_name,
-              author_user.display_name as author_display_name,
+              ${taskDisplayNames('updated_task')},
               project.title as project_title,
               inserted_time_block.starts_at as time_block_starts_at,
               inserted_time_block.ends_at as time_block_ends_at,
               inserted_time_block.timezone as time_block_timezone
             from updated_task
-            left join app.users as assignee_user
-              on assignee_user.id = updated_task.assignee_user_id
-              and assignee_user.deleted_at is null
             left join app.users as author_user
               on author_user.id = updated_task.created_by
               and author_user.deleted_at is null
@@ -623,16 +641,12 @@ export class PostgresTaskPoolerWriteFallback {
           task_with_time_block as (
             select
               updated_task.*,
-              assignee_user.display_name as assignee_display_name,
-              author_user.display_name as author_display_name,
+              ${taskDisplayNames('updated_task')},
               project.title as project_title,
               time_block.starts_at as time_block_starts_at,
               time_block.ends_at as time_block_ends_at,
               time_block.timezone as time_block_timezone
             from updated_task
-            left join app.users as assignee_user
-              on assignee_user.id = updated_task.assignee_user_id
-              and assignee_user.deleted_at is null
             left join app.users as author_user
               on author_user.id = updated_task.created_by
               and author_user.deleted_at is null
@@ -852,16 +866,12 @@ export class PostgresTaskPoolerWriteFallback {
           task_with_time_block as (
             select
               updated_task.*,
-              assignee_user.display_name as assignee_display_name,
-              author_user.display_name as author_display_name,
+              ${taskDisplayNames('updated_task')},
               project.title as project_title,
               inserted_time_block.starts_at as time_block_starts_at,
               inserted_time_block.ends_at as time_block_ends_at,
               inserted_time_block.timezone as time_block_timezone
             from updated_task
-            left join app.users as assignee_user
-              on assignee_user.id = updated_task.assignee_user_id
-              and assignee_user.deleted_at is null
             left join app.users as author_user
               on author_user.id = updated_task.created_by
               and author_user.deleted_at is null

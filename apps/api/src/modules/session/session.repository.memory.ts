@@ -400,7 +400,36 @@ export class MemorySessionRepository
     return Promise.resolve()
   }
 
+  private findSharedMember(workspaceId: string, userId: string) {
+    if (this.getWorkspaceById(workspaceId)?.kind !== 'shared') return
+    return this.memberships.find(
+      (membership) =>
+        membership.workspaceId === workspaceId &&
+        membership.userId === userId &&
+        membership.deletedAt === null,
+    )
+  }
+
+  getWorkspaceAssigneeName(
+    workspaceId: string,
+    userId: string,
+    actorUserId?: string,
+  ) {
+    // При чтении без JWT в контексте есть только ID пространства.
+    if (actorUserId && !this.findSharedMember(workspaceId, actorUserId)) return
+    if (!this.findSharedMember(workspaceId, userId)) return
+    return this.getUserById(userId)?.displayName
+  }
+
   listWorkspaceUsers(session: SessionSnapshot): Promise<WorkspaceUserRecord[]> {
+    const viewer = this.findSharedMember(
+      session.workspaceId,
+      session.actorUserId,
+    )
+    if (!viewer) return Promise.resolve([])
+
+    const canManage =
+      viewer.role === 'owner' || viewer.groupRole === 'group_admin'
     const users = this.memberships
       .filter(
         (membership) =>
@@ -408,22 +437,10 @@ export class MemorySessionRepository
           membership.deletedAt === null,
       )
       .map((membership) => {
-        const user = this.getUserById(membership.userId)
-
-        if (!user) {
-          throw new Error(`Missing memory user "${membership.userId}".`)
-        }
-
-        return {
-          displayName: user.displayName,
-          email: user.email,
-          groupRole: membership.groupRole,
-          id: user.id,
-          isOwner: membership.role === 'owner',
-          joinedAt: membership.joinedAt,
-          membershipId: membership.id,
-          updatedAt: membership.updatedAt,
-        } satisfies WorkspaceUserRecord
+        const user = this.requireWorkspaceUserRecord(membership)
+        return canManage || user.id === viewer.userId
+          ? user
+          : { ...user, email: '' }
       })
       .sort(compareWorkspaceUsers)
 
@@ -737,25 +754,49 @@ export class MemorySessionRepository
 
   listAdminUsers(session: SessionSnapshot) {
     return Promise.resolve(
-      this.users.map((user) => ({
-        ...mapAdminUserRecord(user),
-        inactivity:
-          session.appRole === 'owner' ? this.inactivityState(user) : null,
-      })),
+      this.users.map((user) => this.adminUserRecord(user, session)),
     )
   }
 
-  private inactivityState(user: MemoryUser): Inactivity | null {
+  private adminUserRecord(user: MemoryUser, session: SessionSnapshot) {
+    const since =
+      session.appRole === 'owner' ? this.inactivityStart(user) : null
+    const inactivity = this.inactivityState(user, since)
+    return {
+      ...mapAdminUserRecord(user),
+      inactivity,
+      firstNoticePreview:
+        !inactivity &&
+        since !== null &&
+        this.today() > addDateMonthsClamped(since, 2),
+    }
+  }
+
+  private inactivityStart(user: MemoryUser): string | null {
     if (
       user.appRole === 'owner' ||
       this.workspaces.some(
-        (w) => w.ownerUserId === user.id && w.kind === 'shared',
+        (workspace) =>
+          workspace.ownerUserId === user.id &&
+          workspace.kind === 'shared' &&
+          this.memberships.some(
+            (member) =>
+              member.workspaceId === workspace.id &&
+              member.userId !== user.id &&
+              member.deletedAt === null,
+          ),
       )
     )
       return null
-    const since = user.lastSeenAt
+    return user.lastSeenAt
       ? getDateKeyInTimeZone(user.lastSeenAt, 'Europe/Moscow')
-      : this.createdOn.get(user.id)
+      : (this.createdOn.get(user.id) ?? null)
+  }
+
+  private inactivityState(
+    user: MemoryUser,
+    since = this.inactivityStart(user),
+  ): Inactivity | null {
     if (!since || this.today() <= addDateMonthsClamped(since, 3)) return null
     const state = user.inactivity
     if (!state)
@@ -906,10 +947,7 @@ export class MemorySessionRepository
     currentUser.appRole = role
     currentUser.updatedAt = new Date().toISOString()
 
-    return Promise.resolve({
-      ...mapAdminUserRecord(currentUser),
-      inactivity: this.inactivityState(currentUser),
-    })
+    return Promise.resolve(this.adminUserRecord(currentUser, session))
   }
 
   updateWorkspaceSettings(
@@ -1050,7 +1088,11 @@ export class MemorySessionRepository
       : memberships[0]
 
     if (!selectedMembership) {
-      if (requestedWorkspaceId) {
+      // Тестовая сессия владельца не должна заменять членство в группе.
+      if (
+        requestedWorkspaceId &&
+        this.getWorkspaceById(requestedWorkspaceId)?.kind !== 'shared'
+      ) {
         return this.buildFallbackSnapshot(
           actor,
           requestedWorkspaceId,

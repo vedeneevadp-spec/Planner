@@ -5,7 +5,11 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import * as plannerOfflineStore from '../lib/offline-planner-store'
-import type { PlannerApiClient } from '../lib/planner-api'
+import {
+  createPlannerApiClient,
+  type PlannerApiClient,
+  PlannerApiError,
+} from '../lib/planner-api'
 import { usePlannerOfflineSync } from './planner-offline'
 
 const plannerOfflineStoreMocks = vi.hoisted(() => ({
@@ -73,6 +77,33 @@ describe('usePlannerOfflineSync cache hydration', () => {
       ),
     )
     unmount()
+    queryClient.clear()
+  })
+
+  it('обновляет сессию при исключении из группы без ошибки синхронизации в личном пространстве', async () => {
+    const queryClient = new QueryClient()
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+    const params = createSyncParams(queryClient)
+    const plannerApi = createPlannerApiClient({
+      actorUserId: 'user-1',
+      apiBaseUrl: 'https://api.example.test',
+      workspaceId: 'workspace-1',
+    })
+    vi.spyOn(plannerApi, 'listTaskEvents').mockRejectedValue(
+      new PlannerApiError('Access denied', {
+        code: 'workspace_access_denied',
+        status: 403,
+      }),
+    )
+    renderHook(() => usePlannerOfflineSync({ ...params, plannerApi }))
+
+    await waitFor(() => {
+      expect(invalidate).toHaveBeenCalledWith(
+        { queryKey: ['planner', 'session'] },
+        { cancelRefetch: false },
+      )
+    })
+    expect(params.setMutationErrorMessage).not.toHaveBeenCalled()
     queryClient.clear()
   })
 

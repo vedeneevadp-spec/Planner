@@ -8,6 +8,8 @@ import {
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import * as taskUi from '@/entities/task/ui'
+
 import { SpherePage } from './SpherePage'
 
 const removeSphere = vi.fn<(sphereId: string) => Promise<boolean>>()
@@ -76,11 +78,7 @@ vi.mock('@/features/session', () => ({
     },
   }),
   usePlannerTimeZone: () => 'Europe/Astrakhan',
-  useWorkspaceUsers: () => ({
-    data: {
-      users: [],
-    },
-  }),
+  useWorkspaceUsers: () => ({ data: undefined }),
 }))
 
 describe('SpherePage', () => {
@@ -105,6 +103,18 @@ describe('SpherePage', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+  })
+
+  it('keeps the task section user list stable while editing a personal sphere', () => {
+    const section = vi.spyOn(taskUi, 'TaskSection')
+    renderSpherePage()
+    expect(section).toHaveBeenCalled()
+    const users = section.mock.lastCall?.[0].workspaceUsers
+
+    for (const name of ['Редактировать', 'Закрыть']) {
+      fireEvent.click(screen.getByRole('button', { name }))
+      expect(section.mock.lastCall?.[0].workspaceUsers).toBe(users)
+    }
   })
 
   it('deletes a sphere and returns to the sphere list', async () => {

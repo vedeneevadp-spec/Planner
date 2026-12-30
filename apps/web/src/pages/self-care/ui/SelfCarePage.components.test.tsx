@@ -10,8 +10,10 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { SelfCareRitualsTab, SelfCareTodayTab } from './SelfCarePage.components'
+import * as helpers from './SelfCarePage.helpers'
 import { SelfCareHistoryTab } from './SelfCarePage.history-tab'
 import { SelfCarePlanTab } from './SelfCarePage.plan-tab'
+import { buildItemEntry } from './SelfCarePage.schedule'
 
 vi.mock('@/features/session', () => ({
   usePlannerTimeZone: () => 'Asia/Novosibirsk',
@@ -20,6 +22,7 @@ vi.mock('@/features/session', () => ({
 describe('Self-care tab states', () => {
   afterEach(() => {
     cleanup()
+    vi.restoreAllMocks()
   })
 
   it.each([true, false])(
@@ -245,6 +248,50 @@ describe('Self-care tab states', () => {
     expect(action).toBeDisabled()
     expect(action).toHaveAttribute('aria-busy', 'true')
     expect(screen.getAllByRole('button')).toHaveLength(1)
+  })
+
+  it('skips unchanged Today cards but uses the latest actions and busy state', () => {
+    const format = vi.spyOn(helpers, 'getTodayScheduleLabel')
+    const list = createRecurringList(true)
+    const todayItems = list.items.map((item) => buildItemEntry(item, list))
+    const props = {
+      canAddCare: true,
+      dashboard: { ...createEmptyDashboard(), todayItems },
+      hiddenScheduledItemIds: new Set<string>(),
+      history: undefined,
+      isBusy: false,
+      isAddingCare: false,
+      list,
+      plan: undefined,
+      ritualStepDrafts: {},
+      todayKey: '2026-08-06',
+      uploadedIcons: [],
+      onAddCare: vi.fn(),
+      onArchiveItem: vi.fn(),
+      onCardAction: vi.fn(),
+      onEditItem: vi.fn(),
+      onTogglePauseItem: vi.fn(),
+      onRestartCourse: vi.fn(),
+      onScheduleItem: vi.fn(),
+      onShowHistory: vi.fn(),
+      onShowPlan: vi.fn(),
+      onSkipOccurrence: vi.fn(),
+      onToggleRitualStep: vi.fn(),
+    }
+    const { rerender } = render(<SelfCareTodayTab {...props} />)
+    expect(format).toHaveBeenCalledOnce()
+    const edit = vi.fn()
+    rerender(<SelfCareTodayTab {...props} onEditItem={edit} />)
+    expect(format).toHaveBeenCalledOnce()
+    const button = screen.getByRole('button', {
+      name: 'Настроить заботу «Йога»',
+    })
+    fireEvent.click(button)
+    expect(edit).toHaveBeenCalledWith(todayItems[0])
+    expect(props.onEditItem).not.toHaveBeenCalled()
+
+    rerender(<SelfCareTodayTab {...props} isBusy />)
+    expect(button).toBeDisabled()
   })
 
   it('does not replace an already loaded Today dashboard with a second text loader', () => {

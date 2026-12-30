@@ -221,6 +221,7 @@ const accountInactivitySchema = z.object({
 })
 
 export const adminUserRecordSchema = z.object({
+  firstNoticePreview: z.boolean().optional(),
   inactivity: accountInactivitySchema.nullable().optional(),
   displayName: z.string(),
   email: z.string(),

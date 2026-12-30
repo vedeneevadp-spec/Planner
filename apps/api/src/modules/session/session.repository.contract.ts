@@ -14,7 +14,7 @@ export interface SessionRepositoryContractHarness {
     workspaceId?: string | undefined
   }) => Promise<SessionSnapshot>
   immutableOwnerUserId: string
-  makeMemberInactive: () => Promise<void>
+  makeMemberInactive: (days?: number) => Promise<void>
   memberSession: SessionSnapshot
   ownerSession: SessionSnapshot
   repository: SessionRepository
@@ -148,6 +148,11 @@ export function defineSessionRepositoryContractSuite(input: {
         assert.ok(inviteeUser)
         assert.ok(ownerUser)
         assert.equal(inviteeUser.groupRole, 'senior_member')
+        assert.equal(inviteeUser.email, inviteeEmail)
+        assert.deepEqual(
+          await harness.repository.listWorkspaceUsers(inviteeSharedSession),
+          [{ ...ownerUser, email: '' }, inviteeUser],
+        )
 
         await assert.rejects(
           async () => {
@@ -231,9 +236,33 @@ export function defineSessionRepositoryContractSuite(input: {
           inviteeUser.membershipId,
         )
 
+        await assert.rejects(
+          async () =>
+            harness.repository.resolve(
+              createAuthenticatedSessionContext({
+                email: inviteeEmail,
+                userId: inviteeUserId,
+                workspaceId: sharedWorkspace.id,
+              }),
+            ),
+          { code: 'workspace_access_denied', statusCode: 403 },
+        )
+        await assert.rejects(
+          async () =>
+            harness.resolveActorSession({
+              userId: inviteeUserId,
+              workspaceId: sharedWorkspace.id,
+            }),
+          { code: 'session_not_found', statusCode: 404 },
+        )
+
         const workspaceUsersAfterRemoval =
           await harness.repository.listWorkspaceUsers(ownerSharedSession)
 
+        assert.deepEqual(
+          await harness.repository.listWorkspaceUsers(inviteeSharedSession),
+          [],
+        )
         assert.equal(
           workspaceUsersAfterRemoval.some(
             (user) => user.id === inviteeSession.actorUserId,
@@ -324,6 +353,56 @@ export function defineSessionRepositoryContractSuite(input: {
           ),
           [],
         )
+      } finally {
+        await harness.cleanup()
+      }
+    })
+
+    void test('only another current member in an owned shared workspace blocks inactivity notices', async () => {
+      const harness = await input.createHarness()
+      try {
+        const {
+          repository,
+          memberSession: creator,
+          ownerSession: guest,
+        } = harness
+        const admin = await harness.resolveActorSession({
+          userId: harness.immutableOwnerUserId,
+        })
+        const account = async () =>
+          (await repository.listAdminUsers(admin)).find(
+            (user) => user.id === creator.actorUserId,
+          )
+        await repository.createSharedWorkspace(creator, { name: 'Дом' })
+        const group = await repository.createSharedWorkspace(creator, {
+          name: 'Семья',
+        })
+        const groupOwner = await harness.resolveActorSession({
+          userId: creator.actorUserId,
+          workspaceId: group.id,
+        })
+        const invitation = await repository.createWorkspaceInvitation(
+          groupOwner,
+          {
+            email: guest.actor.email,
+            groupRole: 'member',
+          },
+        )
+        await harness.makeMemberInactive(70)
+        assert.equal((await account())?.firstNoticePreview, true)
+        assert.equal((await account())?.inactivity, null)
+
+        await repository.acceptWorkspaceInvitation(guest, invitation.id)
+        assert.equal((await account())?.firstNoticePreview, false)
+        await harness.makeMemberInactive()
+        assert.equal((await account())?.inactivity, null)
+
+        const participant = await harness.resolveActorSession({
+          userId: guest.actorUserId,
+          workspaceId: group.id,
+        })
+        await repository.leaveSharedWorkspace(participant)
+        assert.equal((await account())?.inactivity?.stage, 'queued')
       } finally {
         await harness.cleanup()
       }

@@ -33,6 +33,7 @@ export interface SessionRow {
 }
 
 export interface AdminUserRow {
+  firstNoticePreview: boolean
   inactivity: AdminUserRecord['inactivity']
   appRole: AppRole
   displayName: string

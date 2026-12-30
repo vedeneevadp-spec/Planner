@@ -1,41 +1,19 @@
 import { emailVerificationStatusSchema } from '@planner/contracts'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useId, useState } from 'react'
 
-import { plannerApiConfig } from '@/shared/config/planner-api'
-import { createApiRequester } from '@/shared/lib/api-client'
-
 import { SessionApiError } from '../lib/session-api'
-import { usePlannerSession } from '../lib/usePlannerSession'
+import { useEmailVerification } from '../lib/useEmailVerification'
 import { useSessionAuth } from '../lib/useSessionAuth'
 import styles from './ProfileDialog.module.css'
 
 export function EmailVerificationPanel() {
   const auth = useSessionAuth()
-  const session = usePlannerSession().data
+  const { key, request, status } = useEmailVerification()
   const client = useQueryClient()
   const codeId = useId()
   const [code, setCode] = useState('')
   const [sent, setSent] = useState(false)
-  const key = ['email-verification', session?.actorUserId] as const
-  const { request } = createApiRequester(
-    {
-      apiBaseUrl: plannerApiConfig.apiBaseUrl,
-      accessToken: auth.accessToken ?? undefined,
-    },
-    (message, options) => new SessionApiError(message, options),
-  )
-  const status = useQuery({
-    enabled: Boolean(auth.accessToken && session),
-    queryKey: key,
-    queryFn: ({ signal }) =>
-      request({
-        path: '/api/v1/email-verification',
-        responseSchema: emailVerificationStatusSchema,
-        signal,
-      }),
-    staleTime: 30_000,
-  })
   const send = useMutation({
     mutationFn: () =>
       request<void>({

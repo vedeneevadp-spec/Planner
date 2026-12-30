@@ -572,8 +572,9 @@ test('creates a shared workspace and opens participant management', async ({
 }) => {
   const user = createE2eUser('e2e-shared')
   const workspaceName = `E2E workspace ${user.suffix}`
+  const displayName = 'Александра Константиновна Рождественская'
 
-  await registerUser({ ...user, page })
+  await registerUser({ ...user, displayName, page })
 
   await page.goto('/more')
   await openWorkspaceActions(page)
@@ -597,6 +598,16 @@ test('creates a shared workspace and opens participant management', async ({
       name: 'Пригласить участника',
     }),
   ).toBeVisible()
+
+  await page.setViewportSize({ width: 320, height: 800 })
+  const participant = participantsDialog
+    .getByRole('article')
+    .filter({ hasText: displayName })
+  const avatar = participant.locator('div[aria-hidden="true"]')
+  await expect(avatar).toBeVisible()
+  const box = await avatar.boundingBox()
+  expect(box).not.toBeNull()
+  expect(box?.width).toBe(box?.height)
 })
 
 test('creates, marks, and completes a shopping item', async ({ page }) => {

@@ -1,4 +1,12 @@
-import { type FormEvent, useEffect, useRef, useState } from 'react'
+import {
+  type FormEvent,
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
+import { flushSync } from 'react-dom'
 
 import type { Sphere } from '@/entities/sphere'
 import {
@@ -42,6 +50,8 @@ interface CalendarDayScheduleTaskProps extends Omit<
   CalendarDayScheduleDialogProps,
   'onClose' | 'tasks'
 > {
+  dateLabel: string
+  deferForm: boolean
   task: Task
 }
 
@@ -67,6 +77,8 @@ function formatTaskCount(value: number): string {
 
 function CalendarDayScheduleTask({
   canCheckItem,
+  dateLabel,
+  deferForm,
   isTaskPending,
   onRemove,
   onSetPlannedDate,
@@ -240,10 +252,7 @@ function CalendarDayScheduleTask({
       </div>
 
       <div className={styles.metaRow}>
-        <span className={styles.metaChip}>
-          План{' '}
-          {task.plannedDate ? formatShortDate(task.plannedDate) : 'без даты'}
-        </span>
+        <span className={styles.metaChip}>План {dateLabel}</span>
         <span className={styles.metaChip}>
           {task.plannedStartTime
             ? formatTimeRange(task.plannedStartTime, task.plannedEndTime)
@@ -262,41 +271,49 @@ function CalendarDayScheduleTask({
           editable={!isPending && Boolean(canCheckItem?.(task))}
         />
       ) : null}
-      <form className={styles.scheduleForm} onSubmit={handleSubmit}>
-        <TimePicker
-          className={styles.field}
-          label="Старт"
-          value={plannedStartTime}
-          disabled={isPending}
-          onChange={setPlannedStartTime}
-        />
-
-        <TimePicker
-          className={styles.field}
-          label="Финиш"
-          value={plannedEndTime}
-          disabled={isPending || !plannedStartTime}
-          onChange={setPlannedEndTime}
-        />
-
-        <button
-          className={styles.primaryButton}
-          type="submit"
-          disabled={isPending || isInvalidRange}
+      {deferForm && !hasScheduleDraft ? (
+        <div aria-hidden="true" data-schedule-placeholder />
+      ) : (
+        <form
+          className={styles.scheduleForm}
+          data-schedule-empty={!hasScheduleDraft || undefined}
+          onSubmit={handleSubmit}
         >
-          Сохранить
-        </button>
-        {hasScheduleDraft ? (
-          <button
-            className={styles.secondaryButton}
-            type="button"
+          <TimePicker
+            className={styles.field}
+            label="Старт"
+            value={plannedStartTime}
             disabled={isPending}
-            onClick={handleClearSchedule}
+            onChange={setPlannedStartTime}
+          />
+
+          <TimePicker
+            className={styles.field}
+            label="Финиш"
+            value={plannedEndTime}
+            disabled={isPending || !plannedStartTime}
+            onChange={setPlannedEndTime}
+          />
+
+          <button
+            className={styles.primaryButton}
+            type="submit"
+            disabled={isPending || isInvalidRange}
           >
-            Сбросить
+            Сохранить
           </button>
-        ) : null}
-      </form>
+          {hasScheduleDraft ? (
+            <button
+              className={styles.secondaryButton}
+              type="button"
+              disabled={isPending}
+              onClick={handleClearSchedule}
+            >
+              Сбросить
+            </button>
+          ) : null}
+        </form>
+      )}
 
       {isInvalidRange ? (
         <p className={styles.helper}>Финиш должен быть позже старта.</p>
@@ -321,6 +338,86 @@ function CalendarDayScheduleTask({
   )
 }
 
+const ScheduleTask = memo(CalendarDayScheduleTask)
+const IMMEDIATE_FORM_LIMIT = 32
+// В каждой форме два поля времени. Оставляем кадру запас на их отрисовку.
+const FORMS_PER_FRAME = 12
+// Оба края доступны сразу, в том числе при End и переходе по Shift+Tab.
+const EDGE_FORMS = 8
+
+function useScheduleForms(tasks: Task[]) {
+  const total = tasks.length
+  const list = useRef<HTMLDivElement>(null)
+  const [count, setCount] = useState(EDGE_FORMS)
+  const [revealed, setRevealed] = useState(() => new Set<number>())
+  const loading = total > IMMEDIATE_FORM_LIMIT && count + EDGE_FORMS < total
+
+  // Заголовки и заметки переносятся по-разному. Резервируем место только
+  // под одинаковые пустые формы, чтобы длина прокрутки сразу была точной.
+  useLayoutEffect(() => {
+    const node = list.current
+    if (!loading || !node) return
+    const measure = () => {
+      const form = node.querySelector('form[data-schedule-empty]')
+      if (!form) return
+      const height = form.getBoundingClientRect().height
+      const placeholders = node.querySelectorAll<HTMLElement>(
+        '[data-schedule-placeholder]',
+      )
+      for (const placeholder of placeholders) {
+        placeholder.style.height = `${height}px`
+      }
+    }
+    // End может опередить resize. Уточняем высоту до штатной прокрутки.
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'End') measure()
+    }
+    measure()
+    window.addEventListener('resize', measure)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('resize', measure)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [loading, tasks])
+
+  useEffect(() => {
+    if (!loading) return
+    let frame = requestAnimationFrame(appendBatch)
+    function appendBatch() {
+      setCount((current) => current + FORMS_PER_FRAME)
+      frame = requestAnimationFrame(appendBatch)
+    }
+
+    return () => cancelAnimationFrame(frame)
+  }, [loading])
+
+  // При резком переходе в середину не ждём очереди и не загружаем весь список.
+  function revealVisibleForms() {
+    const cards = list.current?.children
+    if (!cards) return
+    const visible: number[] = []
+    for (let i = count; i < total - EDGE_FORMS; i++) {
+      const rect = cards[i]?.getBoundingClientRect()
+      if (!rect || rect.top >= window.innerHeight) break
+      if (rect.bottom > 0 && !revealed.has(i)) visible.push(i)
+    }
+    if (visible.length) {
+      flushSync(() => setRevealed(new Set([...revealed, ...visible])))
+    }
+  }
+
+  return {
+    list,
+    onScroll: loading ? revealVisibleForms : undefined,
+    defer: (index: number) =>
+      loading &&
+      index >= count &&
+      index < total - EDGE_FORMS &&
+      !revealed.has(index),
+  }
+}
+
 export function CalendarDayScheduleDialog({
   canCheckItem,
   isTaskPending,
@@ -333,10 +430,13 @@ export function CalendarDayScheduleDialog({
   spheres,
   tasks,
   todayKey,
-  uploadedIcons = [],
+  uploadedIcons,
 }: CalendarDayScheduleDialogProps) {
   const unscheduledCount = tasks.length
   const unscheduledCountLabel = formatTaskCount(unscheduledCount)
+  const { list, defer, onScroll } = useScheduleForms(tasks)
+  const day = tasks[0]?.plannedDate
+  const dateLabel = day ? formatShortDate(day) : 'без даты'
 
   return (
     <ModalSurface
@@ -344,6 +444,7 @@ export function CalendarDayScheduleDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby="calendar-day-schedule-title"
+      onScroll={onScroll}
     >
       <button
         className={styles.taskOverlayBackdrop}
@@ -365,10 +466,12 @@ export function CalendarDayScheduleDialog({
             <span aria-hidden="true">×</span>
           </button>
         </div>
-        <div className={styles.taskList}>
-          {tasks.map((task) => (
-            <CalendarDayScheduleTask
+        <div className={styles.taskList} ref={list}>
+          {tasks.map((task, index) => (
+            <ScheduleTask
               key={`${task.id}:${task.plannedStartTime ?? ''}:${task.plannedEndTime ?? ''}`}
+              dateLabel={dateLabel}
+              deferForm={defer(index)}
               task={task}
               todayKey={todayKey}
               spheres={spheres}

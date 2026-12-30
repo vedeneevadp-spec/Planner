@@ -54,7 +54,6 @@ import {
   createReceivedWorkspaceInvitationQuery,
   createSessionQuery,
   createWorkspaceInvitationQuery,
-  createWorkspaceUserQuery,
   findActorByEmail,
   findActorById,
   findReceivedWorkspaceInvitationById,
@@ -69,6 +68,7 @@ import type {
   AppActorRow,
   SessionRow,
   WorkspaceMembershipRow,
+  WorkspaceUserRow,
 } from './session.repository.postgres.rows.js'
 
 export class PostgresSessionRepository
@@ -401,23 +401,26 @@ export class PostgresSessionRepository
     session: SessionSnapshot,
     authContext: AuthenticatedRequestContext | null = null,
   ): Promise<WorkspaceUserRecord[]> {
-    const rows = await withOptionalRls(
+    const { rows } = await withOptionalRls(
       this.db,
-      authContext,
+      authContext ?? createInternalAuthenticatedContext(session),
       (executor) =>
-        createWorkspaceUserQuery(executor, session.workspaceId)
-          .orderBy(
-            sql<number>`case
-              when membership.role = 'owner' then 0
-              when membership.group_role = 'group_admin' then 1
-              when membership.group_role = 'senior_member' then 2
+        sql<WorkspaceUserRow>`
+          select user_id as id, user_id as "userId", display_name as "displayName",
+                 email, group_role as "groupRole", is_owner as "isOwner",
+                 membership_id as "membershipId", joined_at as "joinedAt",
+                 updated_at as "updatedAt"
+          from app.list_shared_workspace_participants(${session.workspaceId}::uuid)
+          order by
+            case
+              when is_owner then 0
+              when group_role = 'group_admin' then 1
+              when group_role = 'senior_member' then 2
               else 3
-            end`,
-          )
-          .orderBy('actor.display_name', 'asc')
-          .orderBy('actor.email', 'asc')
-          .execute(),
+            end, display_name, email
+        `.execute(executor),
       session.actorUserId,
+      { requireClaims: true },
     )
 
     return rows.map(mapWorkspaceUserRecord)

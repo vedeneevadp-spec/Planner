@@ -3354,11 +3354,15 @@ void describe('buildApiApp', () => {
 
     assert.equal(inviteResponse.statusCode, 201)
 
-    await sessionRepository.resolve({
+    const readerSession = await sessionRepository.resolve({
       actorUserId: undefined,
       auth: READER_AUTH_CONTEXT,
-      workspaceId: workspace.id,
+      workspaceId: undefined,
     })
+    await sessionRepository.acceptWorkspaceInvitation(
+      readerSession,
+      workspaceInvitationRecordSchema.parse(inviteResponse.json()).id,
+    )
 
     const renameResponse = await app.inject({
       headers: {
@@ -3423,11 +3427,15 @@ void describe('buildApiApp', () => {
 
     assert.equal(inviteResponse.statusCode, 201)
 
-    await sessionRepository.resolve({
+    const readerSession = await sessionRepository.resolve({
       actorUserId: undefined,
       auth: READER_AUTH_CONTEXT,
-      workspaceId: workspace.id,
+      workspaceId: undefined,
     })
+    await sessionRepository.acceptWorkspaceInvitation(
+      readerSession,
+      workspaceInvitationRecordSchema.parse(inviteResponse.json()).id,
+    )
 
     const createResponse = await app.inject({
       headers: {
@@ -3674,6 +3682,30 @@ void describe('buildApiApp', () => {
     assert.equal(readerMembership.groupRole, 'member')
     assert.equal(readerMembership.isOwner, false)
 
+    const memberHeaders = {
+      'x-actor-user-id': readerSession.actorUserId,
+      'x-workspace-id': workspace.id,
+    }
+    const memberList = await app.inject({
+      headers: memberHeaders,
+      method: 'GET',
+      url: '/api/v1/workspace-users',
+    })
+    assert.equal(memberList.statusCode, 200)
+    assert.deepEqual(
+      workspaceUserListResponseSchema
+        .parse(memberList.json())
+        .users.map((user) => user.id),
+      users.users.map((user) => user.id),
+    )
+    const promotion = await app.inject({
+      headers: memberHeaders,
+      method: 'PATCH',
+      payload: { groupRole: 'group_admin' },
+      url: `/api/v1/workspace-users/${readerMembership.membershipId}/group-role`,
+    })
+    assert.equal(promotion.statusCode, 403)
+
     const updateResponse = await app.inject({
       headers: {
         'x-actor-user-id': 'user-1',
@@ -3694,7 +3726,7 @@ void describe('buildApiApp', () => {
     assert.equal(updatedUser.isOwner, false)
   })
 
-  void it('accepts matching workspace invitations after user confirmation', async () => {
+  void it('accepts matching workspace invitations and revokes task access on removal', async () => {
     const sessionService = new SessionService(
       new MemorySessionRepository(),
       undefined,
@@ -3816,11 +3848,10 @@ void describe('buildApiApp', () => {
 
     const users = workspaceUserListResponseSchema.parse(usersResponse.json())
 
-    assert.ok(
-      users.users.some(
-        (candidate) => candidate.email === AUTH_CONTEXT.claims.email,
-      ),
+    const member = users.users.find(
+      (candidate) => candidate.email === AUTH_CONTEXT.claims.email,
     )
+    assert.ok(member)
 
     const invitationsResponse = await verifyApp.inject({
       headers: {
@@ -3839,7 +3870,32 @@ void describe('buildApiApp', () => {
 
     assert.equal(invitations.invitations.length, 0)
 
+    const taskRequest = {
+      headers: {
+        authorization: `Bearer ${AUTH_TOKEN}`,
+        'x-workspace-id': workspace.id,
+      },
+      method: 'GET',
+      url: '/api/v1/tasks',
+    } as const
+    assert.equal((await app.inject(taskRequest)).statusCode, 200)
+    const removal = await verifyApp.inject({
+      headers: {
+        'x-actor-user-id': 'user-1',
+        'x-workspace-id': workspace.id,
+      },
+      method: 'DELETE',
+      url: `/api/v1/workspace-users/${member.membershipId}`,
+    })
+    assert.equal(removal.statusCode, 204)
     await verifyApp.close()
+
+    const denied = await app.inject(taskRequest)
+    assert.equal(denied.statusCode, 403)
+    assert.equal(
+      apiErrorSchema.parse(denied.json()).error.code,
+      'workspace_access_denied',
+    )
   })
 
   void it('serves OpenAPI JSON without request authentication', async () => {

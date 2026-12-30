@@ -13,6 +13,8 @@ let hasLoggedSessionConnectionRlsMode = false
 
 interface OptionalRlsOptions {
   readOnlySnapshot?: boolean
+  /** SQL functions that identify the caller still need claims with RLS disabled. */
+  requireClaims?: boolean
 }
 
 export async function withOptionalRls<T>(
@@ -36,7 +38,7 @@ export async function withOptionalRls<T>(
 
   const strategy = resolveRlsStrategy()
 
-  if (strategy === 'disabled') {
+  if (strategy === 'disabled' && !options.requireClaims) {
     if (options.readOnlySnapshot) {
       return db
         .transaction()
@@ -48,7 +50,7 @@ export async function withOptionalRls<T>(
     return callback(db)
   }
 
-  if (strategy === 'claims_only') {
+  if (strategy === 'claims_only' || strategy === 'disabled') {
     const transaction = db.transaction()
     const snapshot = options.readOnlySnapshot
       ? transaction

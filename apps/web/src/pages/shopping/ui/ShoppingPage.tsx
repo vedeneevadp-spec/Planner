@@ -2,6 +2,7 @@ import { shoppingProductUrlSchema } from '@planner/contracts'
 import {
   type FormEvent,
   type ReactNode,
+  useCallback,
   useMemo,
   useRef,
   useState,
@@ -67,7 +68,14 @@ type ShoppingBlockingState = 'error' | 'loading' | 'offline' | null
 export function ShoppingPage() {
   const [searchParams] = useSearchParams()
   const auth = useSessionAuth()
-  const [draft, setDraft] = useState('')
+  const draftInput = useRef<HTMLInputElement | null>(null)
+  const savedDraft = useRef('')
+  // The field owns its text. Preserve it if a loading/error screen replaces it.
+  const attachDraftInput = useCallback((input: HTMLInputElement | null) => {
+    if (input) input.value = savedDraft.current
+    else savedDraft.current = draftInput.current?.value ?? ''
+    draftInput.current = input
+  }, [])
   const [draftCategory, setDraftCategory] = useState<ShoppingCategory | null>(
     null,
   )
@@ -244,7 +252,7 @@ export function ShoppingPage() {
       return
     }
 
-    const text = formatShoppingListText(draft)
+    const text = formatShoppingListText(draftInput.current?.value ?? '')
 
     if (!text) {
       setFormError('Введите покупку.')
@@ -276,18 +284,16 @@ export function ShoppingPage() {
               : { shoppingCategory: draftCategory }),
           },
         })
-        setDraft('')
-        setDraftCategory(null)
-        return
+      } else {
+        await createItemMutation.mutateAsync({
+          isFavorite: false,
+          priority: null,
+          shoppingCategory: draftCategory ?? 'other',
+          text,
+        })
       }
-
-      await createItemMutation.mutateAsync({
-        isFavorite: false,
-        priority: null,
-        shoppingCategory: draftCategory ?? 'other',
-        text,
-      })
-      setDraft('')
+      savedDraft.current = ''
+      if (draftInput.current) draftInput.current.value = ''
       setDraftCategory(null)
     } catch {
       // handled through mutation state
@@ -486,7 +492,11 @@ export function ShoppingPage() {
       <>
         {empty ? <p className={styles.emptyCopy}>{emptyMessage}</p> : null}
         {rows.length > 0 ? (
-          <div className={styles.itemList} hidden={empty}>
+          <div
+            ref={deferDistantRows}
+            className={styles.itemList}
+            hidden={empty}
+          >
             {rows.map((item) =>
               renderItemRow(
                 item,
@@ -514,13 +524,12 @@ export function ShoppingPage() {
           <div className={styles.composerField}>
             <input
               type="text"
-              value={draft}
+              ref={attachDraftInput}
               maxLength={5000}
               placeholder="Добавить покупку"
               disabled={isSubmitting || !canMutate}
-              onChange={(event) => {
-                setDraft(event.target.value)
-                setFormError(null)
+              onChange={() => {
+                if (formError) setFormError(null)
               }}
             />
             <div className={styles.inputCategoryControls}>
@@ -652,6 +661,37 @@ export function ShoppingPage() {
       </div>
     </section>
   )
+}
+
+// Keep the first screen in normal flow without reading layout during mount.
+// Paint containment can round text positions, so release it before scrolling
+// a row into view. The browser still handles jumps, find-in-page and Tab.
+function deferDistantRows(list: HTMLDivElement | null) {
+  const initialRows = 32
+  if (
+    !list ||
+    list.childElementCount <= initialRows ||
+    typeof IntersectionObserver === 'undefined'
+  ) {
+    return
+  }
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting) continue
+        target.removeAttribute('data-deferred')
+        observer.unobserve(target)
+      }
+    },
+    { rootMargin: '100% 0px', scrollMargin: '100% 0px' },
+  )
+  for (let i = initialRows; i < list.children.length; i++) {
+    const row = list.children[i]
+    if (!row) continue
+    row.setAttribute('data-deferred', '')
+    observer.observe(row)
+  }
+  return () => observer.disconnect()
 }
 
 function ShoppingSyncNotice({ children }: { children: ReactNode }) {

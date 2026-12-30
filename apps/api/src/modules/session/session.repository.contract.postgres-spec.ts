@@ -81,10 +81,10 @@ defineSessionRepositoryContractSuite({
         })
       },
       immutableOwnerUserId,
-      makeMemberInactive: async () => {
+      makeMemberInactive: async (days = 120) => {
         await connection.pool.query(
-          "update app.users set created_at = now() - interval '4 months' where id = $1",
-          [memberUserId],
+          "update app.users set created_at = now() - $2::int * interval '1 day' where id = $1",
+          [memberUserId, days],
         )
       },
       memberSession,
@@ -487,6 +487,29 @@ void test('PostgresSessionRepository keeps session lifecycle working under runti
       auth: inviteeAuth,
       workspaceId: sharedWorkspace.id,
     })
+    const participants = await repository.listWorkspaceUsers(
+      inviteeSharedSession,
+      inviteeAuth,
+    )
+    assert.deepEqual(
+      participants.map(({ id, email }) => ({ id, email })),
+      [
+        { id: ownerUserId, email: '' },
+        { id: inviteeUserId, email: inviteeEmail },
+      ],
+    )
+    const other = await repository.createSharedWorkspace(
+      ownerSession,
+      { name: 'Another workspace' },
+      ownerAuth,
+    )
+    assert.deepEqual(
+      await repository.listWorkspaceUsers(
+        { ...inviteeSharedSession, workspaceId: other.id },
+        inviteeAuth,
+      ),
+      [],
+    )
     const profile = await repository.updateUserProfile(
       inviteeSharedSession,
       { avatarUrl: null, displayName: 'Runtime Invitee' },
@@ -496,6 +519,10 @@ void test('PostgresSessionRepository keeps session lifecycle working under runti
     assert.equal(profile.displayName, 'Runtime Invitee')
 
     await repository.leaveSharedWorkspace(inviteeSharedSession, inviteeAuth)
+    assert.deepEqual(
+      await repository.listWorkspaceUsers(inviteeSharedSession, inviteeAuth),
+      [],
+    )
     await repository.deleteSharedWorkspace(ownerSharedSession, ownerAuth)
   } finally {
     await cleanupUsers([ownerUserId, inviteeUserId])
@@ -815,7 +842,7 @@ async function cleanupUsers(userIds: string[]): Promise<void> {
   )
 }
 
-void test('inactivity delivery under runtime RLS only advances after two accepted emails', async () => {
+void test('inactivity delivery for a lone shared workspace owner under runtime RLS requires two accepted emails', async () => {
   const client = await connection.pool.connect()
   const id = randomUUID()
   const address = `inactivity-${id}@example.test`
@@ -850,6 +877,15 @@ void test('inactivity delivery under runtime RLS only advances after two accepte
       `insert into app.users(id, email, display_name, created_at)
       values ($1,$2,'Dormant account','1900-01-01')`,
       [id, address],
+    )
+    await client.query(
+      `with space as (
+        insert into app.workspaces(owner_user_id, name, slug, kind)
+        values ($1,'Solo',$2,'shared') returning id, owner_user_id
+      )
+      insert into app.workspace_members(workspace_id, user_id, role, group_role)
+      select id, owner_user_id, 'owner', 'group_admin' from space`,
+      [id, `solo-${id}`],
     )
     assert.equal((await state())?.stage, 'queued')
     const first = await claim()
@@ -938,7 +974,7 @@ void test('inactivity delivery under runtime RLS only advances after two accepte
   }
 })
 
-void test('owner review excludes shared owners, honours cancellations and invalidates stale confirmations on activity', async () => {
+void test('owner review honours cancellations and invalidates stale confirmations on activity', async () => {
   const repository = new PostgresSessionRepository(connection.db)
   const owner = await resolveOwnerUser()
   const session = await repository.resolve({
@@ -968,7 +1004,7 @@ void test('owner review excludes shared owners, honours cancellations and invali
       `update app.workspaces set kind = 'shared' where id = $1`,
       [workspaceId],
     )
-    assert.equal(await read(), null)
+    assert.equal((await read())?.stage, 'queued')
     await connection.pool.query(
       `update app.workspaces set kind = 'personal' where id = $1`,
       [workspaceId],

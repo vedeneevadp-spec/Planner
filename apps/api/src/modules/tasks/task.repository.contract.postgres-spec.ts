@@ -96,15 +96,16 @@ const fixtures = {
     })
 
     return {
-      async secondMember() {
+      async secondMember(groupRole: 'group_admin' | 'member' = 'group_admin') {
         const userId = randomUUID()
+        const role = groupRole === 'member' ? 'user' : 'admin'
         trackedUserIds.add(userId)
         const member = await seedRepositoryContractWorkspace(connection, {
           userId,
           workspaceId: shared.workspaceId,
           kind: 'shared',
-          role: 'admin',
-          groupRole: 'group_admin',
+          role,
+          groupRole,
           workspaceName: shared.workspaceName,
         })
         // Both readers use the production RLS path, including the copy owner.
@@ -115,14 +116,40 @@ const fixtures = {
         sharedContext.auth = personalContext.auth
         return {
           ...sharedContext,
+          actorDisplayName: member.displayName,
           actorUserId: userId,
           auth: createRepositoryContractAuthContext({
             userId,
             email: member.email,
           }),
           personalWorkspace: null,
-          role: 'admin' as const,
-        }
+          groupRole,
+          role,
+        } as const
+      },
+      async removeMember(userId: string) {
+        // Профиль всё ещё виден владельцу через другую группу.
+        const other = await seedRepositoryContractWorkspace(connection, {
+          userId: actorUserId,
+          email: personal.email,
+          displayName: personal.displayName,
+          kind: 'shared',
+          groupRole: 'group_admin',
+        })
+        await seedRepositoryContractWorkspace(connection, {
+          userId,
+          workspaceId: other.workspaceId,
+          kind: 'shared',
+          role: 'user',
+          groupRole: 'member',
+        })
+        await connection.db
+          .updateTable('app.workspace_members')
+          .set({ deleted_at: sql`now()` })
+          .where('workspace_id', '=', shared.workspaceId)
+          .where('user_id', '=', userId)
+          .returning('id')
+          .executeTakeFirstOrThrow()
       },
       cleanup: () =>
         cleanupRepositoryContractUsers(connection, [...trackedUserIds]),

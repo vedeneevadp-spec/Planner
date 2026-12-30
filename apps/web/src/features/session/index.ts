@@ -31,6 +31,7 @@ export {
   useDeleteAdminUserAccount,
   useUpdateAdminUserRole,
 } from './lib/useAdminUsers'
+export { useEmailVerification } from './lib/useEmailVerification'
 export { usePlannerSession } from './lib/usePlannerSession'
 export { usePlannerTimeZone } from './lib/usePlannerTimeZone'
 export { useSessionAuth } from './lib/useSessionAuth'

@@ -5,7 +5,9 @@ import type {
 } from '@planner/contracts'
 import {
   memo,
+  type MouseEvent,
   type ReactNode,
+  startTransition,
   useCallback,
   useId,
   useLayoutEffect,
@@ -40,6 +42,7 @@ export interface TaskSectionProps {
   workspaceUsers?: WorkspaceUserRecord[] | undefined
   emptyMessage: string
   defaultCollapsed?: boolean | undefined
+  deferExpansion?: boolean
   extraItemCount?: number | undefined
   extraItems?: ReactNode | undefined
   taskCardVariant?: TaskCardVariant | undefined
@@ -81,6 +84,7 @@ export function TaskSection({
   workspaceUsers,
   emptyMessage,
   defaultCollapsed = false,
+  deferExpansion = false,
   extraItemCount = 0,
   extraItems,
   taskCardVariant = 'card',
@@ -117,6 +121,18 @@ export function TaskSection({
   const [isCollapsed, setIsCollapsed] = useState(
     defaultCollapsed && !containsOpenTask,
   )
+  // A second click can cancel an expansion before the cards are mounted.
+  const requestedCollapsed = useRef(isCollapsed)
+  function toggleSection(event: MouseEvent<HTMLButtonElement>) {
+    const collapse = !requestedCollapsed.current
+    requestedCollapsed.current = collapse
+    // Keyboard clicks have detail 0. Mount the first task before the next Tab.
+    if (!collapse && deferExpansion && event.detail > 0) {
+      startTransition(() => setIsCollapsed(false))
+    } else {
+      setIsCollapsed(collapse)
+    }
+  }
   const [openActionMenuTaskId, setOpenActionMenuTaskId] = useState<
     string | null
   >(null)
@@ -170,7 +186,13 @@ export function TaskSection({
           aria-expanded={!isCollapsed}
           aria-controls={contentId}
           aria-labelledby={headingId}
-          onClick={() => setIsCollapsed((value) => !value)}
+          onClick={toggleSection}
+          onKeyDown={(event) => {
+            // Finish a pending pointer expansion before the browser moves focus.
+            if (isCollapsed && event.key === 'Tab' && !event.shiftKey) {
+              setIsCollapsed(requestedCollapsed.current)
+            }
+          }}
         >
           <span className={styles.headingGroup}>
             <span id={headingId} className={styles.headingText}>

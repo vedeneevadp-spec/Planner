@@ -708,11 +708,6 @@
   }
 }
 
-.reviewSummary {
-  display: grid;
-  gap: 0.6rem;
-}
-
 .reviewFilters,
 .review,
 .reviewBadge {
@@ -742,13 +737,6 @@
   background: var(--accent-muted);
   border-color: var(--accent-border-strong);
   color: var(--accent-strong);
-}
-
-.reviewHelp {
-  margin: 0;
-  color: var(--text-soft);
-  font-size: 0.84rem;
-  line-height: 1.5;
 }
 
 .review {

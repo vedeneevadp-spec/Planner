@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from 'react'
+import { useLayoutEffect, useSyncExternalStore } from 'react'
 
 export type TodayTaskView = 'cards' | 'list'
 
@@ -60,7 +60,8 @@ export function useTodayTaskView(
     () => queryTaskView ?? DEFAULT_TODAY_TASK_VIEW,
   )
 
-  useEffect(() => {
+  // Persist the route before another click can choose a newer view.
+  useLayoutEffect(() => {
     if (queryTaskView) {
       setStoredTodayTaskView(queryTaskView)
     }

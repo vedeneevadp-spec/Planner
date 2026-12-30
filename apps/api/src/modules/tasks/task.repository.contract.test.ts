@@ -31,19 +31,36 @@ defineTaskRepositoryContractSuite({
       workspaceName: 'Contract Shared',
     }
 
+    const members = new Map<string, string>([
+      [actorUserId, sharedContext.actorDisplayName],
+    ])
     return Promise.resolve({
       cleanup: () => Promise.resolve(),
-      secondMember: () =>
-        Promise.resolve({
+      removeMember: (userId) => {
+        members.delete(userId)
+        return Promise.resolve()
+      },
+      secondMember: (groupRole = 'group_admin') => {
+        const id = randomUUID()
+        const actorDisplayName = 'Contract Member'
+        members.set(id, actorDisplayName)
+        return Promise.resolve({
           ...sharedContext,
-          actorUserId: randomUUID(),
-          role: 'admin' as const,
+          actorUserId: id,
+          actorDisplayName,
+          groupRole,
+          role: groupRole === 'member' ? 'user' : 'admin',
           personalWorkspace: null,
-        }),
+        })
+      },
       personalContext,
       personalWorkspace,
       projectId: randomUUID(),
-      repository: new MemoryTaskRepository(),
+      repository: new MemoryTaskRepository((context, id) =>
+        context.workspaceId === sharedContext.workspaceId
+          ? members.get(id)
+          : undefined,
+      ),
       sharedContext,
       transferPersonalContext: personalContext,
     })

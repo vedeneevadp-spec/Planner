@@ -1,4 +1,10 @@
-import { type ReactNode, useEffect, useMemo, useState } from 'react'
+import {
+  type ReactNode,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
 import { useSearchParams } from 'react-router'
 
 import { useUploadedIconAssets } from '@/features/emoji-library'
@@ -82,7 +88,7 @@ export function PersonalTodayPage({
   const tomorrowSelfCareDashboardQuery = useSelfCareDashboard(tomorrowKey, {
     enabled: selfCareDashboardEnabled,
   })
-  const taskView = useTodayTaskView(searchParams)
+  const taskView = useDeferredValue(useTodayTaskView(searchParams))
   const winter = useWinterCatSettings()
   const greeting = useWinterGreeting(todayKey, plannerTimeZone, winter.visible)
   const [completion, setCompletion] = useState<{

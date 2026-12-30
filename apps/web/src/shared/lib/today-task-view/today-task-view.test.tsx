@@ -1,4 +1,5 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { useLayoutEffect } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -85,6 +86,23 @@ describe('today-task-view', () => {
     act(() => setStoredTodayTaskView('cards'))
     expect(renderView).not.toHaveBeenCalled()
     expect(result.current).toBe('list')
+    rerender('')
+    expect(result.current).toBe('cards')
+  })
+
+  it('does not overwrite a second toggle after committing the list route', () => {
+    setStoredTodayTaskView('list')
+    const { result, rerender } = renderHook(
+      (query: string) => {
+        const view = useTodayTaskView(new URLSearchParams(query))
+        useLayoutEffect(() => {
+          // A second click can arrive before passive effects of the route.
+          if (query) setStoredTodayTaskView('cards')
+        }, [query])
+        return view
+      },
+      { initialProps: 'taskView=list' },
+    )
     rerender('')
     expect(result.current).toBe('cards')
   })
