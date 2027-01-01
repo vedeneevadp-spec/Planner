@@ -98,6 +98,7 @@ interface PlannerQueries {
   taskTemplateQueryKey: PlannerTaskTemplateQueryKey
   taskTemplatesQuery: UseQueryResult<TaskTemplateRecord[], Error>
   tasksQuery: UseQueryResult<TaskRecord[], Error>
+  taskEventCursor: number | null
   taskReadModelCoverage: TaskReadModelCoverage | null
 }
 
@@ -158,6 +159,7 @@ export function usePlannerQueries({
   workspaceId,
 }: PlannerQueriesParams): PlannerQueries {
   const [taskReadModelState, setTaskReadModelState] = useState<{
+    eventCursor: number
     coverage: TaskReadModelCoverage
     dayScope: string
     queryScope: string
@@ -237,6 +239,7 @@ export function usePlannerQueries({
 
       if (workspaceId) {
         setTaskReadModelState({
+          eventCursor,
           coverage,
           dayScope,
           queryScope,
@@ -335,6 +338,7 @@ export function usePlannerQueries({
     taskQueryKey,
     taskTemplateQueryKey,
     taskTemplatesQuery,
+    taskEventCursor: taskReadModel?.eventCursor ?? null,
     taskReadModelCoverage:
       taskReadModel?.dayScope === dayScope ? taskReadModel.coverage : null,
     tasksQuery,

@@ -26,6 +26,7 @@ vi.mock('@/features/session', async (importOriginal) => {
 })
 
 import {
+  countConflictedShoppingListOfflineMutations,
   countRetryableShoppingListOfflineMutations,
   enqueueShoppingListOfflineMutation,
   listRetryableShoppingListOfflineMutations,
@@ -33,8 +34,10 @@ import {
   markShoppingListOfflineMutationConflicted,
   replaceCachedShoppingListItems,
   resetShoppingListOfflineDatabaseForTests,
+  type ShoppingListChange,
 } from './offline-shopping-list-store'
 import {
+  applyShoppingChange,
   useCreateShoppingListItem,
   useRemoveShoppingListItem,
   useShoppingListSummary,
@@ -60,6 +63,58 @@ describe('useShoppingList hooks', () => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     mocks.useSessionFeatureReadiness.mockReset()
+  })
+
+  it('принимает только следующую версию покупки без несохранённых правок', async () => {
+    const { queryClient } = createQueryHarness()
+    const item = createShoppingItemRecord({
+      id: 'milk',
+      text: 'Молоко',
+      priority: 'high',
+    })
+    const { workspaceId } = item
+    const key = ['shopping-list', workspaceId]
+    queryClient.setQueryData(key, [])
+    queryClient.setQueryData([...key, 'read-error'], null)
+    await replaceCachedShoppingListItems(workspaceId, [])
+    const apply = (change: ShoppingListChange) =>
+      applyShoppingChange(queryClient, workspaceId, change)
+    expect(await apply({ ...item, workspaceId: 'other' })).toBe(false)
+    expect(await apply(item)).toBe(true)
+    expect(await apply(item)).toBe(false)
+    expect(await apply({ ...item, version: 3 })).toBe(false)
+    const marked = { ...item, isFavorite: true, priority: null, version: 2 }
+    expect(await apply(marked)).toBe(true)
+    const other = { ...item, id: 'bread', text: 'Хлеб' }
+    expect(await apply(other)).toBe(true)
+    expect(await apply({ workspaceId, deletedId: other.id })).toBe(true)
+    const restored = { ...other, version: 4 }
+    expect(await apply(restored)).toBe(false)
+    expect(await apply({ ...restored, restored: true })).toBe(true)
+    expect(await loadCachedShoppingListItems(workspaceId)).toContainEqual(
+      restored,
+    )
+    expect(await apply({ ...restored, restored: true })).toBe(false)
+    expect(await apply({ workspaceId, deletedId: other.id })).toBe(true)
+    const queued = await enqueueShoppingListOfflineMutation({
+      actorUserId: item.userId,
+      workspaceId,
+      itemId: item.id,
+      type: 'shopping.update',
+      patch: { text: 'Кефир' },
+    })
+    expect(await apply({ ...marked, version: 3 })).toBe(false)
+    expect(await apply({ workspaceId, deletedId: marked.id })).toBe(false)
+    if (!queued) throw new Error('Покупка не попала в очередь')
+    await markShoppingListOfflineMutationConflicted(queued.id, 'Конфликт')
+    expect(await apply({ ...marked, version: 3 })).toBe(false)
+    expect(await apply(other)).toBe(true)
+    expect(await apply({ workspaceId, deletedId: other.id })).toBe(true)
+    expect(await countConflictedShoppingListOfflineMutations(workspaceId)).toBe(
+      1,
+    )
+    expect(queryClient.getQueryData(key)).toEqual([marked])
+    expect(await loadCachedShoppingListItems(workspaceId)).toEqual([marked])
   })
 
   it('loads and summarizes shopping list items through the protected API', async () => {
@@ -378,6 +433,100 @@ describe('useShoppingList hooks', () => {
     })
   })
 
+  it('не перечитывает открытый список после подтверждения новой покупки', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({ items: [], limit: 200, page: 1, total: 0 }),
+      )
+      .mockImplementationOnce((_url, init) => {
+        const { items } = parseRequestBody<{ items: { id: string }[] }>(init)
+        return Promise.resolve(
+          jsonResponse({
+            items: [
+              createShoppingItemRecord({ id: items[0]!.id, text: 'Хлеб' }),
+            ],
+          }),
+        )
+      })
+    const { result } = renderHook(
+      () => ({
+        list: useShoppingListSummary(),
+        create: useCreateShoppingListItem(),
+      }),
+      { wrapper: createQueryWrapper() },
+    )
+    await waitFor(() =>
+      expect(result.current.list.lastSuccessfulSyncAt).toBeTruthy(),
+    )
+    await act(async () => {
+      await result.current.create.mutateAsync({ text: 'Хлеб' })
+    })
+    await waitFor(async () => {
+      expect(
+        await countRetryableShoppingListOfflineMutations('workspace-1'),
+      ).toBe(0)
+      expect(result.current.list.activeItems[0]?.text).toBe('Хлеб')
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('при обновлении списка сохраняет неотправленные покупки и правки без дублей', async () => {
+    const workspaceId = 'workspace-1'
+    const owner = { workspaceId, actorUserId: 'user-1' }
+    const milk = createShoppingItemRecord({ id: 'milk', text: 'Молоко' })
+    const bread = createShoppingItemRecord({ id: 'bread', text: 'Хлеб' })
+    const cheese = createShoppingItemRecord({ id: 'cheese', text: 'Сыр' })
+    await replaceCachedShoppingListItems(workspaceId, [milk, bread])
+    await enqueueShoppingListOfflineMutation({
+      ...owner,
+      itemId: milk.id,
+      type: 'shopping.update',
+      patch: { isFavorite: true },
+    })
+    await enqueueShoppingListOfflineMutation({
+      ...owner,
+      itemId: bread.id,
+      type: 'shopping.delete',
+    })
+    fetchMock.mockImplementation((_url, init) => {
+      if (init?.method !== 'GET')
+        return Promise.reject(new TypeError('offline'))
+      return Promise.resolve(
+        jsonResponse({
+          items: [{ ...milk, priority: 'high' }, bread, cheese],
+          limit: 200,
+          page: 1,
+          total: 3,
+        }),
+      )
+    })
+    const { result } = renderHook(
+      () => ({
+        list: useShoppingListSummary(),
+        create: useCreateShoppingListItem(),
+      }),
+      { wrapper: createQueryWrapper() },
+    )
+    await waitFor(() =>
+      expect(result.current.list.activeItems).toContainEqual(cheese),
+    )
+    await act(async () => {
+      await result.current.create.mutateAsync('Кефир')
+    })
+    await act(async () => {
+      await result.current.list.refetch()
+    })
+    const items = result.current.list.activeItems
+    expect(items.map((x) => x.text).sort()).toEqual(['Кефир', 'Молоко', 'Сыр'])
+    expect(items.find((x) => x.id === milk.id)).toMatchObject({
+      isFavorite: true,
+      priority: 'high',
+    })
+    expect(await loadCachedShoppingListItems(workspaceId)).toEqual(
+      expect.arrayContaining(items),
+    )
+  })
+
   it('creates one durable item for concurrent duplicate submissions while offline', async () => {
     vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
     fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
@@ -469,11 +618,20 @@ describe('useShoppingList hooks', () => {
       'family',
       'user-1',
     )
+    const saved = await loadCachedShoppingListItems('family')
+    const revision = saved.find(
+      (item) => item.id === existing.id,
+    )?.shoppingRevision
+    expect(revision).toBeTypeOf('string')
     expect(queue).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           type: 'shopping.update',
-          patch: { productUrl: 'https://shop.example/Red' },
+          patch: {
+            productUrl: 'https://shop.example/Red',
+            expectedVersion: existing.version,
+            shoppingRevision: revision,
+          },
         }),
         expect.objectContaining({
           type: 'shopping.create',
@@ -483,7 +641,6 @@ describe('useShoppingList hooks', () => {
     )
     expect(queue).toHaveLength(2)
     expect(await loadCachedShoppingListItems('workspace-1')).toEqual([])
-    const saved = await loadCachedShoppingListItems('family')
     expect(saved.map((item) => item.productUrl).sort()).toEqual([
       'https://shop.example/Blue',
       'https://shop.example/Red',
@@ -590,7 +747,12 @@ describe('useShoppingList hooks', () => {
     expect(await loadCachedShoppingListItems('workspace-1')).toEqual([])
   })
 
-  it('optimistically removes an archived item from the active summary', async () => {
+  const archiveCases = [
+    [1, false],
+    [2, false],
+    [2, true],
+  ] as const
+  it.each(archiveCases)('архив +%i, избранное %s', async (step, favorite) => {
     const activeItem = createShoppingItemRecord({
       id: 'item-active',
       status: 'new',
@@ -598,9 +760,10 @@ describe('useShoppingList hooks', () => {
     })
     const archivedItem = {
       ...activeItem,
+      isFavorite: favorite,
       completedAt: '2026-05-26T01:00:00.000Z',
       status: 'archived' as const,
-      version: activeItem.version + 1,
+      version: activeItem.version + step,
     }
     let resolveUpdateResponse: ((response: Response) => void) | undefined
 
@@ -670,6 +833,12 @@ describe('useShoppingList hooks', () => {
       throw new Error('Expected the shopping update request to start.')
     }
 
+    expect(parseRequestBody(fetchMock.mock.calls[1]?.[1])).toMatchObject({
+      status: 'archived',
+      expectedVersion: activeItem.version,
+      expectedFavorite: activeItem.isFavorite,
+    })
+
     act(() => {
       resolveUpdate(jsonResponse(archivedItem))
     })
@@ -677,6 +846,8 @@ describe('useShoppingList hooks', () => {
       expect(
         await countRetryableShoppingListOfflineMutations('workspace-1'),
       ).toBe(0)
+      expect(result.current.summary.completedItems).toEqual([archivedItem])
+      expect(fetchMock).toHaveBeenCalledTimes(step === 1 || favorite ? 2 : 3)
     })
   })
 
@@ -685,6 +856,7 @@ describe('useShoppingList hooks', () => {
     fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
     const activeItem = createShoppingItemRecord({
       id: 'item-offline',
+      shoppingRevision: '01952465-1c13-7425-a172-abcdaa6926ef',
       status: 'new',
       text: 'Молоко',
     })
@@ -725,6 +897,17 @@ describe('useShoppingList hooks', () => {
     await waitFor(async () => {
       const mutations =
         await listRetryableShoppingListOfflineMutations('workspace-1')
+      const update = mutations[0]
+      if (update?.type !== 'shopping.update') throw new Error('Expected update')
+      expect(update.patch.expectedShoppingRevision).toBe(
+        activeItem.shoppingRevision,
+      )
+      expect(update.patch.shoppingRevision).toBeUndefined()
+      expect(mutations[1]).toMatchObject({
+        type: 'shopping.delete',
+        expectedShoppingRevision: activeItem.shoppingRevision,
+        expectedVersion: activeItem.version + 1,
+      })
       expect(mutations[0]).toMatchObject({
         lastFailureWasNetworkError: true,
         status: 'failed',
@@ -773,6 +956,56 @@ describe('useShoppingList hooks', () => {
     expect(fetchMock).not.toHaveBeenCalled()
     expect(result.current.hasNetworkError).toBe(false)
     expect(result.current.hasSyncError).toBe(false)
+  })
+
+  it('снимает только выбранный конфликт старой очереди без повтора записи', async () => {
+    const owner = { workspaceId: 'workspace-1', actorUserId: 'user-1' }
+    const change = {
+      ...owner,
+      itemId: 'milk',
+      type: 'shopping.update' as const,
+      patch: { status: 'new' as const, shoppingCategory: 'groceries' as const },
+    }
+    const first = await enqueueShoppingListOfflineMutation(change)
+    await enqueueShoppingListOfflineMutation({ ...change, itemId: 'tea' })
+    await enqueueShoppingListOfflineMutation({
+      ...change,
+      actorUserId: 'other',
+    })
+    await enqueueShoppingListOfflineMutation({
+      ...change,
+      workspaceId: 'other',
+    })
+    const { result } = renderHook(() => useShoppingListSyncStatus(), {
+      wrapper: createQueryWrapper(),
+    })
+    await act(async () => {
+      await result.current.retry()
+    })
+    await waitFor(() => {
+      expect(result.current.conflictedMutationCount).toBe(2)
+      expect(result.current.review?.id).toBe(first?.id)
+    })
+    await enqueueShoppingListOfflineMutation(change)
+    act(() => result.current.acceptServerItem(first!.id))
+    await waitFor(() => {
+      expect(result.current.conflictedMutationCount).toBe(1)
+      expect(result.current.review?.itemId).toBe('tea')
+    })
+    expect(
+      await countRetryableShoppingListOfflineMutations(
+        owner.workspaceId,
+        owner.actorUserId,
+      ),
+    ).toBe(1)
+    expect(
+      await countRetryableShoppingListOfflineMutations(
+        owner.workspaceId,
+        'other',
+      ),
+    ).toBe(1)
+    expect(await countRetryableShoppingListOfflineMutations('other')).toBe(1)
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('reports an outage only after a failed request and keeps it until a retry succeeds', async () => {
@@ -920,7 +1153,12 @@ describe('useShoppingList hooks', () => {
       'https://api.chaotika.test/api/v1/chaos-inbox/item-completed',
     )
     expect(init?.method).toBe('PATCH')
-    expect(body).toEqual({ status: 'new' })
+    expect(body.shoppingRevision).toBeTypeOf('string')
+    expect(body).toMatchObject({
+      status: 'new',
+      expectedVersion: completedItem.version,
+      expectedFavorite: completedItem.isFavorite,
+    })
     await waitFor(async () => {
       expect(
         await countRetryableShoppingListOfflineMutations('workspace-1'),

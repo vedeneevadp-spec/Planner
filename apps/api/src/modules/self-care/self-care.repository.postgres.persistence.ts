@@ -1172,7 +1172,7 @@ export class PostgresSelfCarePersistence {
     }
   }
 
-  deleteRitualStepDraftRow(
+  async deleteRitualStepDraftRow(
     executor: DatabaseExecutor,
     input: {
       date: string
@@ -1189,8 +1189,13 @@ export class PostgresSelfCarePersistence {
       .where('date', '=', input.date)
       .where('item_id', '=', input.itemId)
 
-    return input.occurrenceId
-      ? query.where('occurrence_id', '=', input.occurrenceId).execute()
-      : query.where('occurrence_id', 'is', null).execute()
+    const row = await (
+      input.occurrenceId
+        ? query.where('occurrence_id', '=', input.occurrenceId)
+        : query.where('occurrence_id', 'is', null)
+    )
+      .returning('step_ids')
+      .executeTakeFirst()
+    return row?.step_ids
   }
 }

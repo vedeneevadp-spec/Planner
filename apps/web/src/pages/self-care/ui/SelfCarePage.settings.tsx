@@ -35,7 +35,7 @@ export function SelfCareSettingsTab({
         <h3>Настройки раздела</h3>
         {currentSettings ? (
           <SelfCareSettingsForm
-            key={currentSettings.id}
+            key={currentSettings.userId}
             isBusy={isBusy}
             settings={currentSettings}
             onUpdateSettings={onUpdateSettings}
@@ -68,13 +68,8 @@ function SelfCareSettingsForm({
     ReturnType<typeof useSelfCareSettings>['data']
   >['settings']
 }) {
-  const [currency, setCurrency] = useState(settings.currency ?? '')
-  const [showSelfCareInMainTasks, setShowSelfCareInMainTasks] = useState(
-    settings.showSelfCareInMainTasks,
-  )
-  const [showAppointmentsInCalendar, setShowAppointmentsInCalendar] = useState(
-    settings.showAppointmentsInCalendar,
-  )
+  const [draft, setDraft] = useState<typeof settings | null>(null)
+  const current = draft ?? settings
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saved'>('idle')
 
   return (
@@ -84,11 +79,13 @@ function SelfCareSettingsForm({
         event.preventDefault()
         setSaveStatus('idle')
         void onUpdateSettings({
-          currency: normalizeOptionalText(currency),
-          showAppointmentsInCalendar,
-          showSelfCareInMainTasks,
+          currency: normalizeOptionalText(current.currency ?? ''),
+          expectedVersion: current.version,
+          showAppointmentsInCalendar: current.showAppointmentsInCalendar,
+          showSelfCareInMainTasks: current.showSelfCareInMainTasks,
         })
           .then(() => {
+            setDraft(null)
             setSaveStatus('saved')
           })
           .catch(() => undefined)
@@ -102,11 +99,11 @@ function SelfCareSettingsForm({
             autoComplete="off"
             maxLength={8}
             placeholder="RUB"
-            value={currency}
+            value={current.currency ?? ''}
             disabled={isBusy}
             onChange={(event) => {
               setSaveStatus('idle')
-              setCurrency(event.target.value)
+              setDraft({ ...current, currency: event.target.value })
             }}
           />
         </label>
@@ -114,11 +111,14 @@ function SelfCareSettingsForm({
       <label className={styles.toggleField}>
         <input
           type="checkbox"
-          checked={showSelfCareInMainTasks}
+          checked={current.showSelfCareInMainTasks}
           disabled={isBusy}
           onChange={(event) => {
             setSaveStatus('idle')
-            setShowSelfCareInMainTasks(event.target.checked)
+            setDraft({
+              ...current,
+              showSelfCareInMainTasks: event.target.checked,
+            })
           }}
         />
         <span>Показывать заботу в общем списке задач</span>
@@ -126,11 +126,14 @@ function SelfCareSettingsForm({
       <label className={styles.toggleField}>
         <input
           type="checkbox"
-          checked={showAppointmentsInCalendar}
+          checked={current.showAppointmentsInCalendar}
           disabled={isBusy}
           onChange={(event) => {
             setSaveStatus('idle')
-            setShowAppointmentsInCalendar(event.target.checked)
+            setDraft({
+              ...current,
+              showAppointmentsInCalendar: event.target.checked,
+            })
           }}
         />
         <span>Показывать записи в календаре</span>

@@ -43,7 +43,9 @@ import {
   useSessionFeatureReadiness,
 } from '@/features/session'
 import {
+  getOfflineEditBase,
   isBrowserRetryableOfflineError,
+  retryAfterConfirmation,
   useOfflineQueueDrain,
 } from '@/shared/lib/offline-sync'
 import { getTodayDate } from '@/shared/time/time.service'
@@ -77,6 +79,7 @@ import {
 import {
   drainCleaningOfflineQueue,
   type DrainCleaningOfflineQueueOptions,
+  pendingCleaningSync,
 } from './offline-cleaning-sync'
 
 interface CleaningTaskActionVariables {
@@ -200,7 +203,15 @@ export function useCleaningPlan(options: { enabled?: boolean } = {}) {
 
   const query = useQuery({
     enabled: isEnabled,
-    queryFn: async ({ signal }) => {
+    queryFn: async function read(
+      ctx,
+      after = 0,
+    ): Promise<CleaningListResponse> {
+      const { signal } = ctx
+      const refresh =
+        after > 0 || ctx.client.getQueryState(ctx.queryKey)?.isInvalidated
+      if (refresh) await pendingCleaningSync(workspaceId, actorUserId)
+      signal.throwIfAborted()
       const requestStartedAt = Date.now()
       const writeGeneration =
         getCleaningOfflineWorkspaceWriteGeneration(workspaceId)
@@ -216,6 +227,9 @@ export function useCleaningPlan(options: { enabled?: boolean } = {}) {
           writeGeneration,
           requestStartedAt,
         )
+        const { supersededAt = 0 } = cachedRead
+        if (refresh && supersededAt > after && !signal.aborted)
+          return retryAfterConfirmation(() => read(ctx, supersededAt))
         setSyncFreshness({
           cacheIdentity,
           lastSuccessfulSyncAt: cachedRead.lastSuccessfulSyncAt,
@@ -272,6 +286,7 @@ export function useCleaningPlan(options: { enabled?: boolean } = {}) {
 
   return {
     ...query,
+    cacheIdentity,
     isCacheHydrating: query.data === undefined && isCacheHydrating,
     lastSuccessfulSyncAt,
     offlineQueue,
@@ -378,7 +393,15 @@ export function useCleaningToday(
 
   const query = useQuery({
     enabled: isEnabled,
-    queryFn: async ({ signal }) => {
+    queryFn: async function read(
+      ctx,
+      after = 0,
+    ): Promise<CleaningTodayResponse> {
+      const { signal } = ctx
+      const refresh =
+        after > 0 || ctx.client.getQueryState(ctx.queryKey)?.isInvalidated
+      if (refresh) await pendingCleaningSync(workspaceId, actorUserId)
+      signal.throwIfAborted()
       const cachedRead = await fetchCleaningToday({
         actorUserId,
         api: requireCleaningApi(api),
@@ -386,6 +409,9 @@ export function useCleaningToday(
         signal,
         workspaceId,
       })
+      const { supersededAt = 0 } = cachedRead
+      if (refresh && supersededAt > after && !signal.aborted)
+        return retryAfterConfirmation(() => read(ctx, supersededAt))
       setSyncFreshness({
         cacheIdentity,
         lastSuccessfulSyncAt: cachedRead.lastSuccessfulSyncAt,
@@ -539,6 +565,7 @@ export function useUpdateCleaningZone() {
         requireCleaningZone(
           requireCurrentCleaningPlan(queryClient, context),
           zoneId,
+          normalized.expectedVersion,
         )
       return executeCleaningWrite({
         context,
@@ -554,14 +581,16 @@ export function useUpdateCleaningZone() {
         queryClient,
         queuedWrite: async (expectedWriteGeneration, operationId) => {
           const zone = readCurrentZone()
+          const { expectedVersion: _version, ...patch } = normalized
           const projected = await enqueueAndSyncCleaningMutation(
             queryClient,
             context,
             {
               actorUserId: context.actorUserId,
+              editedFrom: getOfflineEditBase(patch, zone),
               entityKeys: [`zone:${zoneId}`],
               expectedVersion: zone.version,
-              input: normalized,
+              input: patch,
               operationId,
               type: 'zone.update',
               workspaceId: context.workspaceId,
@@ -690,6 +719,7 @@ export function useUpdateCleaningTask() {
         requireCleaningTask(
           requireCurrentCleaningPlan(queryClient, context),
           taskId,
+          normalized.expectedVersion,
         )
       return executeCleaningWrite({
         context,
@@ -705,14 +735,26 @@ export function useUpdateCleaningTask() {
         queryClient,
         queuedWrite: async (expectedWriteGeneration, operationId) => {
           const task = readCurrentTask()
+          const { expectedVersion: _version, ...patch } = normalized
+          const editedFrom = getOfflineEditBase(patch, task)
+          // A repeat interval and its unit, like scope and zone, form one choice.
+          for (const fields of [
+            ['frequencyType', 'frequencyInterval', 'customIntervalDays'],
+            ['scope', 'zoneId'],
+          ] as const) {
+            if (fields.some((key) => Object.hasOwn(editedFrom, key))) {
+              for (const key of fields) editedFrom[key] = task[key]
+            }
+          }
           const projected = await enqueueAndSyncCleaningMutation(
             queryClient,
             context,
             {
               actorUserId: context.actorUserId,
+              editedFrom,
               entityKeys: [`task:${taskId}`],
               expectedVersion: task.version,
-              input: normalized,
+              input: patch,
               operationId,
               taskId,
               type: 'task.update',
@@ -931,6 +973,7 @@ function useCleaningQueueControls(input: {
     scopeIdentity,
     value: emptyCounts,
   })
+  const [blockedRetryScope, setBlockedRetryScope] = useState<string>()
   const [drainingState, setDrainingState] = useState({
     scopeIdentity,
     value: false,
@@ -956,6 +999,7 @@ function useCleaningQueueControls(input: {
   const commitCounts = useCallback(
     (value: CleaningOfflineQueueCounts) => {
       if (isCurrentScope()) {
+        if (!value.conflicted) setBlockedRetryScope(undefined)
         setCountsState((current) =>
           current.scopeIdentity === scopeIdentity &&
           current.value.conflicted === value.conflicted &&
@@ -1044,16 +1088,26 @@ function useCleaningQueueControls(input: {
     await refreshCounts()
   }, [actorUserId, queryClient, refreshCounts, workspaceId])
   const refreshAndRetryConflicts = useCallback(async () => {
-    if (!api || !canDrain) {
+    if (!api || !canDrain || navigator.onLine === false) {
       await refreshCounts()
       return null
     }
 
-    await queryClient.refetchQueries({
-      exact: true,
-      queryKey: cleaningQueryKey(workspaceId, actorUserId),
-    })
-    await retryConflictedCleaningMutations(workspaceId, actorUserId)
+    const queryKey = cleaningQueryKey(workspaceId, actorUserId)
+    await queryClient.refetchQueries({ exact: true, queryKey })
+    if (
+      !isCurrentScope() ||
+      queryClient.getQueryState(queryKey)?.status !== 'success'
+    )
+      return null
+    const retried = await retryConflictedCleaningMutations(
+      workspaceId,
+      actorUserId,
+    )
+    if (isCurrentScope())
+      setBlockedRetryScope(
+        retried < counts.conflicted ? scopeIdentity : undefined,
+      )
     await hydrateCleaningQueriesFromCache(queryClient, {
       actorUserId,
       workspaceId,
@@ -1063,9 +1117,12 @@ function useCleaningQueueControls(input: {
     actorUserId,
     api,
     canDrain,
+    counts.conflicted,
     drain,
+    isCurrentScope,
     queryClient,
     refreshCounts,
+    scopeIdentity,
     workspaceId,
   ])
 
@@ -1109,6 +1166,7 @@ function useCleaningQueueControls(input: {
     ...counts,
     canWriteFromSession: canQueueWrites,
     canQueueWrites: canQueueWrites && storageHealth === 'ready',
+    conflictRetryBlocked: blockedRetryScope === scopeIdentity,
     discardConflicts,
     isDraining,
     refreshAndRetryConflicts,
@@ -1473,11 +1531,15 @@ function requireCurrentCleaningPlan(
 function requireCleaningZone(
   plan: CleaningListResponse,
   zoneId: string,
+  expectedVersion?: number,
 ): CleaningZoneRecord {
   const zone = plan.zones.find((item) => item.id === zoneId)
 
   if (!zone) {
     throw new Error('Зона уборки больше недоступна.')
+  }
+  if (expectedVersion !== undefined && expectedVersion !== zone.version) {
+    throw new Error('Зона изменилась. Откройте её заново перед сохранением.')
   }
 
   return zone
@@ -1486,11 +1548,15 @@ function requireCleaningZone(
 function requireCleaningTask(
   plan: CleaningListResponse,
   taskId: string,
+  expectedVersion?: number,
 ): CleaningTaskRecord {
   const task = plan.tasks.find((item) => item.id === taskId)
 
   if (!task) {
     throw new Error('Задача уборки больше недоступна.')
+  }
+  if (expectedVersion !== undefined && expectedVersion !== task.version) {
+    throw new Error('Задача изменилась. Откройте её заново перед сохранением.')
   }
 
   return task
@@ -1513,7 +1579,7 @@ function createInitialCleaningState(
   }
 }
 
-async function hydrateCleaningQueriesFromCache(
+export async function hydrateCleaningQueriesFromCache(
   queryClient: QueryClient,
   context: Pick<CleaningApiContext, 'actorUserId' | 'workspaceId'>,
 ): Promise<CleaningListResponse> {
@@ -1530,6 +1596,15 @@ async function hydrateCleaningQueriesFromCache(
     cleaningQueryKey(context.workspaceId, context.actorUserId),
     cached.data,
   )
+  await hydrateCleaningDaysFromCache(queryClient, context, cached.data)
+  return cached.data
+}
+
+export async function hydrateCleaningDaysFromCache(
+  queryClient: QueryClient,
+  context: Pick<CleaningApiContext, 'actorUserId' | 'workspaceId'>,
+  plan?: CleaningListResponse,
+) {
   const days = queryClient.getQueriesData<CleaningTodayResponse>({
     queryKey: [
       ...cleaningQueryKey(context.workspaceId, context.actorUserId),
@@ -1546,13 +1621,11 @@ async function hydrateCleaningQueriesFromCache(
       )
       queryClient.setQueryData<CleaningTodayResponse>(key, (latest) =>
         latest
-          ? (day?.data ?? projectCleaningToday(latest, cached.data))
+          ? (day?.data ?? (plan ? projectCleaningToday(latest, plan) : latest))
           : undefined,
       )
     }),
   )
-
-  return cached.data
 }
 
 export function canSessionWriteCleaning(

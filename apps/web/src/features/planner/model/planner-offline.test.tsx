@@ -95,7 +95,12 @@ describe('usePlannerOfflineSync cache hydration', () => {
         status: 403,
       }),
     )
-    renderHook(() => usePlannerOfflineSync({ ...params, plannerApi }))
+    vi.spyOn(plannerApi, 'watchWorkspaceChanges').mockRejectedValue(
+      new Error('Offline'),
+    )
+    renderHook(() =>
+      usePlannerOfflineSync({ ...params, plannerApi, taskEventCursor: 0 }),
+    )
 
     await waitFor(() => {
       expect(invalidate).toHaveBeenCalledWith(
@@ -177,6 +182,7 @@ function createSyncParams(
     setMutationErrorMessage: vi.fn(),
     sphereQueryKey: ['planner', 'spheres', 'workspace-1', 1],
     spheres: undefined,
+    taskEventCursor: null,
     taskQueryKey: ['planner', 'tasks', 'workspace-1', 1],
     taskTemplateQueryKey: ['planner', 'task-templates', 'workspace-1', 1],
     taskTemplates: undefined,

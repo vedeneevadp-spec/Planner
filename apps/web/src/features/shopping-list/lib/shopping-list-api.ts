@@ -1,5 +1,6 @@
 import {
   chaosInboxCreatedRecordResponseSchema,
+  type ChaosInboxDeleteQuery,
   type ChaosInboxItemRecord,
   chaosInboxItemRecordSchema,
   type ChaosInboxItemUpdateInput,
@@ -68,7 +69,7 @@ export interface ShoppingListApiClient {
     input: string | ShoppingListItemCreateInput,
   ) => Promise<ChaosInboxItemRecord>
   listItems: (signal?: RequestSignal) => Promise<ChaosInboxItemRecord[]>
-  removeItem: (itemId: string) => Promise<void>
+  removeItem: (itemId: string, query: ChaosInboxDeleteQuery) => Promise<void>
   updateItem: (
     itemId: string,
     input: ChaosInboxItemUpdateInput,
@@ -138,9 +139,10 @@ export function createShoppingListApiClient(
         },
       )
     },
-    removeItem(itemId) {
+    removeItem(itemId, query) {
       return request<void>({
         method: 'DELETE',
+        query,
         path: `/api/v1/chaos-inbox/${encodeURIComponent(itemId)}`,
         writeAccess: true,
       })

@@ -18,6 +18,7 @@ export {
   isActiveShoppingListTextItem,
 } from './lib/shopping-list-text'
 export {
+  applyShoppingChange,
   isShoppingListItemCompleted,
   type ShoppingListItem,
   type ShoppingListItemDraft,

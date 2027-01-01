@@ -276,6 +276,14 @@ export function SelfCarePage() {
   }, [hasActiveTabData])
 
   function setActiveTab(tab: SelfCareTab) {
+    if (
+      activeTab === 'settings' &&
+      tab !== activeTab &&
+      updateSettingsMutation.isError
+    ) {
+      updateSettingsMutation.reset()
+      setFormError(null)
+    }
     setSearchParams(getSelfCareTabSearchParams(searchParams, tab), {
       replace: true,
     })
@@ -454,6 +462,7 @@ export function SelfCarePage() {
   }
 
   function closeCompletionEditDialog(): void {
+    if (updateCompletionMutation.isError) updateCompletionMutation.reset()
     setFormError(null)
     setCompletionEditDialogEntry(null)
   }
@@ -705,6 +714,7 @@ export function SelfCarePage() {
     void updateCompletionMutation
       .mutateAsync({
         completionId: completionEditDialogEntry.id,
+        expectedVersion: completionEditDialogEntry.version,
         input,
       })
       .then(() => {
@@ -744,9 +754,20 @@ export function SelfCarePage() {
       return { ...current, [draftKey]: stepIds }
     })
     void upsertRitualStepDraftMutation
-      .mutateAsync(buildRitualStepDraftInput(entry, todayKey, stepIds))
+      .mutateAsync({
+        ...buildRitualStepDraftInput(entry, todayKey, stepIds),
+        changedStepId: stepId,
+      })
       .catch((error: unknown) => {
         setFormError(getSelfCareErrorMessage(error))
+      })
+      .finally(() => {
+        setRitualStepDraftOverrides((current) => {
+          if (current[draftKey] !== stepIds) return current
+          const next = { ...current }
+          delete next[draftKey]
+          return next
+        })
       })
   }
 
@@ -777,17 +798,17 @@ export function SelfCarePage() {
 
     void (async () => {
       const input = buildCompletionInput(entry)
-      const ritualSteps = buildRitualStepCompletionInput(
-        entry,
-        getRitualStepDraft(ritualStepDrafts, entry, todayKey),
-      )
+      const draft = getRitualStepDraft(ritualStepDrafts, entry, todayKey)
+      const ritualInput = {
+        ...input,
+        steps: buildRitualStepCompletionInput(entry, draft),
+        ...(entry.steps.length > 0 &&
+          !draft && { completeAllSteps: true as const }),
+      }
 
       if (entry.occurrence) {
         await completeOccurrenceMutation.mutateAsync({
-          input: {
-            ...input,
-            steps: ritualSteps,
-          },
+          input: ritualInput,
           occurrenceId: entry.occurrence.id,
         })
         clearRitualStepDraft(entry)
@@ -811,7 +832,7 @@ export function SelfCarePage() {
       }
 
       await completeItemNowMutation.mutateAsync({
-        input: { ...input, steps: ritualSteps },
+        input: ritualInput,
         itemId: entry.item.id,
       })
       clearRitualStepDraft(entry)

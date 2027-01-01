@@ -39,6 +39,52 @@ void describe('JwtRequestAuthenticator', () => {
     assert.equal(authContext.claims.email, 'user@example.com')
   })
 
+  void it('groups simultaneous reads only within one session and rechecks revocation', async (t) => {
+    const current = createRequest(
+      await createAccessToken('22222222-2222-4222-8222-222222222222'),
+    )
+    const other = createRequest(
+      await createAccessToken('33333333-3333-4333-8333-333333333333'),
+    )
+    let active = true
+    let checks = 0
+    const authenticator = new JwtRequestAuthenticator(jwtConfig, {
+      isSessionActive: () => {
+        checks++
+        return Promise.resolve(active)
+      },
+    })
+    const read = (request: FastifyRequest) =>
+      authenticator.authenticate(request, { batchSessionCheck: true })
+    // Let the real signature checks finish together, even on a busy runner.
+    const requests = [current, other, current, current]
+    const verify = crypto.subtle.verify.bind(crypto.subtle)
+    let remaining = requests.length
+    let release: () => void
+    const ready = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    t.mock.method(
+      crypto.subtle,
+      'verify',
+      async (...args: Parameters<typeof verify>) => {
+        const valid = await verify(...args)
+        if (--remaining === 0) release()
+        await ready
+        return valid
+      },
+      { times: requests.length },
+    )
+    await Promise.all(requests.map(read))
+    assert.equal(checks, 2)
+    active = false
+    await assert.rejects(
+      read(current),
+      (error) => error instanceof HttpError && error.statusCode === 401,
+    )
+    assert.equal(checks, 3)
+  })
+
   void it('rejects a cryptographically valid token after its session is revoked', async () => {
     const accessToken = await createAccessToken(
       '22222222-2222-4222-8222-222222222222',

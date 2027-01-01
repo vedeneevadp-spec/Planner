@@ -41,7 +41,7 @@ void after(async () => {
   }
 })
 
-void test('PostgresSelfCareRepository shares timezone and DST rules between generated and manual occurrences', async () => {
+async function createMeasuredRepository() {
   const actorUserId = randomUUID()
   const workspace = await seedRepositoryContractWorkspace(connection, {
     userId: actorUserId,
@@ -69,7 +69,59 @@ void test('PostgresSelfCareRepository shares timezone and DST rules between gene
       return Promise.resolve(args.result)
     },
   })
-  const repository = new PostgresSelfCareRepository(db)
+  return {
+    context,
+    repository: new PostgresSelfCareRepository(db),
+    count: () => statements,
+  }
+}
+
+void test('concurrent self-care views share one read and include newly generated occurrences', async () => {
+  const { context, repository, count } = await createMeasuredRepository()
+  try {
+    await repository.createItem({
+      context,
+      input: selfCareItemInputSchema.parse({
+        type: 'ritual',
+        category: 'health',
+        title: 'Вода',
+        steps: [{ title: 'Стакан', order: 0 }],
+        scheduleRule: { repeatKind: 'daily', startDate: '2026-03-01' },
+      }),
+    })
+    const date = '2026-03-02'
+    const plan = { context, from: date, to: '2026-04-16' }
+    await repository.generateOccurrences({
+      context,
+      from: '2026-03-01',
+      to: '2026-03-01',
+    })
+    const before = count()
+    const [list, schedule, today] = await Promise.all([
+      repository.listItems(context),
+      repository.getPlan(plan),
+      repository.getDashboard({ context, date }),
+    ])
+    const reads = count() - before
+    assert.equal(schedule.occurrences.length, 46)
+    assert.equal(
+      today.todayItems[0]?.occurrence?.id,
+      schedule.occurrences[0]?.occurrence?.id,
+    )
+    assert.deepEqual(list, await repository.listItems(context))
+    assert.deepEqual(schedule, await repository.getPlan(plan))
+    const refreshed = await repository.getDashboard({ context, date })
+    assert.deepEqual(today.overdueItems, refreshed.overdueItems)
+    assert.deepEqual(today.todayItems, refreshed.todayItems)
+    assert.ok(reads <= 22, `expected one batch, got ${reads} SQL statements`)
+  } finally {
+    await cleanupRepositoryContractUsers(connection, [context.actorUserId])
+  }
+})
+
+void test('PostgresSelfCareRepository shares timezone and DST rules between generated and manual occurrences', async () => {
+  const { context, repository, count } = await createMeasuredRepository()
+  const { actorUserId } = context
   try {
     const habit = await repository.createItem({
       context,
@@ -85,20 +137,20 @@ void test('PostgresSelfCareRepository shares timezone and DST rules between gene
         },
       }),
     })
-    statements = 0
+    const marchStart = count()
     const march = await repository.generateOccurrences({
       context,
       from: '2026-03-01',
       to: '2026-03-31',
     })
-    const monthStatements = statements
+    const monthStatements = count() - marchStart
     assert.equal(march.length, 31)
     assert.equal(
       march.find((entry) => entry.scheduledFor === '2026-03-29')?.dueAt,
       '2026-03-29T01:00:00.000Z',
     )
 
-    statements = 0
+    const octoberStart = count()
     const october = await repository.generateOccurrences({
       context,
       from: '2026-10-25',
@@ -106,7 +158,7 @@ void test('PostgresSelfCareRepository shares timezone and DST rules between gene
     })
     // A month must use the same query count as one day: no per-occurrence
     // database calls to convert wall-clock times after JS has converted them.
-    assert.equal(monthStatements, statements)
+    assert.equal(monthStatements, count() - octoberStart)
     assert.equal(october[0]?.dueAt, '2026-10-25T00:30:00.000Z')
     assert.equal(october[0]?.itemId, habit.id)
 

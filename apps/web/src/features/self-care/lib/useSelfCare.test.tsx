@@ -43,6 +43,7 @@ import {
 } from 'vitest'
 
 import {
+  applyCachedSelfCareChange,
   clearSelfCareOfflineWorkspaceData,
   createSelfCareCacheKey,
   enqueueSelfCareOfflineMutation,
@@ -57,6 +58,7 @@ import {
   saveCachedSelfCareRead,
 } from './offline-self-care-store'
 import { type SelfCareApiClient, SelfCareApiError } from './self-care-api'
+import { rebaseSelfCareCommand } from './self-care-query-runtime'
 
 interface SessionFeatureReadinessStub {
   apiConfig: {
@@ -133,6 +135,7 @@ const OCCURRENCE_ID = 'self-care-occurrence-1'
 const COMPLETION_ID = 'self-care-completion-1'
 const CLIENT_TIME_ZONE = 'Europe/Astrakhan'
 const DATE = '2026-06-18'
+const SETTINGS_UPDATE = { currency: 'USD', expectedVersion: 5 }
 const UUID_V7_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
@@ -185,6 +188,149 @@ describe('self-care persistent reads and offline commands', () => {
       expect(result.current.fetchStatus).toBe('idle')
       expect(result.current.error).toBeNull()
       expect(mocks.createSelfCareSyncClient).not.toHaveBeenCalled()
+    })
+
+    it('переносит новое название в кэш по версии и сохраняет порядок карточек', async () => {
+      const dashboard = createDashboard()
+      const other = createEntry()
+      other.item = createItem({ id: 'other', title: 'Сон' })
+      dashboard.todayItems.push(other)
+      const key = createSelfCareCacheKey('dashboard', [DATE])
+      await saveCachedSelfCareRead(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        'dashboard',
+        key,
+        dashboard,
+      )
+      const rename = (version: number) =>
+        applyCachedSelfCareChange(WORKSPACE_ID, ACTOR_USER_ID, {
+          id: ITEM_ID,
+          title: 'Чай',
+          version,
+          updatedAt: '2026-06-18T10:00:00.000Z',
+        })
+      expect(await rename(9)).toBe(false)
+      expect(await rename(8)).toEqual(new Set())
+      expect(await rename(7)).toBe(false)
+      const cached = await loadCachedSelfCareRead<SelfCareDashboardResponse>(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        key,
+      )
+      expect(cached?.data.todayItems.map(({ item }) => item.title)).toEqual([
+        'Сон',
+        'Чай',
+      ])
+    })
+
+    it('обновляет только нужный черновик ритуала и отклоняет старую версию', async () => {
+      const key = createSelfCareCacheKey('ritual-step-drafts', [DATE])
+      const draft = {
+        date: DATE,
+        itemId: ITEM_ID,
+        occurrenceId: OCCURRENCE_ID,
+        stepIds: ['a'],
+        version: 1,
+      }
+      const other = { ...draft, occurrenceId: null }
+      await saveCachedSelfCareRead(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        'ritual-step-drafts',
+        key,
+        {
+          date: DATE,
+          drafts: [other],
+        },
+      )
+      const next = { ...draft, stepIds: [], version: 2 }
+      const apply = (value: typeof draft) =>
+        applyCachedSelfCareChange(WORKSPACE_ID, ACTOR_USER_ID, { draft: value })
+      expect(await apply(draft)).toEqual(new Set())
+      expect(await apply(next)).toEqual(new Set())
+      expect(await apply(draft)).toBe(false)
+      expect(
+        await loadCachedSelfCareRead(WORKSPACE_ID, ACTOR_USER_ID, key),
+      ).toMatchObject({
+        data: { drafts: [other, next] },
+      })
+    })
+
+    it('добавляет выполнение в историю по местной дате только при совпадении версии', async () => {
+      const history = createSelfCareCacheKey('history', [DATE, DATE])
+      await saveCachedSelfCareRead(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        'history',
+        history,
+        { completions: [] },
+      )
+      await saveCachedSelfCareRead(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        'dashboard',
+        createSelfCareCacheKey('dashboard', [DATE]),
+        createDashboard(),
+      )
+      const completion = createCompletion({
+        occurrenceId: OCCURRENCE_ID,
+        completedAt: '2026-06-17T22:00:00Z',
+      })
+      const apply = (expectedVersion: number) =>
+        applyCachedSelfCareChange(
+          WORKSPACE_ID,
+          ACTOR_USER_ID,
+          { completion, expectedVersion },
+          CLIENT_TIME_ZONE,
+        )
+      const read = () =>
+        loadCachedSelfCareRead(WORKSPACE_ID, ACTOR_USER_ID, history)
+      expect(await apply(3)).toBe(false)
+      expect(await read()).toMatchObject({ data: { completions: [] } })
+      expect(await apply(4)).toEqual(new Set())
+      expect(await read()).toMatchObject({
+        data: { completions: [completion] },
+      })
+    })
+
+    it('не блокирует текущий день из-за пропущенной версии в кэше другого дня', async () => {
+      const tomorrow = '2026-06-19'
+      for (const date of [DATE, tomorrow]) {
+        const data = createDashboard()
+        data.date = date
+        if (date === tomorrow) data.todayItems[0]!.item.version = 6
+        await saveCachedSelfCareRead(
+          WORKSPACE_ID,
+          ACTOR_USER_ID,
+          'dashboard',
+          createSelfCareCacheKey('dashboard', [date]),
+          data,
+        )
+      }
+      const stale = await applyCachedSelfCareChange(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        {
+          id: ITEM_ID,
+          title: 'Чай',
+          version: 8,
+          updatedAt: '2026-06-18T10:00:00.000Z',
+        },
+      )
+      const item = async (date: string) =>
+        (
+          await loadCachedSelfCareRead<SelfCareDashboardResponse>(
+            WORKSPACE_ID,
+            ACTOR_USER_ID,
+            createSelfCareCacheKey('dashboard', [date]),
+          )
+        )?.data.todayItems[0]?.item
+      expect(await item(DATE)).toMatchObject({ title: 'Чай', version: 8 })
+      expect(await item(tomorrow)).toMatchObject({ version: 6 })
+      expect(stale).toEqual(
+        new Set([createSelfCareCacheKey('dashboard', [tomorrow])]),
+      )
     })
 
     it('loads and persists the dashboard through the confirmed actor config', async () => {
@@ -256,6 +402,119 @@ describe('self-care persistent reads and offline commands', () => {
       } finally {
         nowSpy.mockRestore()
       }
+    })
+
+    it('сохраняет переименование во время отправки шагов и принимает задержанный ответ со списком', async () => {
+      seedSelfCareSource(queryClient)
+      const step = {
+        date: DATE,
+        itemId: 'ritual-2',
+        occurrenceId: null,
+        stepIds: ['a'],
+      }
+      const response = createDeferred<void>()
+      vi.mocked(selfCareApi.executeOfflineCommand).mockImplementation(
+        async ({ operationId }) => {
+          await response.promise
+          return {
+            operationId,
+            replayed: false,
+            result: {
+              kind: 'ritual_step_drafts',
+              value: { date: DATE, drafts: [{ ...step, version: 1 }] },
+            },
+          }
+        },
+      )
+      await runMutation(queryClient, useUpsertSelfCareRitualStepDraft, {
+        ...step,
+        changedStepId: 'a',
+      })
+      await waitFor(() =>
+        expect(selfCareApi.executeOfflineCommand).toHaveBeenCalled(),
+      )
+      const item = createItem({ title: 'Чай', version: 8 })
+      const edit = {
+        id: item.id,
+        title: item.title,
+        version: item.version,
+        updatedAt: item.updatedAt,
+      }
+      const now = vi.spyOn(Date, 'now').mockReturnValue(100)
+      try {
+        const applied = await applyCachedSelfCareChange(
+          WORKSPACE_ID,
+          ACTOR_USER_ID,
+          edit,
+        )
+        now.mockReturnValue(200)
+        response.resolve()
+        await waitFor(async () =>
+          expect(
+            await listSelfCareOfflineMutations(WORKSPACE_ID, ACTOR_USER_ID),
+          ).toEqual([]),
+        )
+        expect(applied).toEqual(new Set())
+        const list = {
+          ...createList(),
+          items: [{ ...item, title: 'Зелёный чай', version: 9 }],
+        }
+        const saved = await saveCachedSelfCareRead(
+          WORKSPACE_ID,
+          ACTOR_USER_ID,
+          'items',
+          createSelfCareCacheKey('items'),
+          list,
+          undefined,
+          undefined,
+          150,
+        )
+        expect(saved.data.items[0]?.title).toBe('Зелёный чай')
+      } finally {
+        now.mockRestore()
+      }
+    })
+
+    it('получает настройки после двух подтверждений правок во время чтения', async () => {
+      const dashboard = createDashboard()
+      const settings = createSettings({ currency: 'EUR' })
+      const current = (title: string, version: number) => ({
+        ...dashboard,
+        settings,
+        todayItems: [
+          { ...createEntry(), item: createItem({ title, version }) },
+        ],
+      })
+      const confirm = (title: string, version: number) =>
+        applyCachedSelfCareChange(WORKSPACE_ID, ACTOR_USER_ID, {
+          id: ITEM_ID,
+          title,
+          version,
+          updatedAt: dashboard.todayItems[0]!.item.updatedAt,
+        })
+      const read = vi
+        .mocked(selfCareApi.getDashboard)
+        .mockResolvedValueOnce(dashboard)
+        .mockImplementationOnce(async () => {
+          await confirm('Чай', 8)
+          return { ...dashboard, settings }
+        })
+        .mockImplementationOnce(async () => {
+          await confirm('Зелёный чай', 9)
+          return current('Чай', 8)
+        })
+        .mockResolvedValueOnce(current('Зелёный чай', 9))
+      const { result } = renderHook(() => useSelfCareDashboard(DATE), {
+        wrapper: createQueryWrapper(queryClient),
+      })
+      await waitFor(() => expect(result.current.data).toEqual(dashboard))
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['self-care'] })
+      })
+      await waitFor(() =>
+        expect(result.current.data).toEqual(current('Зелёный чай', 9)),
+      )
+      expect(read).toHaveBeenCalledTimes(4)
     })
 
     it('keeps an acknowledged pause when an earlier dashboard response arrives late', async () => {
@@ -394,7 +653,7 @@ describe('self-care persistent reads and offline commands', () => {
         wrapper: createQueryWrapper(queryClient),
       })
       await act(async () => {
-        await settingsMutation.result.current.mutateAsync({ currency: 'USD' })
+        await settingsMutation.result.current.mutateAsync(SETTINGS_UPDATE)
       })
 
       expect(dashboardHook.result.current.lastSuccessfulSyncAt).toBe(
@@ -453,7 +712,7 @@ describe('self-care persistent reads and offline commands', () => {
 
       await act(async () => {
         await expect(
-          mutation.result.current.mutateAsync({ currency: 'USD' }),
+          mutation.result.current.mutateAsync(SETTINGS_UPDATE),
         ).rejects.toMatchObject({ name: 'SelfCareApiUnavailableError' })
       })
       expect(selfCareApi.executeOfflineCommand).not.toHaveBeenCalled()
@@ -515,6 +774,14 @@ describe('self-care persistent reads and offline commands', () => {
         itemId: ITEM_ID,
         type: 'complete_item_now',
       })
+      expect(
+        await applyCachedSelfCareChange(WORKSPACE_ID, ACTOR_USER_ID, {
+          id: ITEM_ID,
+          title: 'На другом устройстве',
+          version: 8,
+          updatedAt: '2026-06-18T10:00:00.000Z',
+        }),
+      ).toBe(false)
       expect(
         queryClient.getQueryData(selfCareDashboardQueryKey(OWNER_ID, DATE)),
       ).toBeDefined()
@@ -793,8 +1060,12 @@ describe('self-care persistent reads and offline commands', () => {
       expect(selfCareApi.executeOfflineCommand).not.toHaveBeenCalled()
     })
 
-    it('records one completion and resolves before the stalled request', async () => {
+    it('записывает выполнение один раз и сохраняет переименование другой привычки до ответа', async () => {
       seedSelfCareSource(queryClient)
+      const other = createItem({ id: 'other', title: 'Йога' })
+      const list = createList()
+      list.items.push(other)
+      queryClient.setQueryData(selfCareItemsQueryKey(OWNER_ID), list)
       const response =
         createDeferred<
           Awaited<ReturnType<SelfCareApiClient['executeOfflineCommand']>>
@@ -839,6 +1110,16 @@ describe('self-care persistent reads and offline commands', () => {
       )
       expect(queued).toBeDefined()
 
+      const rename = await applyCachedSelfCareChange(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        {
+          id: other.id,
+          version: other.version + 1,
+          title: 'Танцы',
+          updatedAt: other.updatedAt,
+        },
+      )
       requestReleased = true
       response.resolve({
         operationId: request!.operationId,
@@ -850,6 +1131,15 @@ describe('self-care persistent reads and offline commands', () => {
           await listSelfCareOfflineMutations(WORKSPACE_ID, ACTOR_USER_ID),
         ).toEqual([])
       })
+      expect(rename).toEqual(new Set())
+      const cached = await loadCachedSelfCareRead<SelfCareListResponse>(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        createSelfCareCacheKey('items'),
+      )
+      expect(
+        cached?.data.items.find((item) => item.id === other.id)?.title,
+      ).toBe('Танцы')
     })
   })
 
@@ -883,7 +1173,7 @@ describe('self-care persistent reads and offline commands', () => {
         })
         await act(async () => {
           await expect(
-            mutation.result.current.mutateAsync({ currency: 'USD' }),
+            mutation.result.current.mutateAsync(SETTINGS_UPDATE),
           ).resolves.toMatchObject({
             settings: { currency: 'USD', version: 6 },
           })
@@ -1037,9 +1327,7 @@ describe('self-care persistent reads and offline commands', () => {
 
       try {
         act(() => {
-          pendingMutation = mutation.result.current.mutateAsync({
-            currency: 'USD',
-          })
+          pendingMutation = mutation.result.current.mutateAsync(SETTINGS_UPDATE)
         })
         await probeTransaction.committed
 
@@ -1108,7 +1396,7 @@ describe('self-care persistent reads and offline commands', () => {
       try {
         await act(async () => {
           await expect(
-            mutation.result.current.mutateAsync({ currency: 'USD' }),
+            mutation.result.current.mutateAsync(SETTINGS_UPDATE),
           ).rejects.toBeInstanceOf(SelfCareApiUnavailableError)
         })
         if (!cleanup.promise) {
@@ -1152,7 +1440,7 @@ describe('self-care persistent reads and offline commands', () => {
       })
       await act(async () => {
         await expect(
-          mutation.result.current.mutateAsync({ currency: 'USD' }),
+          mutation.result.current.mutateAsync(SETTINGS_UPDATE),
         ).resolves.toMatchObject({ settings: { currency: 'USD', version: 6 } })
       })
 
@@ -1221,6 +1509,7 @@ describe('self-care persistent reads and offline commands', () => {
       await act(async () => {
         await hooks.result.current.update.mutateAsync({
           completionId: optimisticCompletion!.id,
+          expectedVersion: optimisticCompletion!.version,
           input: { note: 'Уточнённая запись' },
         })
       })
@@ -1331,7 +1620,7 @@ describe('self-care persistent reads and offline commands', () => {
           wrapper: createQueryWrapper(queryClient),
         })
         await act(async () => {
-          await mutation.result.current.mutateAsync({ currency: 'USD' })
+          await mutation.result.current.mutateAsync(SETTINGS_UPDATE)
         })
       } finally {
         if (descriptor) {
@@ -1344,6 +1633,41 @@ describe('self-care persistent reads and offline commands', () => {
         .calls[0]?.[0]
       expect(directRequest?.clientTimeZone).toBe(CLIENT_TIME_ZONE)
       expect(directRequest?.command.type).toBe('update_settings')
+      expect(
+        await listSelfCareOfflineMutations(WORKSPACE_ID, ACTOR_USER_ID),
+      ).toEqual([])
+    })
+
+    it('не заменяет версию открытой формы новой версией из кэша', async () => {
+      seedSelfCareSource(queryClient)
+      await expect(
+        runMutation(queryClient, useUpdateSelfCareItem, {
+          input: { title: 'Черновик', expectedVersion: 6 },
+          itemId: ITEM_ID,
+        }),
+      ).rejects.toThrow(/изменилась/)
+      expect(
+        await listSelfCareOfflineMutations(WORKSPACE_ID, ACTOR_USER_ID),
+      ).toEqual([])
+    })
+
+    it('не ставит устаревшие правки истории и настроек в очередь после синхронизации', async () => {
+      seedSelfCareSource(queryClient)
+      await expect(
+        runMutation(queryClient, useUpdateSelfCareCompletion, {
+          completionId: COMPLETION_ID,
+          expectedVersion: 2,
+          input: { durationMinutes: 25, note: 'Старая запись' },
+        }),
+      ).rejects.toThrow(/изменилась/)
+      await expect(
+        runMutation(queryClient, useUpdateSelfCareSettings, {
+          currency: 'USD',
+          expectedVersion: 4,
+          showAppointmentsInCalendar: false,
+        }),
+      ).rejects.toThrow(/изменились/)
+      expect(selfCareApi.executeOfflineCommand).not.toHaveBeenCalled()
       expect(
         await listSelfCareOfflineMutations(WORKSPACE_ID, ACTOR_USER_ID),
       ).toEqual([])
@@ -1396,6 +1720,392 @@ describe('self-care persistent reads and offline commands', () => {
       ).toEqual([expect.objectContaining({ id: COMPLETION_ID })])
     })
 
+    it('при сверке карточки сохраняет чужое описание и не затирает спорное название', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      await runMutation(queryClient, useUpdateSelfCareItem, {
+        entry: createEntry(),
+        itemId: ITEM_ID,
+        input: { title: 'Вода утром', description: '', expectedVersion: 7 },
+        scheduleInput: createScheduleInput(),
+      })
+      const [edit] = await listSelfCareOfflineMutations(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+      )
+      const retry = (title: string, occurrence = createOccurrence()) =>
+        rebaseSelfCareCommand(
+          edit!,
+          {
+            actorUserId: ACTOR_USER_ID,
+            plan: createPlan([createEntry({ occurrence })]),
+            list: {
+              ...createList(),
+              items: [
+                createItem({ title, description: 'С телефона', version: 8 }),
+              ],
+            },
+            occurredAt: edit!.occurredAt,
+            workspaceId: WORKSPACE_ID,
+          },
+          new Map(),
+        )
+      expect(retry('Вода')).toMatchObject({
+        expectedVersion: 8,
+        input: { title: 'Вода утром', description: 'С телефона' },
+      })
+      expect(retry('Новое название')).toBeNull()
+      expect(
+        retry(
+          'Вода',
+          createOccurrence({ version: 5, reminderOffsetsMinutes: [15] }),
+        ),
+      ).toBeNull()
+    })
+
+    it('при сверке истории меняет длительность, сохраняя новый комментарий', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      await runMutation(queryClient, useUpdateSelfCareCompletion, {
+        completionId: COMPLETION_ID,
+        expectedVersion: 3,
+        input: { durationMinutes: 25, note: 'Ранее' },
+      })
+      const [edit] = await listSelfCareOfflineMutations(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+      )
+      const retry = (durationMinutes: number | null) =>
+        rebaseSelfCareCommand(
+          edit!,
+          {
+            actorUserId: ACTOR_USER_ID,
+            history: {
+              ...createHistory(),
+              completions: [
+                createCompletion({
+                  durationMinutes,
+                  note: 'С телефона',
+                  version: 4,
+                }),
+              ],
+            },
+            occurredAt: edit!.occurredAt,
+            workspaceId: WORKSPACE_ID,
+          },
+          new Map(),
+        )
+      expect(retry(null)).toMatchObject({
+        expectedVersion: 4,
+        input: { durationMinutes: 25, note: 'С телефона' },
+      })
+      expect(retry(25)).toMatchObject({ input: { durationMinutes: 25 } })
+      expect(retry(15)).toBeNull()
+    })
+
+    async function expectLaterEditAfterDiscard({
+      entityType,
+      entityId,
+      scope,
+      parameters,
+      data,
+      version,
+      input,
+    }: {
+      entityType: string
+      entityId: string
+      scope: string
+      parameters?: string[]
+      data: unknown
+      version: number
+      input: unknown
+    }) {
+      const list = () =>
+        listSelfCareOfflineMutations(WORKSPACE_ID, ACTOR_USER_ID)
+      const [first, second] = await list()
+      await markSelfCareOfflineMutationConflicted(
+        first!.id,
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        getSelfCareOfflineWorkspaceWriteGeneration(WORKSPACE_ID),
+        {
+          actualVersion: version,
+          entityId,
+          entityType,
+          expectedVersion:
+            'expectedVersion' in first!.command
+              ? first!.command.expectedVersion
+              : null,
+        },
+        'Конфликт версии',
+      )
+      await saveCachedSelfCareRead(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        scope,
+        createSelfCareCacheKey(scope, parameters),
+        data,
+        '2026-06-19T10:00:00.000Z',
+      )
+      const queue = renderHook(() => useSelfCareOfflineQueue(), {
+        wrapper: createQueryWrapper(queryClient),
+      })
+      await act(() => queue.result.current.discardConflicts())
+      expect(await list()).toMatchObject([
+        {
+          operationId: second!.operationId,
+          status: 'pending',
+          dependsOn: [],
+          command: { expectedVersion: version, input },
+        },
+      ])
+    }
+
+    it('при выборе серверного комментария сохраняет более позднюю правку длительности', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      const edit = (expectedVersion: number, durationMinutes: number | null) =>
+        runMutation(queryClient, useUpdateSelfCareCompletion, {
+          completionId: COMPLETION_ID,
+          expectedVersion,
+          input: { note: 'Локально', durationMinutes },
+        })
+      await edit(3, null)
+      await edit(4, 35)
+      await expectLaterEditAfterDiscard({
+        entityType: 'completion',
+        entityId: COMPLETION_ID,
+        scope: 'history',
+        parameters: ['2026-06-01', '2026-06-30'],
+        data: {
+          ...createHistory(),
+          completions: [createCompletion({ note: 'С телефона', version: 5 })],
+        },
+        version: 5,
+        input: { note: 'С телефона', durationMinutes: 35 },
+      })
+    })
+
+    it('при выборе серверного названия сохраняет последующее описание', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      for (const description of ['', 'После переименования']) {
+        await runMutation(queryClient, useUpdateSelfCareItem, {
+          itemId: ITEM_ID,
+          input: { title: 'Локально', description },
+        })
+      }
+      const item = createItem({ title: 'С телефона', version: 8 })
+      await expectLaterEditAfterDiscard({
+        entityType: 'item',
+        entityId: ITEM_ID,
+        scope: 'items',
+        data: { ...createList(), items: [item] },
+        version: item.version,
+        input: { title: item.title, description: 'После переименования' },
+      })
+    })
+
+    it('при выборе серверной валюты сохраняет последующее отключение календаря', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      await runMutation(queryClient, useUpdateSelfCareSettings, {
+        currency: 'EUR',
+        expectedVersion: 5,
+      })
+      await runMutation(queryClient, useUpdateSelfCareSettings, {
+        currency: 'EUR',
+        showAppointmentsInCalendar: false,
+        expectedVersion: 6,
+      })
+      const data = createSettingsResult('KZT', 6).value
+      await expectLaterEditAfterDiscard({
+        entityType: 'settings',
+        entityId: data.settings.id,
+        scope: 'settings',
+        data,
+        version: 6,
+        input: { currency: 'KZT', showAppointmentsInCalendar: false },
+      })
+    })
+
+    it('при сверке настроек не возвращает старую валюту и не теряет снятую галочку', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      await runMutation(queryClient, useUpdateSelfCareSettings, {
+        currency: 'RUB',
+        expectedVersion: 5,
+        showAppointmentsInCalendar: false,
+        showSelfCareInMainTasks: true,
+      })
+      const [edit] = await listSelfCareOfflineMutations(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+      )
+      const source = {
+        actorUserId: ACTOR_USER_ID,
+        occurredAt: edit!.occurredAt,
+        settings: createSettingsResult('EUR', 6).value,
+        workspaceId: WORKSPACE_ID,
+      }
+      expect(rebaseSelfCareCommand(edit!, source, new Map())).toMatchObject({
+        expectedVersion: 6,
+        input: { currency: 'EUR', showAppointmentsInCalendar: false },
+      })
+      const { editedFrom, ...legacy } = edit!
+      expect(editedFrom).toEqual({ showAppointmentsInCalendar: true })
+      expect(rebaseSelfCareCommand(legacy, source, new Map())).toBeNull()
+    })
+
+    it('завершает ритуал только после сверки шагов и учитывает серверный выбор', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      const key = { date: DATE, itemId: ITEM_ID, occurrenceId: OCCURRENCE_ID }
+      await runMutation(queryClient, useUpsertSelfCareRitualStepDraft, {
+        ...key,
+        changedStepId: 'step-1',
+        stepIds: [],
+      })
+      const steps = ['step-1', 'step-2'].map((stepId) => ({
+        stepId,
+        isDone: false,
+      }))
+      await runMutation(queryClient, useCompleteSelfCareOccurrence, {
+        occurrenceId: OCCURRENCE_ID,
+        input: {
+          ...createRitualCompletionInput('Готово'),
+          completedAt: DATE + 'T09:00:00Z',
+          steps,
+        },
+      })
+      const [draft, completion] = await listSelfCareOfflineMutations(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+      )
+      expect(completion?.dependsOn).toContain(draft!.id)
+      await expectLaterEditAfterDiscard({
+        entityType: 'ritual_step_draft',
+        entityId: ITEM_ID,
+        scope: 'ritual-step-drafts',
+        parameters: [DATE],
+        data: {
+          date: DATE,
+          drafts: [{ ...key, stepIds: ['step-2'], version: 4 }],
+        },
+        version: 4,
+        input: { steps: [steps[0], { stepId: 'step-2', isDone: true }] },
+      })
+    })
+
+    it('при выборе серверных отметок сохраняет следующий шаг ритуала', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      const key = { date: DATE, itemId: ITEM_ID, occurrenceId: OCCURRENCE_ID }
+      await runMutation(queryClient, useUpsertSelfCareRitualStepDraft, {
+        ...key,
+        changedStepId: 'step-1',
+        stepIds: [],
+      })
+      await runMutation(queryClient, useUpsertSelfCareRitualStepDraft, {
+        ...key,
+        changedStepId: 'step-2',
+        stepIds: ['step-2'],
+      })
+      const server = { ...key, stepIds: ['step-1', 'step-3'], version: 3 }
+      const yesterday = '2026-06-17'
+      await saveCachedSelfCareRead(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+        'ritual-step-drafts',
+        createSelfCareCacheKey('ritual-step-drafts', [yesterday]),
+        { date: yesterday, drafts: [] },
+      )
+      await expectLaterEditAfterDiscard({
+        entityType: 'ritual_step_draft',
+        entityId: ITEM_ID,
+        scope: 'ritual-step-drafts',
+        parameters: [DATE],
+        data: { date: DATE, drafts: [server] },
+        version: server.version,
+        input: { ...key, stepIds: [...server.stepIds, 'step-2'] },
+      })
+    })
+
+    it('отправляет старую очередь шагов без конфликта с исходными версиями', async () => {
+      const key = { date: DATE, itemId: ITEM_ID, occurrenceId: OCCURRENCE_ID }
+      const execute = vi.mocked(selfCareApi.executeOfflineCommand)
+      const ids = [generateUuidV7(), generateUuidV7()]
+      for (const [index, operationId] of ids.entries()) {
+        const input = {
+          ...key,
+          stepIds: ['step-1', 'step-2'].slice(0, index + 1),
+        }
+        const result: SelfCareOfflineCommandResult = {
+          kind: 'ritual_step_drafts',
+          value: { date: DATE, drafts: [{ ...input, version: index + 1 }] },
+        }
+        await enqueueSelfCareOfflineMutation({
+          actorUserId: ACTOR_USER_ID,
+          command: {
+            type: 'upsert_ritual_step_draft',
+            expectedVersion: index || null,
+            input,
+          },
+          dependsOn: ids.slice(0, index),
+          occurredAt: '2026-06-18T08:00:00.000Z',
+          operationId,
+          optimisticResult: result,
+          workspaceId: WORKSPACE_ID,
+        })
+        execute.mockResolvedValueOnce({ operationId, replayed: false, result })
+      }
+      const queue = renderHook(() => useSelfCareOfflineQueue(), {
+        wrapper: createQueryWrapper(queryClient),
+      })
+      await act(() => queue.result.current.retry())
+      expect(execute.mock.calls[1]?.[0]).toMatchObject({
+        operationId: ids[1],
+        command: { expectedVersion: 1 },
+      })
+    })
+
+    it('при сверке снимает только выбранную отметку и не подменяет весь ритуал старым черновиком', async () => {
+      browserOnline = false
+      seedSelfCareSource(queryClient)
+      const key = { date: DATE, itemId: ITEM_ID, occurrenceId: OCCURRENCE_ID }
+      await runMutation(queryClient, useUpsertSelfCareRitualStepDraft, {
+        ...key,
+        changedStepId: 'step-1',
+        stepIds: [],
+      })
+      const [queued] = await listSelfCareOfflineMutations(
+        WORKSPACE_ID,
+        ACTOR_USER_ID,
+      )
+      const current = { ...key, stepIds: ['step-1', 'step-2'], version: 3 }
+      const source = {
+        actorUserId: ACTOR_USER_ID,
+        drafts: { date: DATE, drafts: [current] },
+        occurredAt: queued!.occurredAt,
+        workspaceId: WORKSPACE_ID,
+      }
+      expect(rebaseSelfCareCommand(queued!, source, new Map())).toMatchObject({
+        expectedVersion: 3,
+        input: { stepIds: ['step-2'] },
+      })
+      const { changedStepId, ...legacy } = queued!
+      expect(changedStepId).toBe('step-1')
+      expect(rebaseSelfCareCommand(legacy, source, new Map())).toBeNull()
+      // The server may have cleared the whole draft in the meantime.
+      expect(
+        rebaseSelfCareCommand(
+          queued!,
+          { ...source, drafts: { date: DATE, drafts: [] } },
+          new Map(),
+        ),
+      ).toBeNull()
+    })
+
     it('rebases conflicts for retry and lets the user discard a later conflict', async () => {
       seedSelfCareSource(queryClient)
       const conflict = new SelfCareApiError('Конфликт версии', {
@@ -1428,7 +2138,7 @@ describe('self-care persistent reads and offline commands', () => {
 
       await act(async () => {
         await expect(
-          hooks.result.current.mutation.mutateAsync({ currency: 'USD' }),
+          hooks.result.current.mutation.mutateAsync(SETTINGS_UPDATE),
         ).resolves.toMatchObject({ settings: { currency: 'USD' } })
       })
       await waitFor(() => {
@@ -1449,7 +2159,10 @@ describe('self-care persistent reads and offline commands', () => {
 
       await act(async () => {
         await expect(
-          hooks.result.current.mutation.mutateAsync({ currency: 'EUR' }),
+          hooks.result.current.mutation.mutateAsync({
+            currency: 'EUR',
+            expectedVersion: 6,
+          }),
         ).resolves.toMatchObject({ settings: { currency: 'EUR' } })
       })
       await waitFor(() => {
@@ -1938,6 +2651,7 @@ function createCommandScenarios(): CommandScenario[] {
       run: (client) =>
         runMutation(client, useUpdateSelfCareCompletion, {
           completionId: COMPLETION_ID,
+          expectedVersion: 3,
           input: { note: 'Исправлено' },
         }),
       assert: (command) => {
@@ -1954,6 +2668,7 @@ function createCommandScenarios(): CommandScenario[] {
       run: (client) =>
         runMutation(client, useUpdateSelfCareSettings, {
           currency: 'USD',
+          expectedVersion: 5,
           showAppointmentsInCalendar: false,
         }),
       assert: (command) => {
@@ -1968,13 +2683,14 @@ function createCommandScenarios(): CommandScenario[] {
       },
     },
     {
-      name: 'queues ritual draft upsert with its version',
+      name: 'сохраняет отметку другого устройства при добавлении шага из устаревшей карточки',
       run: (client) =>
         runMutation(client, useUpsertSelfCareRitualStepDraft, {
           date: DATE,
           itemId: ITEM_ID,
           occurrenceId: OCCURRENCE_ID,
-          stepIds: ['step-1', 'step-1'],
+          changedStepId: 'step-2',
+          stepIds: ['step-2', 'step-2'],
         }),
       assert: (command) => {
         expect(command).toEqual({
@@ -1983,7 +2699,7 @@ function createCommandScenarios(): CommandScenario[] {
             date: DATE,
             itemId: ITEM_ID,
             occurrenceId: OCCURRENCE_ID,
-            stepIds: ['step-1'],
+            stepIds: ['step-1', 'step-2'],
           },
           type: 'upsert_ritual_step_draft',
         })

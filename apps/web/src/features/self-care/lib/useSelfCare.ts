@@ -32,7 +32,10 @@ import {
   usePlannerTimeZone,
   useSessionFeatureReadiness,
 } from '@/features/session'
-import { useOfflineQueueDrain } from '@/shared/lib/offline-sync'
+import {
+  retryAfterConfirmation,
+  useOfflineQueueDrain,
+} from '@/shared/lib/offline-sync'
 import { addDateDays, getTodayDate } from '@/shared/time/time.service'
 
 import {
@@ -57,7 +60,10 @@ import {
   type SelfCareOptimisticSource,
 } from './self-care-offline-command'
 import { projectSelfCareRead } from './self-care-offline-projection'
-import { drainSelfCareOfflineQueue } from './self-care-offline-sync'
+import {
+  drainSelfCareOfflineQueue,
+  pendingSelfCareSync,
+} from './self-care-offline-sync'
 import type {
   CompletionUpdateVariables,
   CreateFromTemplateVariables,
@@ -73,14 +79,17 @@ import type {
   SelfCareCommandMutationOptions,
 } from './self-care-query-runtime'
 import {
+  buildRitualStepCommand,
   canSessionQueueSelfCare,
   createReplacementScheduleInput,
   createSelfCareQueryOwnerId,
   EMPTY_SELF_CARE_OFFLINE_QUEUE_COUNTS,
   executeSelfCareCommand,
+  finishSelfCareMutation,
   hydrateSelfCareOptimisticSourceFromConfirmedCache,
   hydrateSelfCareQueriesFromCache,
   invalidateMigratedHabitRoutine,
+  isSelfCareFieldEdit,
   normalizeCreateItemVariables,
   normalizeSelfCareItemRelationIds,
   queueSelfCareInvalidationUnlessSkipped,
@@ -355,9 +364,10 @@ export function useSelfCareOfflineQueue() {
         mutation,
         mutation.serverResult,
         context,
+        queryClient,
       )
     }
-  }, [context])
+  }, [context, queryClient])
   const drain = useCallback(async () => {
     if (
       !context.api ||
@@ -381,6 +391,7 @@ export function useSelfCareOfflineQueue() {
             mutation,
             response.result,
             context,
+            queryClient,
           )
         },
         workspaceId: context.storageWorkspaceId,
@@ -407,23 +418,24 @@ export function useSelfCareOfflineQueue() {
         context.storageWorkspaceId,
         context.actorUserId,
       )
-      await Promise.all(
-        mutations
-          .filter(
-            (mutation) => mutation.status === 'conflicted' && matches(mutation),
+      let resume = false
+      for (const mutation of mutations) {
+        if (mutation.status !== 'conflicted' || !matches(mutation)) continue
+        if (isSelfCareFieldEdit(mutation.command)) {
+          if (await finishSelfCareMutation(mutation, context)) resume = true
+        } else {
+          await cancelSelfCareOfflineMutation(
+            mutation.id,
+            context.storageWorkspaceId,
+            context.actorUserId,
           )
-          .map((mutation) =>
-            cancelSelfCareOfflineMutation(
-              mutation.id,
-              context.storageWorkspaceId,
-              context.actorUserId,
-            ),
-          ),
-      )
+        }
+      }
       await hydrateSelfCareQueriesFromCache(queryClient, context)
       await refreshCounts()
+      if (resume) await drain()
     },
-    [context, queryClient, refreshCounts],
+    [context, drain, queryClient, refreshCounts],
   )
   const discardConflicts = useCallback(
     () => discardConflictsMatching(() => true),
@@ -618,7 +630,12 @@ export function useUpdateSelfCareItem() {
     },
     buildCommand: (variables: ItemUpdateVariables, source, occurredAt) => {
       const item = requireSelfCareItemFromSource(source, variables.itemId)
-      const { expectedVersion: _ignored, ...rawInput } = variables.input
+      const { expectedVersion, ...rawInput } = variables.input
+      if (expectedVersion !== undefined && expectedVersion !== item.version) {
+        throw new Error(
+          'Забота изменилась. Открой её заново перед сохранением.',
+        )
+      }
       const input = normalizeSelfCareItemRelationIds(
         rawInput,
         source.list,
@@ -666,9 +683,18 @@ export function useUpdateSelfCareItem() {
         type: 'update_item',
       }
     },
-    getInvalidationOptions: (variables: ItemUpdateVariables) => ({
-      skipInvalidation: variables.skipInvalidation,
-    }),
+    getInvalidationOptions: ({
+      input,
+      scheduleInput,
+      skipInvalidation,
+    }: ItemUpdateVariables) =>
+      !skipInvalidation &&
+      !scheduleInput &&
+      input.isActive !== undefined &&
+      isSelfCareOfflineStorageAvailable() &&
+      Object.keys(input).length === 1
+        ? SELF_CARE_STALE_ONLY_INVALIDATION
+        : { skipInvalidation },
     getPendingKey: (variables: ItemUpdateVariables) =>
       `update_item:${variables.itemId}:${serializeSelfCareCommandKey({
         input: variables.input,
@@ -753,17 +779,14 @@ export function useCompleteSelfCareOccurrence() {
 
 export function useUpsertSelfCareRitualStepDraft() {
   return useSelfCareCommandMutation({
-    buildCommand: (input: SelfCareRitualStepDraftInput, source) => ({
-      expectedVersion:
-        source.drafts?.drafts.find(
-          (draft) =>
-            draft.date === input.date &&
-            draft.itemId === input.itemId &&
-            draft.occurrenceId === input.occurrenceId,
-        )?.version ?? null,
-      input,
-      type: 'upsert_ritual_step_draft',
-    }),
+    buildCommand: (
+      variables: SelfCareRitualStepDraftInput & { changedStepId: string },
+      source,
+    ) => {
+      const { changedStepId, ...input } = variables
+      return buildRitualStepCommand(input, source, changedStepId)
+    },
+    getChangedStepId: ({ changedStepId }) => changedStepId,
     scopes: ['ritual-step-drafts'],
     selectResult: selectRitualStepDraftsResult,
   })
@@ -792,15 +815,18 @@ export function useCompleteSelfCareItemNow() {
 export function useUpdateSelfCareCompletion() {
   return useSelfCareCommandMutation({
     buildCommand: (
-      { completionId, input }: CompletionUpdateVariables,
+      { completionId, expectedVersion, input }: CompletionUpdateVariables,
       source,
-    ) => ({
-      completionId,
-      expectedVersion: requireSelfCareCompletionFromSource(source, completionId)
-        .version,
-      input,
-      type: 'update_completion',
-    }),
+    ) => {
+      const current = requireSelfCareCompletionFromSource(source, completionId)
+      if (current.version !== expectedVersion) {
+        throw new Error(
+          'Запись изменилась. Открой её заново перед сохранением.',
+        )
+      }
+
+      return { completionId, expectedVersion, input, type: 'update_completion' }
+    },
     getPendingKey: ({ completionId, input }) =>
       `update_completion:${completionId}:${serializeSelfCareCommandKey(input)}`,
     scopes: SELF_CARE_COMPLETION_CHANGE_SCOPES,
@@ -960,19 +986,24 @@ export function useScheduleSelfCareItem() {
 
 export function useUpdateSelfCareSettings() {
   return useSelfCareCommandMutation({
-    buildCommand: (input: SelfCareSettingsUpdateInput, source) => {
+    buildCommand: (
+      variables: SelfCareSettingsUpdateInput & { expectedVersion: number },
+      source,
+    ) => {
+      const { expectedVersion, ...input } = variables
       const settings =
         source.settings?.settings ?? source.dashboard?.settings ?? null
 
       if (!settings) {
         throw new SelfCareOfflineBaseUnavailableError()
       }
-
-      return {
-        expectedVersion: settings.version,
-        input,
-        type: 'update_settings',
+      if (settings.version !== expectedVersion) {
+        throw new Error(
+          'Настройки изменились. Открой их заново перед сохранением.',
+        )
       }
+
+      return { expectedVersion, input, type: 'update_settings' }
     },
     scopes: SELF_CARE_SETTINGS_CHANGE_SCOPES,
     selectResult: selectSettingsResult,
@@ -1051,7 +1082,12 @@ function usePersistentSelfCareQuery<TData>(
   ])
   const serverQuery = useQuery({
     enabled: isEnabled,
-    queryFn: async ({ signal }) => {
+    queryFn: async function read(ctx, after = 0): Promise<TData> {
+      const { signal } = ctx
+      const refresh =
+        after > 0 || ctx.client.getQueryState(ctx.queryKey)?.isInvalidated
+      if (refresh) await pendingSelfCareSync(storageWorkspaceId, actorUserId)
+      signal.throwIfAborted()
       const requestStartedAt = Date.now()
       const writeGeneration =
         getSelfCareOfflineWorkspaceWriteGeneration(storageWorkspaceId)
@@ -1069,6 +1105,9 @@ function usePersistentSelfCareQuery<TData>(
           writeGeneration,
           requestStartedAt,
         )
+        const { supersededAt = 0 } = cachedRead
+        if (refresh && supersededAt > after && !signal.aborted)
+          return retryAfterConfirmation(() => read(ctx, supersededAt))
         setSuccessfulSyncState({
           cacheIdentity,
           lastSuccessfulSyncAt: cachedRead.lastSuccessfulSyncAt,
@@ -1199,6 +1238,7 @@ function useSelfCareCommandMutation<TData, TVariables>(
             options.buildCommand(variables, source, occurredAt),
           )
           const result = await executeSelfCareCommand({
+            changedStepId: options.getChangedStepId?.(variables),
             command,
             context,
             occurredAt,

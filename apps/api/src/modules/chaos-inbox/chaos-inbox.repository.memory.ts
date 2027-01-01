@@ -1,3 +1,9 @@
+import {
+  matchesInboxDeletion,
+  matchesInboxUpdate,
+  nextShoppingRevision,
+} from '@planner/contracts'
+
 import { HttpError } from '../../bootstrap/http-error.js'
 import { MemoryTaskRepository, type TaskRepository } from '../tasks/index.js'
 import type {
@@ -17,6 +23,7 @@ import type { ChaosInboxRepository } from './chaos-inbox.repository.js'
 import {
   buildChaosInboxTaskInput,
   createStoredChaosInboxItemRecord,
+  inboxVersionConflict,
   resolveShoppingCreateReplay,
 } from './chaos-inbox.shared.js'
 
@@ -116,11 +123,18 @@ export class MemoryChaosInboxRepository implements ChaosInboxRepository {
   update(
     command: UpdateChaosInboxItemCommand,
   ): Promise<StoredChaosInboxItemRecord> {
-    const item = this.getItemOrThrow(command.context, command.id)
+    const { expectedVersion, status } = command.input
+    const item = this.getItemOrThrow(
+      command.context,
+      command.id,
+      status === 'new' ? expectedVersion : undefined,
+    )
     if (command.requiredKind && item.kind !== command.requiredKind) {
       throw new HttpError(404, 'shopping_item_not_found', 'Покупка не найдена.')
     }
-    const nextItem = applyUpdate(item, command.input)
+    if (!matchesInboxUpdate(item, command.input))
+      throw inboxVersionConflict(item)
+    const nextItem = applyUpdate({ ...item, deletedAt: null }, command.input)
 
     this.items.set(nextItem.id, nextItem)
 
@@ -182,6 +196,7 @@ export class MemoryChaosInboxRepository implements ChaosInboxRepository {
 
   remove(command: DeleteChaosInboxItemCommand): Promise<void> {
     const item = this.getItemOrThrow(command.context, command.id)
+    if (!matchesInboxDeletion(item, command)) throw inboxVersionConflict(item)
 
     this.items.set(item.id, {
       ...item,
@@ -211,13 +226,20 @@ export class MemoryChaosInboxRepository implements ChaosInboxRepository {
   private getItemOrThrow(
     context: ChaosInboxReadContext,
     id: string,
+    restoreVersion?: number,
   ): StoredChaosInboxItemRecord {
     const item = this.items.get(id)
 
     if (
       !item ||
       !this.matchesContext(item, context) ||
-      item.deletedAt !== null
+      (item.deletedAt !== null &&
+        !(
+          restoreVersion !== undefined &&
+          item.kind === 'shopping' &&
+          item.status === 'archived' &&
+          item.version === restoreVersion + 1
+        ))
     ) {
       throw new HttpError(
         404,
@@ -252,6 +274,12 @@ function applyUpdate(
   return {
     ...item,
     ...statusDates,
+    ...((patch.kind ?? item.kind) === 'shopping'
+      ? {
+          shoppingRevision:
+            nextShoppingRevision(patch) ?? item.shoppingRevision,
+        }
+      : {}),
     ...(patch.text !== undefined ? { text: patch.text.trim() } : {}),
     ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
     ...(patch.priority !== undefined ? { priority: patch.priority } : {}),

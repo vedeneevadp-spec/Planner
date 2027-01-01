@@ -8,12 +8,26 @@ import {
   serializeDateOnly,
 } from '@planner/contracts'
 
+import { HttpError } from '../../bootstrap/http-error.js'
 import type {
   StoredCleaningTaskHistoryItemRecord,
   StoredCleaningTaskRecord,
   StoredCleaningTaskStateRecord,
   StoredCleaningZoneRecord,
 } from './cleaning.model.js'
+
+export function nextZoneSortOrder(orders: number[]) {
+  return orders.length ? Math.max(...orders) + 1 : 0
+}
+
+export function assertCleaningDayFree(occupied: boolean, seed = false) {
+  if (occupied)
+    throw new HttpError(
+      409,
+      seed ? 'cleaning_seed_day_conflict' : 'cleaning_zone_day_conflict',
+      'A cleaning zone already uses this weekday.',
+    )
+}
 
 export function createStoredCleaningZoneRecord(
   input: {

@@ -53,6 +53,7 @@ export interface CleaningOperationMetadata {
 export interface CreateCleaningZoneCommand {
   context: CleaningWriteContext
   input: NewCleaningZoneInput
+  onInserted?: ((activeZoneCount: number) => void) | undefined
   operation?: CleaningOperationMetadata | undefined
 }
 
@@ -74,6 +75,7 @@ export interface DeleteCleaningZoneCommand {
 export interface CreateCleaningTaskCommand {
   context: CleaningWriteContext
   input: NewCleaningTaskInput
+  onInserted?: (() => void) | undefined
   operation?: CleaningOperationMetadata | undefined
 }
 

@@ -381,23 +381,38 @@ export function ZonePicker(props: {
 export function ZoneSettings(props: {
   availableWeekdays: WeekdayOption[]
   disabled: boolean
+  removed?: boolean
   zone: CleaningZoneRecord
   onRemove: () => void
   onSave: (input: CleaningZoneUpdateInput) => void
   onUpdate: (input: CleaningZoneUpdateInput) => void
 }) {
+  const locked = props.disabled || !!props.removed
   const [title, setTitle] = useState(props.zone.title)
+  const [original] = useState(props.zone)
+  // Activity can change independently while editing these fields.
+  const expectedVersion =
+    original.title === props.zone.title &&
+    original.description === props.zone.description &&
+    original.dayOfWeek === props.zone.dayOfWeek
+      ? props.zone.version
+      : original.version
   const [description, setDescription] = useState(props.zone.description)
   const [dayOfWeek, setDayOfWeek] = useState(props.zone.dayOfWeek)
+  const dayTaken =
+    dayOfWeek !== props.zone.dayOfWeek &&
+    !props.availableWeekdays.some((day) => day.value === dayOfWeek)
 
   return (
     <form
       className={styles.zoneSettings}
       onSubmit={(event) => {
         event.preventDefault()
+        if (locked || dayTaken) return
         props.onSave({
           dayOfWeek,
           description: description.trim(),
+          expectedVersion,
           title: title.trim(),
         })
       }}
@@ -406,6 +421,7 @@ export function ZoneSettings(props: {
         type="text"
         value={title}
         maxLength={80}
+        readOnly={props.removed}
         disabled={props.disabled}
         onChange={(event) => {
           setTitle(event.target.value)
@@ -413,7 +429,8 @@ export function ZoneSettings(props: {
       />
       <SelectPicker
         value={String(dayOfWeek)}
-        disabled={props.disabled}
+        placeholder={getWeekdayLabel(dayOfWeek)}
+        disabled={locked}
         ariaLabel="День зоны"
         options={props.availableWeekdays.map((day) => ({
           label: day.label,
@@ -427,27 +444,38 @@ export function ZoneSettings(props: {
         type="text"
         value={description}
         maxLength={600}
+        readOnly={props.removed}
         disabled={props.disabled}
         onChange={(event) => {
           setDescription(event.target.value)
         }}
       />
-      <p className={styles.emptyCopy}>
-        При смене дня ближайшие сроки пересчитаются по частоте задач. Явные
-        переносы сохранятся до выполнения или пропуска.
-      </p>
+      {props.removed ? (
+        <p role="alert" className={styles.emptyCopy}>
+          Зона удалена. Скопируйте нужный текст перед закрытием.
+        </p>
+      ) : dayTaken ? (
+        <p role="alert" className={styles.emptyCopy}>
+          Этот день уже занят. Выберите другой день.
+        </p>
+      ) : (
+        <p className={styles.emptyCopy}>
+          При смене дня ближайшие сроки пересчитаются по частоте задач. Явные
+          переносы сохранятся до выполнения или пропуска.
+        </p>
+      )}
       <div className={styles.zoneSettingsActions}>
         <button
           className={styles.iconButton}
           type="submit"
-          disabled={props.disabled}
+          disabled={locked || dayTaken}
           aria-label="Сохранить зону"
         >
           <CheckIcon size={17} strokeWidth={2.15} />
         </button>
         <ActiveSwitch
           checked={props.zone.isActive}
-          disabled={props.disabled}
+          disabled={locked}
           label={props.zone.isActive ? 'Выключить зону' : 'Включить зону'}
           onClick={() => {
             props.onUpdate({ isActive: !props.zone.isActive })
@@ -456,7 +484,7 @@ export function ZoneSettings(props: {
         <button
           className={styles.iconButtonDanger}
           type="button"
-          disabled={props.disabled}
+          disabled={locked}
           aria-label="Удалить зону"
           onClick={props.onRemove}
         >
@@ -469,6 +497,9 @@ export function ZoneSettings(props: {
 
 export function ZoneTaskRow(props: {
   disabled: boolean
+  removed: boolean
+  isEditing: boolean
+  onEditChange: (editing: boolean) => void
   history: CleaningListResponse['history']
   state: CleaningTaskStateRecord | undefined
   task: CleaningTaskRecord
@@ -476,7 +507,8 @@ export function ZoneTaskRow(props: {
   onRemove: () => void
   onUpdate: (input: CleaningTaskUpdateInput) => Promise<unknown> | void
 }) {
-  const [isEditing, setIsEditing] = useState(false)
+  const locked = props.disabled || props.removed
+  const { isEditing, onEditChange } = props
 
   return (
     <div className={styles.zoneTaskRow}>
@@ -499,7 +531,7 @@ export function ZoneTaskRow(props: {
         <SelectPicker
           className={styles.zoneTaskPriority}
           value={props.task.priority}
-          disabled={props.disabled}
+          disabled={locked}
           ariaLabel="Приоритет задачи"
           options={Object.entries(PRIORITY_LABELS).map(([value, label]) => ({
             label,
@@ -518,7 +550,7 @@ export function ZoneTaskRow(props: {
           min={1}
           value={props.task.estimatedMinutes ?? ''}
           placeholder="мин"
-          disabled={props.disabled}
+          disabled={locked}
           aria-label="Длительность задачи"
           onChange={(event) => {
             void props.onUpdate({
@@ -543,21 +575,14 @@ export function ZoneTaskRow(props: {
               : `Редактировать задачу «${props.task.title}»`
           }
           aria-expanded={isEditing}
-          onClick={() => {
-            if (isEditing) {
-              setIsEditing(false)
-              return
-            }
-
-            setIsEditing(true)
-          }}
+          onClick={() => onEditChange(!isEditing)}
         >
           <EditIcon size={17} strokeWidth={2.1} />
         </button>
         <ActiveSwitch
           className={styles.zoneTaskSwitch}
           checked={props.task.isActive}
-          disabled={props.disabled}
+          disabled={locked}
           label={props.task.isActive ? 'Выключить задачу' : 'Включить задачу'}
           onClick={() => {
             void props.onUpdate({ isActive: !props.task.isActive })
@@ -566,7 +591,7 @@ export function ZoneTaskRow(props: {
         <button
           className={cx(styles.iconButtonDanger, styles.zoneTaskDelete)}
           type="button"
-          disabled={props.disabled}
+          disabled={locked}
           aria-label={`Удалить ${props.task.title}`}
           onClick={props.onRemove}
         >
@@ -576,16 +601,15 @@ export function ZoneTaskRow(props: {
       {isEditing ? (
         <ZoneTaskEditor
           disabled={props.disabled}
+          removed={props.removed}
           history={props.history}
           state={props.state}
           task={props.task}
           zones={props.zones}
-          onCancel={() => {
-            setIsEditing(false)
-          }}
+          onCancel={() => onEditChange(false)}
           onSave={async (input) => {
             await props.onUpdate(input)
-            setIsEditing(false)
+            onEditChange(false)
           }}
         />
       ) : null}
@@ -595,6 +619,7 @@ export function ZoneTaskRow(props: {
 
 function ZoneTaskEditor(props: {
   disabled: boolean
+  removed: boolean
   history: CleaningListResponse['history']
   state: CleaningTaskStateRecord | undefined
   task: CleaningTaskRecord
@@ -602,17 +627,32 @@ function ZoneTaskEditor(props: {
   onCancel: () => void
   onSave: (input: CleaningTaskUpdateInput) => Promise<void> | void
 }) {
+  const locked = props.disabled || props.removed
   const [title, setTitle] = useState(props.task.title)
+  const [original] = useState(props.task)
+  const [placement, setPlacement] = useState<{
+    scope: CleaningTaskScope
+    zoneId: string
+  }>()
+  const expectedVersion =
+    original.title === props.task.title &&
+    original.frequencyType === props.task.frequencyType &&
+    getEditableFrequencyInterval(original) ===
+      getEditableFrequencyInterval(props.task) &&
+    (!placement ||
+      (original.scope === props.task.scope &&
+        original.zoneId === props.task.zoneId))
+      ? props.task.version
+      : original.version
   const [frequencyType, setFrequencyType] = useState<CleaningFrequencyType>(
     props.task.frequencyType,
   )
   const [frequencyInterval, setFrequencyInterval] = useState(() =>
     getEditableFrequencyInterval(props.task),
   )
-  const [scope, setScope] = useState<CleaningTaskScope>(props.task.scope)
-  const [zoneId, setZoneId] = useState(
-    () => props.task.zoneId ?? props.zones[0]?.id ?? '',
-  )
+  const scope = placement?.scope ?? props.task.scope
+  const zoneId =
+    placement?.zoneId ?? props.task.zoneId ?? props.zones[0]?.id ?? ''
   const frequencyUnitOptions = getFrequencyUnitOptions(frequencyInterval)
   const selectedZone = props.zones.find((zone) => zone.id === zoneId) ?? null
   const interval = Math.max(1, Number(frequencyInterval) || 1)
@@ -629,17 +669,13 @@ function ZoneTaskEditor(props: {
     props.state,
     props.history,
   )
-  const canSaveTask =
-    title.trim().length > 0 && (scope === 'general' || zoneId.length > 0)
+  const missingZone = scope === 'zone' && !selectedZone
+  const canSaveTask = !locked && !missingZone && title.trim().length > 0
 
   async function handleSaveTask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
-    const trimmedTitle = title.trim()
-
-    if (!trimmedTitle) {
-      return
-    }
+    if (!canSaveTask) return
 
     const normalizedInterval = Math.max(1, Number(frequencyInterval) || 1)
 
@@ -647,10 +683,11 @@ function ZoneTaskEditor(props: {
       await props.onSave({
         customIntervalDays:
           frequencyType === 'custom' ? normalizedInterval : null,
+        expectedVersion,
         frequencyInterval: normalizedInterval,
         frequencyType,
         scope,
-        title: trimmedTitle,
+        title: title.trim(),
         zoneId: scope === 'general' ? null : zoneId,
       })
     } catch {
@@ -671,6 +708,7 @@ function ZoneTaskEditor(props: {
           type="text"
           value={title}
           maxLength={140}
+          readOnly={props.removed}
           disabled={props.disabled}
           aria-label="Название задачи"
           onChange={(event) => {
@@ -686,7 +724,7 @@ function ZoneTaskEditor(props: {
             type="number"
             min={1}
             value={frequencyInterval}
-            disabled={props.disabled}
+            disabled={locked}
             aria-label="Интервал повторения уборки"
             onChange={(event) => {
               setFrequencyInterval(event.target.value)
@@ -695,7 +733,7 @@ function ZoneTaskEditor(props: {
           <SelectPicker
             className={styles.repeatUnitPicker}
             value={frequencyType}
-            disabled={props.disabled}
+            disabled={locked}
             ariaLabel="Единица повторения уборки"
             options={frequencyUnitOptions}
             onChange={(nextValue) => {
@@ -708,20 +746,13 @@ function ZoneTaskEditor(props: {
         <span className={styles.fieldLabel}>Размещение</span>
         <SelectPicker
           value={scope}
-          disabled={props.disabled}
+          disabled={locked}
           ariaLabel="Размещение задачи"
           options={[
             { label: 'Зона', value: 'zone' },
             { label: 'Прочая уборка', value: 'general' },
           ]}
-          onChange={(nextValue) => {
-            const nextScope = nextValue
-            setScope(nextScope)
-
-            if (nextScope === 'zone' && !zoneId) {
-              setZoneId(props.zones[0]?.id ?? '')
-            }
-          }}
+          onChange={(scope) => setPlacement({ scope, zoneId })}
         />
       </div>
       {scope === 'zone' ? (
@@ -729,31 +760,41 @@ function ZoneTaskEditor(props: {
           <span className={styles.fieldLabel}>Зона</span>
           <SelectPicker
             value={zoneId}
-            disabled={props.disabled || props.zones.length === 0}
+            disabled={locked || props.zones.length === 0}
             ariaLabel="Зона задачи"
             placeholder="Выберите зону"
             options={props.zones.map((zone) => ({
               label: zone.title,
               value: zone.id,
             }))}
-            onChange={setZoneId}
+            onChange={(zoneId) => setPlacement({ scope, zoneId })}
           />
         </div>
       ) : null}
-      <p className={styles.emptyCopy}>
-        {scope === 'zone'
-          ? 'Интервал — минимум между уборками. После него выбирается ближайший день зоны. '
-          : ''}
-        {previewDate
-          ? `Следующий срок: ${formatCleaningDueDate(previewDate)}. `
-          : 'Первое выполнение — в ближайший день уборки. '}
-        Явный перенос сохраняется до выполнения или пропуска.
-      </p>
+      {props.removed ? (
+        <p role="alert" className={styles.emptyCopy}>
+          Задача удалена. Скопируйте нужный текст перед закрытием.
+        </p>
+      ) : missingZone ? (
+        <p role="alert" className={styles.emptyCopy}>
+          Зона недоступна. Выберите другую зону или «Прочая уборка».
+        </p>
+      ) : (
+        <p className={styles.emptyCopy}>
+          {scope === 'zone'
+            ? 'Интервал — минимум между уборками. После него выбирается ближайший день зоны. '
+            : ''}
+          {previewDate
+            ? `Следующий срок: ${formatCleaningDueDate(previewDate)}. `
+            : 'Первое выполнение — в ближайший день уборки. '}
+          Явный перенос сохраняется до выполнения или пропуска.
+        </p>
+      )}
       <div className={styles.zoneTaskEditorActions}>
         <button
           className={styles.iconButton}
           type="submit"
-          disabled={props.disabled || !canSaveTask}
+          disabled={!canSaveTask}
           aria-label="Сохранить задачу"
         >
           <CheckIcon size={17} strokeWidth={2.15} />

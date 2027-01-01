@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   createSelfCareReadGenerationKey,
+  type SelfCareReadBatch,
   SelfCareReadGenerationCoordinator,
 } from './self-care-read-generation-coordinator.js'
 
@@ -28,8 +29,9 @@ void test('self-care read-generation keys share scopes but isolate time zones', 
 void test('SelfCareReadGenerationCoordinator merges concurrent read ranges for the same user', async () => {
   const coordinator = new SelfCareReadGenerationCoordinator<string>(0)
   const calls: Array<{ context: string; from: string; to: string }> = []
-  const generate = (context: string, from: string, to: string) => {
-    calls.push({ context, from, to })
+  const generate = (context: string, { range }: SelfCareReadBatch) => {
+    assert.ok(range)
+    calls.push({ context, ...range })
     return Promise.resolve()
   }
 
@@ -37,15 +39,13 @@ void test('SelfCareReadGenerationCoordinator merges concurrent read ranges for t
     coordinator.schedule(
       'workspace-1:user-1',
       'first-context',
-      '2026-08-06',
-      '2026-08-06',
+      { from: '2026-08-06', to: '2026-08-06' },
       generate,
     ),
     coordinator.schedule(
       'workspace-1:user-1',
       'second-context',
-      '2026-08-06',
-      '2026-09-20',
+      { from: '2026-08-06', to: '2026-09-20' },
       generate,
     ),
   ])
@@ -71,15 +71,13 @@ void test('SelfCareReadGenerationCoordinator keeps users isolated', async () => 
     coordinator.schedule(
       'workspace-1:user-1',
       'user-1',
-      '2026-08-06',
-      '2026-08-06',
+      { from: '2026-08-06', to: '2026-08-06' },
       generate,
     ),
     coordinator.schedule(
       'workspace-1:user-2',
       'user-2',
-      '2026-08-06',
-      '2026-09-20',
+      { from: '2026-08-06', to: '2026-09-20' },
       generate,
     ),
   ])
@@ -87,7 +85,7 @@ void test('SelfCareReadGenerationCoordinator keeps users isolated', async () => 
   assert.deepEqual(calls.sort(), ['user-1', 'user-2'])
 })
 
-void test('SelfCareReadGenerationCoordinator shares a covering in-flight generation', async () => {
+void test('SelfCareReadGenerationCoordinator shares in-flight generation but takes a fresh snapshot for a later view', async () => {
   let finishGeneration!: () => void
   let markGenerationStarted!: () => void
   const generationFinished = new Promise<void>((resolve) => {
@@ -106,23 +104,28 @@ void test('SelfCareReadGenerationCoordinator shares a covering in-flight generat
   const plan = coordinator.schedule(
     'workspace-1:user-1',
     'context',
-    '2026-08-06',
-    '2026-09-20',
+    { from: '2026-08-06', to: '2026-09-20' },
     generate,
   )
 
   await generationStarted
-  const dashboard = coordinator.schedule(
+  const generation = coordinator.schedule(
     'workspace-1:user-1',
     'context',
-    '2026-08-06',
-    '2026-08-06',
+    { from: '2026-08-06', to: '2026-08-06' },
     generate,
   )
+  const laterView = coordinator.schedule(
+    'workspace-1:user-1',
+    'context',
+    { view: 'dashboard', from: '2026-08-06', to: '2026-08-06' },
+    generate,
+  )
+  assert.equal(generation, plan)
   finishGeneration()
-  await Promise.all([plan, dashboard])
+  await Promise.all([plan, generation, laterView])
 
-  assert.equal(callCount, 1)
+  assert.equal(callCount, 2)
 })
 
 void test('SelfCareReadGenerationCoordinator clears a rejected batch before retry', async () => {
@@ -139,16 +142,14 @@ void test('SelfCareReadGenerationCoordinator clears a rejected batch before retr
     coordinator.schedule(
       'workspace-1:user-1',
       'context',
-      '2026-08-06',
-      '2026-08-06',
+      { from: '2026-08-06', to: '2026-08-06' },
       generate,
     ),
   )
   await coordinator.schedule(
     'workspace-1:user-1',
     'context',
-    '2026-08-06',
-    '2026-08-06',
+    { from: '2026-08-06', to: '2026-08-06' },
     generate,
   )
 

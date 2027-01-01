@@ -1,8 +1,12 @@
 export {
+  areJsonValuesEqual,
+  getOfflineEditBase,
+  mergeOfflineEdit,
+} from './offline-edit'
+export {
   createOfflineDrainCoordinator,
   createOfflineDrainErrorHandler,
   createOfflineDrainResult,
-  drainOfflineMutations,
   drainOfflineQueue,
   getOfflineErrorMessage,
   isBrowserRetryableOfflineError,
@@ -10,8 +14,8 @@ export {
   type OfflineDrainConflictInput,
   type OfflineDrainErrorDecision,
   type OfflineDrainResultBase,
-  type OfflineQueueAdapter,
   readOfflineConflictDetails,
+  retryAfterConfirmation,
 } from './offline-sync'
 export { useBrowserOffline } from './useBrowserOffline'
 export { useOfflineQueueDrain } from './useOfflineQueueDrain'

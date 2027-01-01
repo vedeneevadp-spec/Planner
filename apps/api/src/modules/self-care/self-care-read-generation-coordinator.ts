@@ -1,15 +1,43 @@
-interface GenerationBatch<TContext> {
-  context: TContext
-  from: string
-  promise: Promise<void>
-  reject: (error: unknown) => void
-  resolve: () => void
-  started: boolean
-  to: string
+import { setTimeout as delay } from 'node:timers/promises'
+
+import type { SelfCareReadContext } from './self-care.model.js'
+
+type Range = { from: string; to: string }
+export type SelfCareReadRequest =
+  { view: 'items' } | ({ view?: 'plan' | 'dashboard' } & Range)
+
+export interface SelfCareReadBatch {
+  range?: Range
+  dashboard?: Range
+  plan?: boolean
+  items?: boolean
+}
+
+function extend(range: Range | undefined, request: Range) {
+  return {
+    from: range && range.from < request.from ? range.from : request.from,
+    to: range && range.to > request.to ? range.to : request.to,
+  }
+}
+
+export function collectRead(
+  request: SelfCareReadRequest,
+  batch: SelfCareReadBatch = {},
+) {
+  if (request.view === 'items') {
+    batch.items = true
+    return batch
+  }
+  batch.range = extend(batch.range, request)
+  if (request.view === 'dashboard')
+    batch.dashboard = extend(batch.dashboard, request)
+  if (request.view === 'plan') batch.plan = true
+  return batch
 }
 
 export function createSelfCareReadGenerationKey(input: {
   actorUserId: string
+  auth?: SelfCareReadContext['auth']
   clientTimeZone?: string | undefined
   workspaceId: string
 }): string {
@@ -17,92 +45,66 @@ export function createSelfCareReadGenerationKey(input: {
     input.workspaceId,
     input.actorUserId,
     input.clientTimeZone ?? 'UTC',
+    input.auth?.claims,
+    input.auth?.writeEpochs,
+    input.auth?.integrationIssuedAt,
   ])
 }
 
-export class SelfCareReadGenerationCoordinator<TContext> {
-  private readonly batches = new Map<string, GenerationBatch<TContext>>()
+export class SelfCareReadGenerationCoordinator<TContext, TResult = void> {
+  private readonly batches = new Map<
+    string,
+    {
+      reads: SelfCareReadBatch
+      promise: Promise<TResult>
+      started: boolean
+    }
+  >()
 
   constructor(private readonly batchWindowMs = 5) {}
 
   schedule(
     key: string,
     context: TContext,
-    from: string,
-    to: string,
-    generate: (context: TContext, from: string, to: string) => Promise<void>,
-  ): Promise<void> {
+    request: SelfCareReadRequest,
+    generate: (context: TContext, batch: SelfCareReadBatch) => Promise<TResult>,
+  ): Promise<TResult> {
     const existing = this.batches.get(key)
-
-    if (existing && !existing.started) {
-      existing.from = minDate(existing.from, from)
-      existing.to = maxDate(existing.to, to)
-      return existing.promise
-    }
-
-    if (existing && containsRange(existing, from, to)) {
-      return existing.promise
-    }
-
     if (existing) {
+      if (!existing.started) {
+        collectRead(request, existing.reads)
+        return existing.promise
+      }
+      // Only generation can join an in-flight transaction. Later reads
+      // need a new snapshot, even when their dates are already covered.
+      const range = existing.reads.range
+      if (
+        !request.view &&
+        range &&
+        range.from <= request.from &&
+        range.to >= request.to
+      ) {
+        return existing.promise
+      }
       return existing.promise
         .catch(() => undefined)
-        .then(() => this.schedule(key, context, from, to, generate))
+        .then(() => this.schedule(key, context, request, generate))
     }
 
-    let resolve!: () => void
-    let reject!: (error: unknown) => void
-    const promise = new Promise<void>((resolvePromise, rejectPromise) => {
-      resolve = resolvePromise
-      reject = rejectPromise
-    })
-    const batch: GenerationBatch<TContext> = {
-      context,
-      from,
-      promise,
-      reject,
-      resolve,
+    const reads = collectRead(request)
+    const batch = {
+      reads,
       started: false,
-      to,
+      promise: delay(this.batchWindowMs).then(async () => {
+        batch.started = true
+        try {
+          return await generate(context, reads)
+        } finally {
+          this.batches.delete(key)
+        }
+      }),
     }
-
     this.batches.set(key, batch)
-    setTimeout(() => {
-      void this.flush(key, batch, generate)
-    }, this.batchWindowMs)
-    return promise
+    return batch.promise
   }
-
-  private async flush(
-    key: string,
-    batch: GenerationBatch<TContext>,
-    generate: (context: TContext, from: string, to: string) => Promise<void>,
-  ): Promise<void> {
-    batch.started = true
-
-    try {
-      await generate(batch.context, batch.from, batch.to)
-      this.batches.delete(key)
-      batch.resolve()
-    } catch (error: unknown) {
-      this.batches.delete(key)
-      batch.reject(error)
-    }
-  }
-}
-
-function containsRange(
-  range: Pick<GenerationBatch<unknown>, 'from' | 'to'>,
-  from: string,
-  to: string,
-): boolean {
-  return range.from <= from && range.to >= to
-}
-
-function minDate(left: string, right: string): string {
-  return left <= right ? left : right
-}
-
-function maxDate(left: string, right: string): string {
-  return left >= right ? left : right
 }

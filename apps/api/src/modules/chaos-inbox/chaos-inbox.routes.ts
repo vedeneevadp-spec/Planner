@@ -2,11 +2,13 @@ import {
   chaosInboxBulkUpdateInputSchema,
   chaosInboxConvertToTaskRecordResponseSchema,
   chaosInboxCreatedRecordResponseSchema,
+  chaosInboxDeleteQuerySchema,
   chaosInboxItemRecordSchema,
   chaosInboxItemUpdateInputSchema,
   chaosInboxListFiltersSchema,
   chaosInboxListRecordResponseSchema,
   createChaosInboxItemsInputSchema,
+  type WorkspaceChangesResponse,
 } from '@planner/contracts'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
@@ -19,9 +21,17 @@ import { parseOrThrow } from '../../bootstrap/validation.js'
 import type { SessionService } from '../session/index.js'
 import type { ChaosInboxService } from './chaos-inbox.service.js'
 
+declare module 'fastify' {
+  interface FastifyRequest {
+    shoppingChange?: WorkspaceChangesResponse['shoppingChange']
+  }
+}
+
 const itemParamsSchema = z.object({
   id: z.string().min(1),
 })
+
+export { chaosInboxDeleteQuerySchema }
 
 export const idsBodySchema = z.object({
   ids: z.array(z.string().min(1)).min(1).max(200),
@@ -43,7 +53,15 @@ export function registerChaosInboxRoutes(
 
     reply.code(201)
 
-    return chaosInboxCreatedRecordResponseSchema.parse({ items })
+    const result = chaosInboxCreatedRecordResponseSchema.parse({ items })
+    const [item] = result.items
+    if (
+      result.items.length === 1 &&
+      item?.kind === 'shopping' &&
+      item.version === 1
+    )
+      request.shoppingChange = item
+    return result
   })
 
   app.get('/api/v1/chaos-inbox', async (request) => {
@@ -70,9 +88,21 @@ export function registerChaosInboxRoutes(
       'invalid_body',
     )
     const context = await resolveRouteWriteContext(request, sessionService)
-    const item = await service.updateItem(context, params.id, input)
-
-    return chaosInboxItemRecordSchema.parse(item)
+    const item = chaosInboxItemRecordSchema.parse(
+      await service.updateItem(context, params.id, input),
+    )
+    if (item.kind === 'shopping') {
+      // Only a restore crosses both the deletion and the reactivation.
+      request.shoppingChange =
+        input.status === 'new' &&
+        input.expectedVersion !== undefined &&
+        (input.expectedFavorite === undefined ||
+          item.isFavorite === input.expectedFavorite) &&
+        item.version === input.expectedVersion + 2
+          ? { ...item, restored: true }
+          : item
+    }
+    return item
   })
 
   app.delete('/api/v1/chaos-inbox/:id', async (request, reply) => {
@@ -83,7 +113,16 @@ export function registerChaosInboxRoutes(
     )
     const context = await resolveRouteWriteContext(request, sessionService)
 
-    await service.removeItem(context, params.id)
+    const query = parseOrThrow(
+      chaosInboxDeleteQuerySchema,
+      request.query,
+      'invalid_query',
+    )
+    await service.removeItem(context, params.id, query)
+    request.shoppingChange = {
+      workspaceId: context.workspaceId,
+      deletedId: params.id,
+    }
     reply.code(204)
 
     return null

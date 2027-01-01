@@ -30,6 +30,7 @@ import {
   taskTemplateRecordSchema,
   userPreferencesSchema,
   userProfileSchema,
+  workspaceChangesResponseSchema,
   workspaceInvitationListResponseSchema,
   workspaceInvitationRecordSchema,
   workspaceSettingsSchema,
@@ -2788,6 +2789,93 @@ void describe('buildApiApp', () => {
     const body = apiErrorSchema.parse(response.json())
 
     assert.equal(body.error.code, 'invalid_query')
+  })
+
+  void it('сообщает другому клиенту только о сохранённых изменениях в его пространстве', async () => {
+    app = buildApiApp({
+      config: createTestConfig(),
+      database: null,
+      sessionService: new SessionService(new MemorySessionRepository()),
+      taskService: new TaskService(new MemoryTaskRepository()),
+      chaosInboxService: new ChaosInboxService(
+        new MemoryChaosInboxRepository(),
+      ),
+    })
+    const session = await app.inject({ url: '/api/v1/session' })
+    const headers = {
+      'x-actor-user-id': String(session.headers['x-workspace-actor-id']),
+      'x-workspace-id': String(session.headers['x-workspace-id']),
+      'x-workspace-client': 'reader',
+    }
+    const url = '/api/v1/workspace-changes?afterEventId=0'
+    const initial = await app.inject({ headers, url, payloadAsStream: true })
+    assert.equal(initial.statusCode, 200)
+    const stream = initial.stream()
+    const events = stream[Symbol.asyncIterator]()
+    const read = async () => {
+      const value: unknown = (await events.next()).value
+      return workspaceChangesResponseSchema.parse(
+        JSON.parse(String(value).slice(6)),
+      )
+    }
+    const start = await read()
+    assert.deepEqual(start.changed, [])
+    assert.equal(start.revision, session.headers['x-workspace-revision'])
+    const task = { title: 'Проверить', project: '', note: '', resource: -1 }
+    const writer = { ...headers, 'x-workspace-client': 'writer' }
+    const invalid = await app.inject({
+      headers: writer,
+      method: 'POST',
+      url: '/api/v1/tasks',
+      payload: {},
+    })
+    assert.equal(invalid.statusCode, 400)
+    const purchase = {
+      headers: writer,
+      method: 'POST' as const,
+      url: '/api/v1/chaos-inbox',
+      payload: { items: [{ kind: 'shopping', text: 'Хлеб' }] },
+    }
+    assert.equal((await app.inject(purchase)).statusCode, 201)
+    const next = await read()
+    assert.deepEqual(next.changed, ['shopping'])
+    assert.equal(next.nextEventId, 0)
+    await app.inject({ ...purchase, headers })
+    await app.inject({
+      ...purchase,
+      headers: { ...writer, 'x-workspace-id': 'workspace-2' },
+    })
+    const remote = await app.inject({
+      headers: writer,
+      method: 'POST',
+      url: '/api/v1/tasks',
+      payload: task,
+    })
+    assert.equal(remote.statusCode, 201)
+    const delta = await read()
+    assert.deepEqual(delta.changed, [])
+    assert.equal(delta.tasks[0]?.title, task.title)
+    assert.ok(delta.nextEventId > 0)
+    stream.destroy()
+    assert.equal((await app.inject(purchase)).statusCode, 201)
+    const resumed = await app.inject({
+      headers,
+      url: '/api/v1/workspace-changes',
+      query: {
+        afterEventId: String(delta.nextEventId),
+        revision: delta.revision,
+      },
+      payloadAsStream: true,
+    })
+    const resumedStream = resumed.stream()
+    const value: unknown = (await resumedStream[Symbol.asyncIterator]().next())
+      .value
+    const missed = workspaceChangesResponseSchema.parse(
+      JSON.parse(String(value).slice(6)),
+    )
+    assert.deepEqual(missed.changed, ['shopping'])
+    assert.deepEqual(missed.tasks, [])
+    resumedStream.destroy()
   })
 
   void it('returns task event sync cursor responses', async () => {

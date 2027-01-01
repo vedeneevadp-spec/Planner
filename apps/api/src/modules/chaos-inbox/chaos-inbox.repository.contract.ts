@@ -24,6 +24,189 @@ export function defineChaosInboxRepositoryContractSuite(input: {
   name: string
 }): void {
   void describe(input.name, () => {
+    void test('сохраняет «Куплено» при смене отметок только до следующего возврата', async () => {
+      const { repository, context, cleanup } = await input.createHarness()
+      try {
+        const [item] = await repository.create({
+          context,
+          input: createChaosInboxItemsInputSchema.parse({
+            items: [{ kind: 'shopping', text: 'Молоко' }],
+          }),
+        })
+        assert.ok(item)
+        const update = (patch: unknown) =>
+          repository.update({
+            context,
+            id: item.id,
+            input: chaosInboxItemUpdateInputSchema.parse(patch),
+          })
+        await update({ isFavorite: true })
+        await update({ isFavorite: false })
+        await update({ priority: 'high' })
+        const buy = {
+          status: 'archived',
+          priority: null,
+          expectedVersion: item.version,
+          expectedFavorite: false,
+          expectedShoppingRevision: item.shoppingRevision,
+          shoppingRevision: generateUuidV7(),
+        }
+        const bought = await update(buy)
+        assert.equal(bought.status, 'archived')
+        assert.equal(bought.isFavorite, false)
+        assert.equal(bought.priority, null)
+        assert.equal(bought.shoppingRevision, buy.shoppingRevision)
+        await update({ isFavorite: true })
+        const back = await update({
+          status: 'new',
+          shoppingCategory: 'groceries',
+          expectedVersion: bought.version,
+          expectedFavorite: false,
+          expectedShoppingRevision: bought.shoppingRevision,
+        })
+        assert.equal(back.isFavorite, true)
+        assert.equal(back.shoppingCategory, 'groceries')
+        assert.equal(back.status, 'new')
+        await assert.rejects(
+          async () => update(buy),
+          (error: unknown) =>
+            hasHttpErrorCode(error, 'chaos_inbox_version_conflict'),
+        )
+        await update({ isFavorite: false })
+        const remove = (restoredRevision: string) =>
+          repository.remove({
+            context,
+            id: item.id,
+            expectedVersion: back.version - 1,
+            restoredRevision,
+          })
+        await assert.rejects(
+          async () => remove(generateUuidV7()),
+          (error: unknown) =>
+            hasHttpErrorCode(error, 'chaos_inbox_version_conflict'),
+        )
+        assert.ok(back.shoppingRevision)
+        await assert.rejects(
+          async () =>
+            repository.remove({
+              context,
+              id: item.id,
+              expectedShoppingRevision: bought.shoppingRevision,
+              expectedVersion: back.version + 1,
+            }),
+          (error: unknown) =>
+            hasHttpErrorCode(error, 'chaos_inbox_version_conflict'),
+        )
+        await remove(back.shoppingRevision)
+      } finally {
+        await cleanup()
+      }
+    })
+
+    void test('сливает возврат со ссылкой и отметки, но не меняет следующую покупку', async () => {
+      const { repository, context, cleanup } = await input.createHarness()
+      try {
+        const [item] = await repository.create({
+          context,
+          input: createChaosInboxItemsInputSchema.parse({
+            items: [{ kind: 'shopping', text: 'Чай' }],
+          }),
+        })
+        assert.ok(item)
+        const update = (patch: unknown) =>
+          repository.update({
+            context,
+            id: item.id,
+            input: chaosInboxItemUpdateInputSchema.parse(patch),
+          })
+        const archived = await update({ status: 'archived' })
+        await update({ isFavorite: true })
+        const restore = {
+          status: 'new',
+          expectedVersion: archived.version,
+          expectedFavorite: false,
+          expectedShoppingRevision: archived.shoppingRevision,
+          shoppingRevision: generateUuidV7(),
+          productUrl: 'https://shop.example/tea',
+          shoppingCategory: 'groceries',
+        }
+        const active = await update(restore)
+        assert.equal(active.isFavorite, true)
+        assert.equal(active.productUrl, restore.productUrl)
+        assert.equal(active.shoppingCategory, 'groceries')
+        assert.equal(active.status, 'new')
+        await update({ priority: 'high' })
+        const buy = {
+          status: 'archived',
+          priority: null,
+          expectedVersion: active.version,
+          expectedFavorite: true,
+          expectedShoppingRevision: active.shoppingRevision,
+          shoppingRevision: generateUuidV7(),
+          productUrl: active.productUrl,
+        }
+        const bought = await update(buy)
+        assert.equal(bought.status, 'archived')
+        assert.equal(bought.productUrl, active.productUrl)
+        const next = await update({
+          status: 'new',
+          productUrl: 'https://shop.example/new',
+        })
+        for (const patch of [restore, buy])
+          await assert.rejects(
+            async () => update(patch),
+            (error: unknown) =>
+              hasHttpErrorCode(error, 'chaos_inbox_version_conflict'),
+          )
+        assert.deepEqual(await repository.getById(context, item.id), next)
+      } finally {
+        await cleanup()
+      }
+    })
+
+    void test('удаляет купленное после смены избранного только при совпадении покупки', async () => {
+      const { repository, context, cleanup } = await input.createHarness()
+      try {
+        const [item] = await repository.create({
+          context,
+          input: createChaosInboxItemsInputSchema.parse({
+            items: [{ kind: 'shopping', text: 'Хлеб' }],
+          }),
+        })
+        assert.ok(item)
+        const marked = await repository.update({
+          context,
+          id: item.id,
+          input: { isFavorite: true },
+        })
+        const bought = await repository.update({
+          context,
+          id: item.id,
+          input: {
+            status: 'archived',
+            expectedVersion: item.version,
+            expectedFavorite: false,
+            expectedShoppingRevision: item.shoppingRevision,
+          },
+        })
+        assert.equal(bought.version, marked.version + 1)
+        await repository.remove({
+          context,
+          id: item.id,
+          expectedShoppingRevision: bought.shoppingRevision,
+          expectedVersion: item.version + 1,
+        })
+        assert.equal(
+          (await repository.list({ context })).items.some(
+            (row) => row.id === item.id,
+          ),
+          false,
+        )
+      } finally {
+        await cleanup()
+      }
+    })
+
     void test('preserves the product URL and resolves a retried shopping share in the same workspace', async () => {
       const harness = await input.createHarness()
       try {
@@ -269,6 +452,34 @@ export function defineChaosInboxRepositoryContractSuite(input: {
         assert.equal(updatedShoppingItem.activatedAt !== null, true)
         assert.equal(updatedShoppingItem.completedAt, null)
         assert.equal(updatedShoppingItem.version, shoppingItem.version + 1)
+        await assert.rejects(
+          async () =>
+            harness.repository.update({
+              context: harness.context,
+              id: shoppingItemId,
+              input: chaosInboxItemUpdateInputSchema.parse({
+                status: 'archived',
+                expectedVersion: shoppingItem.version,
+              }),
+            }),
+          (error: unknown) =>
+            hasHttpErrorCode(error, 'chaos_inbox_version_conflict'),
+        )
+        await assert.rejects(
+          async () =>
+            harness.repository.remove({
+              context: harness.context,
+              id: shoppingItemId,
+              expectedVersion: shoppingItem.version,
+            }),
+          (error: unknown) =>
+            hasHttpErrorCode(error, 'chaos_inbox_version_conflict'),
+        )
+        assert.equal(
+          (await harness.repository.getById(harness.context, shoppingItemId))
+            .version,
+          updatedShoppingItem.version,
+        )
 
         const [bulkUpdatedIdea] = await harness.repository.bulkUpdate({
           context: harness.context,
@@ -338,10 +549,44 @@ export function defineChaosInboxRepositoryContractSuite(input: {
         assert.equal(replayedConversion?.taskId, conversion?.taskId)
         assert.equal(replayedConversion?.inboxItem.version, converted.version)
 
+        const archived = await harness.repository.update({
+          context: harness.context,
+          id: shoppingItemId,
+          input: { status: 'archived' },
+        })
+        const restore = () =>
+          harness.repository.update({
+            context: harness.context,
+            id: shoppingItemId,
+            input: {
+              status: 'new',
+              expectedVersion: archived.version,
+              shoppingCategory: 'groceries',
+            },
+          })
         await harness.repository.remove({
           context: harness.context,
           id: shoppingItemId,
         })
+        const restored = await restore()
+        assert.equal(restored.deletedAt, null)
+        assert.equal(restored.status, 'new')
+        assert.equal(restored.shoppingCategory, 'groceries')
+        assert.equal(restored.version, archived.version + 2)
+        await harness.repository.update({
+          context: harness.context,
+          id: shoppingItemId,
+          input: { status: 'archived' },
+        })
+        await harness.repository.remove({
+          context: harness.context,
+          id: shoppingItemId,
+        })
+        await assert.rejects(
+          async () => restore(),
+          (error: unknown) =>
+            hasHttpErrorCode(error, 'chaos_inbox_item_not_found'),
+        )
         await assert.rejects(
           async () => {
             await harness.repository.getById(harness.context, shoppingItemId)

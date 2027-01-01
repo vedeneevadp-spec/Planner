@@ -1,4 +1,5 @@
 export {
+  applyCachedSelfCareChange,
   clearSelfCareOfflineWorkspaceData,
   SELF_CARE_OFFLINE_DATABASE_NAME,
   SELF_CARE_OFFLINE_LIFECYCLE_STORAGE_KEY_PREFIX,
@@ -11,6 +12,7 @@ export {
   SelfCareApiError,
   type SelfCareSyncClient,
 } from './lib/self-care-api'
+export { hydrateSelfCareQueriesFromCache } from './lib/self-care-query-runtime'
 export {
   createSelfCareQueryOwnerId,
   getSelfCareErrorMessage,

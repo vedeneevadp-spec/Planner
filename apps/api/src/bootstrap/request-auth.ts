@@ -20,6 +20,7 @@ export interface AuthenticatedRequestContext {
 export interface RequestAuthenticator {
   authenticate: (
     request: Pick<FastifyRequest, 'headers'>,
+    options?: { batchSessionCheck?: boolean },
   ) => Promise<AuthenticatedRequestContext | null>
 }
 

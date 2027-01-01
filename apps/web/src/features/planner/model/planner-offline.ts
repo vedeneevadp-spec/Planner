@@ -51,7 +51,6 @@ import {
   type PlannerSphereQueryKey,
   type PlannerTaskQueryKey,
   type PlannerTaskTemplateQueryKey,
-  TASK_EVENT_POLL_INTERVAL_MS,
 } from './planner-queries'
 import {
   removeTaskRecord,
@@ -61,8 +60,10 @@ import {
   updateTaskTemplateLifeSphereRecords,
 } from './planner-records'
 import { setPlannerTaskQueryData } from './planner-task-cache'
+import { useWorkspaceChanges } from './useWorkspaceChanges'
 
 interface PlannerOfflineSyncParams {
+  taskEventCursor: number | null
   actorUserId: string | undefined
   invalidatePlannerQueries: () => Promise<void>
   plannerApi: PlannerApiClient | null
@@ -118,6 +119,7 @@ export function usePlannerOfflineSync({
   setMutationErrorMessage,
   sphereQueryKey,
   spheres,
+  taskEventCursor,
   taskQueryKey,
   taskTemplateQueryKey,
   taskTemplates,
@@ -713,38 +715,14 @@ export function usePlannerOfflineSync({
     ),
   })
 
-  useEffect(() => {
-    if (
-      !workspaceId ||
-      typeof window === 'undefined' ||
-      typeof document === 'undefined'
-    ) {
-      return
-    }
-
-    void syncTaskEventCursor()
-
-    const intervalId = window.setInterval(() => {
-      if (document.visibilityState === 'hidden') {
-        return
-      }
-
-      void syncTaskEventCursor()
-    }, TASK_EVENT_POLL_INTERVAL_MS)
-
-    function handleVisibilityChange() {
-      if (document.visibilityState === 'visible') {
-        void syncTaskEventCursor()
-      }
-    }
-
-    document.addEventListener('visibilitychange', handleVisibilityChange)
-
-    return () => {
-      window.clearInterval(intervalId)
-      document.removeEventListener('visibilitychange', handleVisibilityChange)
-    }
-  }, [syncTaskEventCursor, workspaceId])
+  useWorkspaceChanges(
+    readiness.canWriteProtectedData ? plannerApi : null,
+    queryClient,
+    taskQueryKey,
+    actorUserId,
+    taskEventCursor,
+    syncTaskEventCursor,
+  )
 
   return {
     conflictedMutationCount,

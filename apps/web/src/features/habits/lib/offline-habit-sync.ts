@@ -21,7 +21,6 @@ import {
   listRetryableHabitOfflineMutations,
   markHabitOfflineMutationConflicted,
   markHabitOfflineMutationFailed,
-  markHabitOfflineMutationSyncing,
   removeCachedHabitFromTodayResponses,
   removeCachedHabitRecord,
   removeCachedHabitTodayEntry,
@@ -104,7 +103,6 @@ async function drainHabitOfflineQueueUnlocked({
       getMutationId: (mutation) => mutation.id,
       listRetryableMutations: () =>
         listRetryableHabitOfflineMutations(workspaceId, actorUserId),
-      markMutationSyncing: markHabitOfflineMutationSyncing,
     },
     apply: (mutation) =>
       applyOfflineMutation(api, mutation, callbacks, isCurrent),

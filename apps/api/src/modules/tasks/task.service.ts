@@ -279,6 +279,26 @@ export class TaskService {
     return this.repository.listEventsByWorkspace(context, filters)
   }
 
+  // Notifications only read committed events. Reconcile linked copies on
+  // reconnect and at the regular interval, not once per edit.
+  async readLiveTaskEvents(
+    context: TaskReadContext,
+    afterEventId: number,
+    reconcile: boolean,
+  ) {
+    if (reconcile) await this.repository.syncLinkedCopies?.(context)
+    const limit = 100
+    const batch = await this.repository.listEventsByWorkspace(context, {
+      afterEventId,
+      limit,
+    })
+    if (batch.events.length < limit) return batch
+    return {
+      events: null,
+      nextEventId: await this.repository.getLatestEventIdByWorkspace(context),
+    }
+  }
+
   createTask(context: TaskWriteContext, input: CreateTaskCommand['input']) {
     assertCanWriteTasks(context)
     assertCanUseSharedReviewWorkflow(context, input.requiresConfirmation)

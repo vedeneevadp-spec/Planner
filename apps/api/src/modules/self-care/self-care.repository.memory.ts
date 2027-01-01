@@ -476,8 +476,20 @@ export class MemorySelfCareRepository implements SelfCareRepository {
     this.deleteForItem(this.stepDrafts, item.id)
   }
 
-  async generateOccurrences(command: GenerateSelfCareOccurrencesCommand) {
-    const state = this.loadState(command.context)
+  async generateOccurrences({
+    context,
+    from,
+    to,
+  }: GenerateSelfCareOccurrencesCommand) {
+    return this.generateBatch(context, from, to).generated
+  }
+
+  private generateBatch(
+    context: SelfCareReadContext,
+    from: string,
+    to: string,
+  ) {
+    const state = this.loadState(context)
     const generated: StoredSelfCareOccurrenceRecord[] = []
 
     for (const item of state.items) {
@@ -488,14 +500,14 @@ export class MemorySelfCareRepository implements SelfCareRepository {
         state.courseDetails.find((candidate) => candidate.itemId === item.id) ??
         null
       const occurrences = generateSelfCareOccurrencesForRange({
-        plannerTimeZone: command.context.clientTimeZone,
+        plannerTimeZone: context.clientTimeZone,
         completions: state.completions,
         courseDetails: course,
         existingOccurrences: state.occurrences,
-        from: command.from,
+        from,
         item,
         scheduleRule: rule,
-        to: command.to,
+        to,
       })
 
       for (const occurrence of occurrences) {
@@ -504,34 +516,35 @@ export class MemorySelfCareRepository implements SelfCareRepository {
       }
     }
 
-    return generated
+    if (generated.length)
+      state.occurrences = state.occurrences.concat(generated)
+    return { state, generated }
   }
 
-  async getDashboard(command: GetSelfCareDashboardCommand) {
-    this.generateReadOccurrences(command.context, command.date, command.date)
+  async getDashboard({ context, date }: GetSelfCareDashboardCommand) {
+    const { state } = this.generateBatch(context, date, date)
     return buildDashboardResponse({
-      date: command.date,
-      plannerTimeZone: command.context.clientTimeZone,
-      state: this.loadState(command.context),
+      date,
+      plannerTimeZone: context.clientTimeZone,
+      state,
     })
   }
 
-  async getPlan(command: GetSelfCarePlanCommand) {
-    this.generateReadOccurrences(command.context, command.from, command.to)
+  async getPlan({ context, from, to }: GetSelfCarePlanCommand) {
+    const { state } = this.generateBatch(context, from, to)
     return buildPlanResponse({
-      from: command.from,
-      plannerTimeZone: command.context.clientTimeZone,
-      state: this.loadState(command.context),
-      to: command.to,
+      from,
+      plannerTimeZone: context.clientTimeZone,
+      state,
+      to,
     })
   }
 
-  async getOccurrences(command: GetSelfCareOccurrencesCommand) {
-    this.generateReadOccurrences(command.context, command.from, command.to)
-    return this.loadState(command.context).occurrences.filter(
+  async getOccurrences({ context, from, to }: GetSelfCareOccurrencesCommand) {
+    const { state } = this.generateBatch(context, from, to)
+    return state.occurrences.filter(
       (occurrence) =>
-        occurrence.scheduledFor >= command.from &&
-        occurrence.scheduledFor <= command.to,
+        occurrence.scheduledFor >= from && occurrence.scheduledFor <= to,
     )
   }
 
@@ -551,10 +564,21 @@ export class MemorySelfCareRepository implements SelfCareRepository {
     assertMoodCheckCompletionInput(item, command.input)
     const steps = this.loadStepsForItem(item.id)
     assertRitualCompletionSteps(item.id, steps, command.input.steps)
+    const draftStepIds = this.deleteRitualStepDraftRecord({
+      date: getSelfCareCompletionDateKey(
+        command.input,
+        command.context.clientTimeZone,
+      ),
+      itemId: item.id,
+      occurrenceId: occurrence.id,
+      userId: command.context.actorUserId,
+      workspaceId: command.context.workspaceId,
+    })
     const stepCompletions = createRitualStepCompletions(
       'pending',
       command.input,
       steps,
+      command.useRitualDraft ? draftStepIds : undefined,
     )
     const status = inferRitualCompletionStatus({
       requestedStatus: command.input.status,
@@ -606,16 +630,6 @@ export class MemorySelfCareRepository implements SelfCareRepository {
         },
       ),
     )
-    this.deleteRitualStepDraftRecord({
-      date: getSelfCareCompletionDateKey(
-        command.input,
-        command.context.clientTimeZone,
-      ),
-      itemId: item.id,
-      occurrenceId: occurrence.id,
-      userId: command.context.actorUserId,
-      workspaceId: command.context.workspaceId,
-    })
     this.deleteRitualStepDraftRecord({
       date: occurrence.scheduledFor,
       itemId: item.id,
@@ -682,10 +696,18 @@ export class MemorySelfCareRepository implements SelfCareRepository {
 
     this.assertCompletionIdAvailable(command.completionId)
 
+    const draftStepIds = this.deleteRitualStepDraftRecord({
+      date: completionDate,
+      itemId: item.id,
+      occurrenceId: null,
+      userId: command.context.actorUserId,
+      workspaceId: command.context.workspaceId,
+    })
     const pendingStepCompletions = createRitualStepCompletions(
       'pending',
       command.input,
       steps,
+      command.useRitualDraft ? draftStepIds : undefined,
     )
     const status = inferRitualCompletionStatus({
       requestedStatus: command.input.status,
@@ -724,13 +746,6 @@ export class MemorySelfCareRepository implements SelfCareRepository {
         this.stepCompletions.set(step.id, step),
       )
     }
-    this.deleteRitualStepDraftRecord({
-      date: completionDate,
-      itemId: item.id,
-      occurrenceId: null,
-      userId: command.context.actorUserId,
-      workspaceId: command.context.workspaceId,
-    })
     this.incrementCourseIfNeeded(item.id, completionDate)
     const currentItem = this.items.get(item.id) ?? item
     this.items.set(item.id, {
@@ -1422,21 +1437,21 @@ export class MemorySelfCareRepository implements SelfCareRepository {
   }
 
   async getHistory(context: SelfCareReadContext, from: string, to: string) {
-    this.generateReadOccurrences(context, from, to)
+    const { state } = this.generateBatch(context, from, to)
     return buildHistoryResponse({
       from,
       plannerTimeZone: context.clientTimeZone,
-      state: this.loadState(context),
+      state,
       to,
     })
   }
 
   async getAnalytics(context: SelfCareReadContext, from: string, to: string) {
-    this.generateReadOccurrences(context, from, to)
+    const { state } = this.generateBatch(context, from, to)
     return buildAnalyticsResponse({
       from,
       plannerTimeZone: context.clientTimeZone,
-      state: this.loadState(context),
+      state,
       to,
     })
   }
@@ -1718,21 +1733,6 @@ export class MemorySelfCareRepository implements SelfCareRepository {
     }
   }
 
-  private generateReadOccurrences(
-    context: SelfCareReadContext,
-    from: string,
-    to: string,
-  ) {
-    const actorUserId =
-      context.actorUserId ?? this.findUserIdForWorkspace(context.workspaceId)
-    if (!actorUserId) return
-    void this.generateOccurrences({
-      context: { ...context, actorUserId },
-      from,
-      to,
-    })
-  }
-
   private findScheduleRuleForItem(itemId: string): SelfCareScheduleRule | null {
     return (
       [...this.scheduleRules.values()].find((rule) => rule.itemId === itemId) ??
@@ -1894,8 +1894,11 @@ export class MemorySelfCareRepository implements SelfCareRepository {
     occurrenceId: string | null
     userId: string
     workspaceId: string
-  }): void {
-    this.stepDrafts.delete(getRitualStepDraftKey(input))
+  }) {
+    const key = getRitualStepDraftKey(input)
+    const draft = this.stepDrafts.get(key)
+    this.stepDrafts.delete(key)
+    return draft?.stepIds
   }
 
   private incrementCourseIfNeeded(itemId: string, completionDate: string) {

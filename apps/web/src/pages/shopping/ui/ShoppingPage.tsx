@@ -151,6 +151,11 @@ export function ShoppingPage() {
     shoppingListQuery.readiness.reason === 'auth_restoring' ||
     shoppingListQuery.readiness.reason === 'planner_pending'
   const canMutate = !hasAccessIssue && !isRestoring
+  const review = syncStatus.review
+  const pendingLink =
+    review?.type === 'shopping.update'
+      ? shoppingProductUrlSchema.safeParse(review.patch.productUrl).data
+      : undefined
   const hasSyncNotice =
     syncStatus.conflictedMutationCount > 0 ||
     (syncStatus.queuedMutationCount > 0 && syncStatus.hasSyncError)
@@ -605,17 +610,66 @@ export function ShoppingPage() {
                       ? 'Изменения сохранены на устройстве и отправятся при восстановлении связи.'
                       : 'Изменения сохранены на устройстве. Попробуйте отправить их ещё раз.'}
                 </span>
+                {review && (
+                  <span style={{ overflowWrap: 'anywhere' }}>
+                    {describeShoppingConflict(review, shoppingListQuery.data)}
+                    {pendingLink && (
+                      <>
+                        {' '}
+                        <a
+                          href={pendingLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          Ссылка на товар
+                        </a>
+                        .
+                      </>
+                    )}{' '}
+                    Выбор версии сервера снимет этот конфликт.
+                  </span>
+                )}
               </div>
-              <button
-                className={styles.syncButton}
-                type="button"
-                disabled={syncStatus.isSyncing || !canMutate}
-                onClick={() => {
-                  void syncStatus.retry()
-                }}
-              >
-                {syncStatus.isSyncing ? 'Синхронизируем...' : 'Повторить'}
-              </button>
+              {review && (
+                <button
+                  className={styles.syncButton}
+                  type="button"
+                  disabled={
+                    syncStatus.isSyncing ||
+                    !canMutate ||
+                    isOffline ||
+                    shoppingListQuery.isFetching ||
+                    Boolean(shoppingListQuery.readError)
+                  }
+                  onClick={() => syncStatus.acceptServerItem(review.id)}
+                >
+                  Оставить как на сервере
+                </button>
+              )}
+              {review &&
+                shoppingListQuery.hasNetworkReadError &&
+                !hasAccessIssue && (
+                  <button
+                    className={styles.syncButton}
+                    type="button"
+                    disabled={shoppingListQuery.isFetching || isRestoring}
+                    onClick={retryShopping}
+                  >
+                    Обновить
+                  </button>
+                )}
+              {(!review || syncStatus.queuedMutationCount > 0) && (
+                <button
+                  className={styles.syncButton}
+                  type="button"
+                  disabled={syncStatus.isSyncing || !canMutate}
+                  onClick={() => {
+                    void syncStatus.retry()
+                  }}
+                >
+                  {syncStatus.isSyncing ? 'Синхронизируем...' : 'Повторить'}
+                </button>
+              )}
             </section>
           </ShoppingSyncNotice>
         ) : shoppingListQuery.hasNetworkReadError && !hasAccessIssue ? (
@@ -692,6 +746,35 @@ function deferDistantRows(list: HTMLDivElement | null) {
     observer.observe(row)
   }
   return () => observer.disconnect()
+}
+
+function describeShoppingConflict(
+  row: NonNullable<ReturnType<typeof useShoppingListSyncStatus>['review']>,
+  items: ShoppingListItem[] | undefined,
+) {
+  const title =
+    row.reviewTitle || items?.find((item) => item.id === row.itemId)?.text
+  const name = title
+    ? `«${title.length > 72 ? title.slice(0, 72) + '…' : title}»`
+    : 'покупку'
+  if (row.type === 'shopping.delete') return `Не удалось удалить ${name}.`
+  if (row.type === 'shopping.update') {
+    if (row.patch.status === 'archived')
+      return `Не удалось отметить ${name} как купленное.`
+    if (row.patch.status === 'new') {
+      const category =
+        row.patch.shoppingCategory &&
+        getShoppingCategoryOption(row.patch.shoppingCategory)
+      return `Не удалось вернуть ${name} в список${category ? ' («' + category.label + '»)' : ''}.`
+    }
+    if (row.patch.productUrl)
+      return `Не удалось прикрепить ссылку к покупке ${name}.`
+    if (row.patch.isFavorite !== undefined)
+      return `Не удалось изменить отметку избранного для ${name}.`
+    if (row.patch.priority !== undefined)
+      return `Не удалось изменить срочность для ${name}.`
+  }
+  return `Не удалось изменить ${name}.`
 }
 
 function ShoppingSyncNotice({ children }: { children: ReactNode }) {

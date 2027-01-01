@@ -19,6 +19,7 @@ import {
   selfCareOccurrenceMoveInputSchema,
   selfCareOccurrenceSchema,
   selfCareOccurrenceSkipInputSchema,
+  type SelfCareOfflineCommand,
   selfCareOfflineCommandRequestSchema,
   selfCareOfflineCommandResponseSchema,
   selfCarePlanResponseSchema,
@@ -33,6 +34,7 @@ import {
   selfCareSettingsUpdateInputSchema,
   selfCareTemplateCreateInputSchema,
   selfCareTemplateSchema,
+  type WorkspaceChangesResponse,
 } from '@planner/contracts'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
@@ -44,6 +46,13 @@ import {
 import { parseOrThrow } from '../../bootstrap/validation.js'
 import type { SessionService } from '../session/index.js'
 import type { SelfCareService } from './self-care.service.js'
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    selfCareCommand?: SelfCareOfflineCommand['type']
+    selfCareChange?: WorkspaceChangesResponse['selfCareChange']
+  }
+}
 
 const itemParamsSchema = z.object({ itemId: z.string().min(1) })
 const completionParamsSchema = z.object({ completionId: z.string().min(1) })
@@ -196,8 +205,72 @@ export function registerSelfCareRoutes(
       'invalid_body',
     )
     const context = await resolveRouteWriteContext(request, sessionService)
-    const result = await service.executeOfflineCommand(context, input)
-    return selfCareOfflineCommandResponseSchema.parse(result)
+    const response = selfCareOfflineCommandResponseSchema.parse(
+      await service.executeOfflineCommand(context, input),
+    )
+    const { command } = input
+    request.selfCareCommand = command.type
+    const { result } = response
+    if (response.replayed || context.actorUserId !== context.auth?.claims.sub)
+      return response
+    if (
+      result.kind === 'ritual_step_drafts' &&
+      command.type === 'upsert_ritual_step_draft'
+    ) {
+      const { itemId, occurrenceId, date } = command.input
+      const draft = result.value.drafts.find(
+        (row) =>
+          row.itemId === itemId &&
+          row.occurrenceId === occurrenceId &&
+          row.date === date,
+      )
+      if (draft) request.selfCareChange = { draft }
+      return response
+    }
+    if (
+      (result.kind !== 'item' && result.kind !== 'completion') ||
+      !result.item ||
+      result.item.userId !== context.auth?.claims.sub ||
+      result.item.workspaceId !== context.workspaceId
+    )
+      return response
+    if (command.type === 'update_item' && !command.scheduleChange) {
+      const fields = Object.keys(command.input)
+      const { id, title, version, updatedAt, description, isActive } =
+        result.item
+      const period = result.item.pausePeriods?.at(-1)
+      const date = isActive ? period?.to : period?.from
+      const activity =
+        fields.length === 1 &&
+        command.input.isActive === isActive &&
+        result.item.type === 'habit' &&
+        date
+          ? { active: isActive, date }
+          : undefined
+      if (
+        !activity &&
+        !fields.every((key) => key === 'title' || key === 'description')
+      )
+        return response
+      request.selfCareChange = { id, title, version, updatedAt, activity }
+      if (command.input.description !== undefined)
+        request.selfCareChange.description = description
+    } else if (
+      command.type === 'complete_occurrence' &&
+      !command.input.steps.length &&
+      result.kind === 'completion' &&
+      result.item.type === 'habit' &&
+      result.scheduleRule?.repeatKind === 'daily' &&
+      result.completion.status === 'done' &&
+      result.completion.userId === result.item.userId &&
+      result.completion.occurrenceId === command.occurrenceId
+    ) {
+      request.selfCareChange = {
+        completion: result.completion,
+        expectedVersion: command.expectedVersion,
+      }
+    }
+    return response
   })
 
   app.patch('/api/v1/self-care/:itemId', async (request) => {

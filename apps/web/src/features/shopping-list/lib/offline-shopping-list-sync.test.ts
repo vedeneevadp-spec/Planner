@@ -11,6 +11,7 @@ import {
   loadCachedShoppingListItems,
   replaceCachedShoppingListItems,
   resetShoppingListOfflineDatabaseForTests,
+  resetShoppingListOfflineRuntimeForTests,
 } from './offline-shopping-list-store'
 import { drainShoppingListOfflineQueue } from './offline-shopping-list-sync'
 import {
@@ -228,6 +229,7 @@ describe('offline shopping list sync', () => {
     expect(result.synced).toBe(1)
     expect(api.updateItem).toHaveBeenCalledWith(item.id, {
       status: 'archived',
+      expectedVersion: 1,
     })
     expect(await loadCachedShoppingListItems(WORKSPACE_ID)).toEqual([
       completedItem,
@@ -318,6 +320,7 @@ describe('offline shopping list sync', () => {
     await replaceCachedShoppingListItems(WORKSPACE_ID, [item])
     await enqueueShoppingListOfflineMutation({
       actorUserId: ACTOR_USER_ID,
+      expectedVersion: item.version,
       itemId: item.id,
       type: 'shopping.delete',
       workspaceId: WORKSPACE_ID,
@@ -330,9 +333,352 @@ describe('offline shopping list sync', () => {
     })
 
     expect(result.synced).toBe(1)
-    expect(api.removeItem).toHaveBeenCalledWith(item.id)
+    expect(api.removeItem).toHaveBeenCalledWith(item.id, {
+      expectedVersion: item.version,
+    })
     expect(await loadCachedShoppingListItems(WORKSPACE_ID)).toEqual([])
   })
+
+  it.each(['favorite', 'in-flight', 'priority'] as const)(
+    'не отправляет зависимые действия после конфликта (%s)',
+    async (mode) => {
+      const owner = { actorUserId: ACTOR_USER_ID, workspaceId: WORKSPACE_ID }
+      const item = {
+        ...createShoppingListItemRecord('milk', 'Молоко'),
+        version: 3,
+      }
+      const revision = '01952465-1c13-7425-a172-abcdaa6926ef'
+      const remove = () =>
+        enqueueShoppingListOfflineMutation({
+          ...owner,
+          itemId: item.id,
+          type: 'shopping.delete',
+          expectedVersion: mode === 'favorite' ? 4 : 3,
+        })
+      const api = createShoppingListApiClientMock({
+        updateItem: vi.fn(async () => {
+          if (mode === 'in-flight') await remove()
+          throw new ShoppingListApiError('changed', {
+            status: 409,
+            code: 'chaos_inbox_version_conflict',
+            details: item,
+          })
+        }),
+        removeItem: vi.fn().mockResolvedValue(undefined),
+      })
+      await enqueueShoppingListOfflineMutation({
+        ...owner,
+        itemId: item.id,
+        type: 'shopping.update',
+        baseRevision: revision,
+        patch:
+          mode === 'priority'
+            ? { priority: 'high' }
+            : {
+                status: 'new',
+                expectedVersion: 2,
+                shoppingRevision: revision,
+              },
+      })
+      if (mode === 'priority') {
+        await enqueueShoppingListOfflineMutation({
+          ...owner,
+          itemId: item.id,
+          type: 'shopping.update',
+          baseRevision: revision,
+          patch: {
+            priority: null,
+            status: 'archived',
+            expectedVersion: 2,
+            expectedShoppingRevision: revision,
+          },
+        })
+      }
+      if (mode === 'favorite') {
+        await enqueueShoppingListOfflineMutation({
+          ...owner,
+          itemId: item.id,
+          type: 'shopping.update',
+          patch: { isFavorite: true },
+        })
+        await remove()
+      }
+      await drainShoppingListOfflineQueue({ ...owner, api })
+      await drainShoppingListOfflineQueue({ ...owner, api })
+      expect(api.updateItem).toHaveBeenCalledOnce()
+      expect(api.removeItem).not.toHaveBeenCalled()
+      expect(await loadCachedShoppingListItems(WORKSPACE_ID)).toEqual([item])
+      expect(
+        await countRetryableShoppingListOfflineMutations(WORKSPACE_ID),
+      ).toBe(0)
+    },
+  )
+
+  it('после потери ответа удаляет только исходную или свою возвращённую покупку', async () => {
+    const owner = { actorUserId: ACTOR_USER_ID, workspaceId: WORKSPACE_ID }
+    const shoppingRevision = '01952465-1c13-7425-a172-abcdaa6926ef'
+    const api = createShoppingListApiClientMock({
+      updateItem: vi.fn().mockRejectedValue(new TypeError('Failed to fetch')),
+      removeItem: vi.fn().mockResolvedValue(undefined),
+    })
+    await enqueueShoppingListOfflineMutation({
+      ...owner,
+      itemId: 'milk',
+      type: 'shopping.update',
+      patch: { status: 'new', expectedVersion: 2, shoppingRevision },
+    })
+    expect(
+      (await drainShoppingListOfflineQueue({ ...owner, api })).failed,
+    ).toBe(1)
+    await enqueueShoppingListOfflineMutation({
+      ...owner,
+      itemId: 'milk',
+      type: 'shopping.delete',
+      expectedVersion: 3,
+      expectedShoppingRevision: shoppingRevision,
+    })
+    await drainShoppingListOfflineQueue({ ...owner, api })
+    expect(api.updateItem).toHaveBeenCalledOnce()
+    expect(api.removeItem).toHaveBeenCalledExactlyOnceWith('milk', {
+      expectedVersion: 2,
+      restoredRevision: shoppingRevision,
+    })
+  })
+
+  it.each(['reactivated', 'deleted', 'unchanged'] as const)(
+    'удаляет исходную покупку после локального возврата, если на сервере она %s',
+    async (remote) => {
+      const item = {
+        ...createShoppingListItemRecord('milk', 'Молоко'),
+        version: 3,
+        shoppingCategory: 'household' as const,
+      }
+      const owner = { actorUserId: ACTOR_USER_ID, workspaceId: WORKSPACE_ID }
+      const api = createShoppingListApiClientMock({
+        removeItem: vi.fn((_id, { expectedVersion }) => {
+          if (remote === 'reactivated' && expectedVersion !== item.version)
+            throw new ShoppingListApiError('changed', {
+              status: 409,
+              code: 'chaos_inbox_version_conflict',
+              details: item,
+            })
+          if (remote === 'deleted')
+            throw new ShoppingListApiError('missing', {
+              status: 404,
+              code: 'chaos_inbox_item_not_found',
+            })
+          return Promise.resolve()
+        }),
+        updateItem: vi.fn().mockResolvedValue({ ...item, version: 4 }),
+      })
+      await enqueueShoppingListOfflineMutation({
+        ...owner,
+        itemId: item.id,
+        type: 'shopping.update',
+        patch: {
+          status: 'new',
+          expectedVersion: 2,
+          shoppingCategory: 'groceries',
+        },
+      })
+      await enqueueShoppingListOfflineMutation({
+        ...owner,
+        itemId: item.id,
+        type: 'shopping.delete',
+        expectedVersion: 3,
+      })
+      expect(
+        await countRetryableShoppingListOfflineMutations(WORKSPACE_ID),
+      ).toBe(2)
+      const result = await drainShoppingListOfflineQueue({ ...owner, api })
+      expect(api.updateItem).not.toHaveBeenCalled()
+      expect(api.removeItem).toHaveBeenCalledExactlyOnceWith(item.id, {
+        expectedVersion: 2,
+      })
+      expect(result.synced).toBe(1)
+      expect(await loadCachedShoppingListItems(WORKSPACE_ID)).toEqual(
+        remote === 'reactivated' ? [item] : [],
+      )
+      expect(
+        await countRetryableShoppingListOfflineMutations(WORKSPACE_ID),
+      ).toBe(0)
+    },
+  )
+
+  it.each(['ссылка', 'покупка', 'потерянный ответ'] as const)(
+    'проверяет конфликт отметки и ссылки, если первой пришла %s',
+    async (first) => {
+      const owner = { actorUserId: ACTOR_USER_ID, workspaceId: WORKSPACE_ID }
+      const productUrl = 'https://shop.example/tea'
+      const shoppingRevision = '01952465-1c13-7425-a172-abcdaa6926ef'
+      const expectedShoppingRevision = '01952465-1c13-7425-a172-abcdaa6926ed'
+      const acknowledged = first === 'потерянный ответ'
+      const current = {
+        ...createShoppingListItemRecord('tea', 'Чай'),
+        shoppingRevision: acknowledged
+          ? shoppingRevision
+          : '01952465-1c13-7425-a172-abcdaa6926ee',
+        status: first === 'ссылка' ? 'new' : 'archived',
+        productUrl: first === 'ссылка' ? productUrl : null,
+        version: 2,
+      }
+      const api = createShoppingListApiClientMock({
+        updateItem: vi.fn().mockRejectedValue(
+          new ShoppingListApiError('changed', {
+            code: 'chaos_inbox_version_conflict',
+            details: current,
+            status: 409,
+          }),
+        ),
+      })
+      await enqueueShoppingListOfflineMutation({
+        ...owner,
+        itemId: current.id,
+        type: 'shopping.update',
+        patch: {
+          shoppingRevision,
+          expectedShoppingRevision,
+          ...(first === 'покупка'
+            ? { productUrl }
+            : {
+                status: 'archived' as const,
+                expectedVersion: 1,
+                expectedFavorite: false,
+              }),
+        },
+      })
+      const result = await drainShoppingListOfflineQueue({ ...owner, api })
+      expect(result.synced).toBe(acknowledged ? 1 : 0)
+      expect(result.conflicted).toBe(acknowledged ? 0 : 1)
+      expect(
+        await countConflictedShoppingListOfflineMutations(WORKSPACE_ID),
+      ).toBe(result.conflicted)
+      expect(await loadCachedShoppingListItems(WORKSPACE_ID)).toEqual([current])
+    },
+  )
+
+  it('сохраняет старый возврат и зависимое удаление до явного разрешения', async () => {
+    const owner = { actorUserId: ACTOR_USER_ID, workspaceId: WORKSPACE_ID }
+    const current = {
+      ...createShoppingListItemRecord('milk', 'Молоко'),
+      version: 5,
+      shoppingCategory: 'other' as const,
+    }
+    const api = createShoppingListApiClientMock({
+      updateItem: vi
+        .fn()
+        .mockResolvedValue({ ...current, shoppingCategory: 'groceries' }),
+      removeItem: vi.fn().mockResolvedValue(undefined),
+      listItems: vi.fn().mockResolvedValue([current]),
+    })
+    await enqueueShoppingListOfflineMutation({
+      ...owner,
+      itemId: current.id,
+      type: 'shopping.update',
+      patch: { status: 'new', shoppingCategory: 'groceries' },
+    })
+    const visible = await replaceCachedShoppingListItems(WORKSPACE_ID, [
+      current,
+    ])
+    await enqueueShoppingListOfflineMutation({
+      ...owner,
+      itemId: current.id,
+      type: 'shopping.delete',
+    })
+    const result = await drainShoppingListOfflineQueue({ ...owner, api })
+    expect(api.updateItem).not.toHaveBeenCalled()
+    expect(api.removeItem).not.toHaveBeenCalled()
+    expect(result.synced).toBe(0)
+    expect(result.conflicted).toBeGreaterThan(0)
+    expect(visible).toEqual([current])
+    resetShoppingListOfflineRuntimeForTests()
+    expect(
+      await countConflictedShoppingListOfflineMutations(WORKSPACE_ID),
+    ).toBe(2)
+    expect(
+      (await drainShoppingListOfflineQueue({ ...owner, api })).processed,
+    ).toBe(0)
+    expect(await loadCachedShoppingListItems(WORKSPACE_ID)).toEqual([current])
+  })
+
+  it('отображает возврат со ссылкой поверх новой отметки до ответа API', async () => {
+    const shoppingRevision = '01952465-1c13-7425-a172-abcdaa6926ef'
+    const current = {
+      ...createShoppingListItemRecord('tea', 'Чай'),
+      shoppingRevision,
+      version: 3,
+      isFavorite: true,
+      status: 'archived' as const,
+    }
+    const productUrl = 'https://shop.example/tea'
+    await enqueueShoppingListOfflineMutation({
+      workspaceId: WORKSPACE_ID,
+      actorUserId: ACTOR_USER_ID,
+      itemId: current.id,
+      type: 'shopping.update',
+      patch: {
+        status: 'new',
+        expectedVersion: 2,
+        expectedFavorite: false,
+        expectedShoppingRevision: shoppingRevision,
+        productUrl,
+      },
+    })
+    expect(
+      await replaceCachedShoppingListItems(WORKSPACE_ID, [current]),
+    ).toMatchObject([{ status: 'new', isFavorite: true, productUrl }])
+  })
+
+  it.each(['shopping.delete', 'shopping.update'] as const)(
+    'keeps a reactivated item when replaying %s from an old queue',
+    async (type) => {
+      const item = {
+        ...createShoppingListItemRecord('item-1', 'Milk'),
+        version: 3,
+      }
+      const reject = vi.fn().mockRejectedValue(
+        new ShoppingListApiError('Item changed', {
+          code: 'chaos_inbox_version_conflict',
+          details: item,
+          status: 409,
+        }),
+      )
+      const api = createShoppingListApiClientMock({
+        removeItem: reject,
+        updateItem: reject,
+      })
+      await enqueueShoppingListOfflineMutation({
+        actorUserId: ACTOR_USER_ID,
+        itemId: item.id,
+        ...(type === 'shopping.delete'
+          ? { type }
+          : { type, patch: { status: 'archived' as const } }),
+        workspaceId: WORKSPACE_ID,
+      })
+      const result = await drainShoppingListOfflineQueue({
+        actorUserId: ACTOR_USER_ID,
+        api,
+        workspaceId: WORKSPACE_ID,
+      })
+      expect(reject).toHaveBeenCalledWith(
+        item.id,
+        type === 'shopping.delete'
+          ? { expectedVersion: 1 }
+          : { status: 'archived', expectedVersion: 1 },
+      )
+      expect(result).toEqual({
+        conflicted: 1,
+        failed: 0,
+        processed: 1,
+        synced: 0,
+      })
+      resetShoppingListOfflineRuntimeForTests()
+      expect(
+        await countConflictedShoppingListOfflineMutations(WORKSPACE_ID),
+      ).toBe(1)
+      expect(await loadCachedShoppingListItems(WORKSPACE_ID)).toEqual([item])
+    },
+  )
 
   it('treats an already missing item as a successful idempotent delete', async () => {
     const item = createShoppingListItemRecord('item-missing', 'Milk')

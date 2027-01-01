@@ -41,14 +41,22 @@ vi.mock('@/features/session', async (importOriginal) => {
 })
 
 import {
+  applyCachedCleaningChange,
   enqueueCleaningOfflineMutation,
+  getCleaningOfflineWorkspaceWriteGeneration,
   listCleaningOfflineMutations,
+  loadCachedCleaningPlan,
+  loadCachedCleaningToday,
+  markCleaningOfflineMutationConflicted,
   probeCleaningOfflineStorage,
   replaceCachedCleaningPlan,
+  replaceCachedCleaningToday,
   resetCleaningOfflineDatabaseForTests,
+  retryConflictedCleaningMutations,
 } from './offline-cleaning-store'
 import {
   canSessionWriteCleaning,
+  cleaningQueryKey,
   getCleaningErrorMessage,
   useCleaningPlan,
   useCleaningSummary,
@@ -56,7 +64,10 @@ import {
   useCompleteCleaningTask,
   useCreateCleaningTask,
   useCreateCleaningZone,
+  useRemoveCleaningTask,
+  useRemoveCleaningZone,
   useUpdateCleaningTask,
+  useUpdateCleaningZone,
 } from './useCleaning'
 
 type TestDexieTransaction = (this: Dexie, ...args: unknown[]) => unknown
@@ -127,6 +138,169 @@ describe('useCleaning', () => {
       expect(cachedHook.result.current.lastSuccessfulSyncAt).not.toBeNull()
     })
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('принимает переименование задачи только без пропуска версии и пересчёта расписания', async () => {
+    const plan = createCleaningPlan()
+    plan.states.push(createCleaningActionResponse().state)
+    await replaceCachedCleaningPlan(...owner, plan)
+    const task = { ...plan.tasks[0]!, title: 'Вымыть раковину', version: 2 }
+    expect(
+      await applyCachedCleaningChange(...owner, { ...task, version: 3 }),
+    ).toBe(false)
+    expect(
+      await applyCachedCleaningChange(...owner, {
+        ...task,
+        frequencyInterval: 3,
+      }),
+    ).toBe(false)
+    expect(
+      await applyCachedCleaningChange(...owner, { ...task, titleOnly: true }),
+    ).toBe(true)
+    expect((await loadCachedCleaningPlan(...owner))?.data).toEqual({
+      ...plan,
+      tasks: [task],
+    })
+  })
+
+  it('обновляет название во всех списках дня без полного плана, сохраняя состояние и итоги', async () => {
+    const day = createCleaningTodayResponse()
+    const task = createCleaningTaskRecord()
+    const entry = {
+      task,
+      zone: createCleaningZoneRecord(),
+      state: createCleaningActionResponse().state,
+      score: 9,
+      isDue: true,
+      isOverdue: false,
+    }
+    day.items = [entry]
+    day.quickItems = [{ ...entry }]
+    day.summary.activeZoneCount = 4
+    await replaceCachedCleaningToday(...owner, day.date, day)
+    const rename = {
+      ...task,
+      title: 'Кран',
+      version: 2,
+      titleOnly: true as const,
+    }
+    expect(
+      await applyCachedCleaningChange(...owner, { ...rename, version: 3 }),
+    ).toBe(false)
+    expect(
+      await applyCachedCleaningChange(...owner, {
+        ...task,
+        version: 2,
+        isActive: false,
+      }),
+    ).toBe(false)
+    expect(await applyCachedCleaningChange(...owner, rename)).toBe(true)
+    const updated = { ...entry, task: { ...task, title: 'Кран', version: 2 } }
+    expect((await loadCachedCleaningToday(...owner, day.date))?.data).toEqual({
+      ...day,
+      items: [updated],
+      quickItems: [updated],
+    })
+    expect(await loadCachedCleaningPlan(...owner)).toBeNull()
+  })
+
+  it('обновляет только день без полного плана и не прибавляет повторное событие дважды', async () => {
+    const today = createCleaningTodayResponse()
+    const zone = createCleaningZoneRecord()
+    await replaceCachedCleaningToday(...owner, today.date, today)
+    expect(await applyCachedCleaningChange(...owner, zone)).toBe(false)
+    const change = { ...zone, activeZoneCount: 2 }
+    expect(await applyCachedCleaningChange(...owner, change)).toBe(true)
+    const other = { ...zone, id: 'other', dayOfWeek: 3, activeZoneCount: 3 }
+    expect(await applyCachedCleaningChange(...owner, other)).toBe(true)
+    await applyCachedCleaningChange(...owner, other)
+    expect((await loadCachedCleaningToday(...owner, today.date))?.data).toEqual(
+      {
+        ...today,
+        zones: [zone],
+        summary: { ...today.summary, activeZoneCount: 3 },
+      },
+    )
+    expect(await loadCachedCleaningPlan(...owner)).toBeNull()
+  })
+
+  it('добавляет новую зону в план и сегодняшний день ровно один раз', async () => {
+    const today = createCleaningTodayResponse()
+    const zone = createCleaningZoneRecord()
+    await replaceCachedCleaningPlan(...owner, {
+      ...createCleaningPlan(),
+      tasks: [],
+      zones: [],
+    })
+    await replaceCachedCleaningToday(...owner, today.date, today)
+    expect(
+      await applyCachedCleaningChange(...owner, { ...zone, version: 2 }),
+    ).toBe(false)
+    expect(await applyCachedCleaningChange(...owner, zone)).toBe(true)
+    expect(await applyCachedCleaningChange(...owner, zone)).toBe(false)
+    expect((await loadCachedCleaningPlan(...owner))?.data.zones).toEqual([zone])
+    expect(
+      (await loadCachedCleaningToday(...owner, today.date))?.data,
+    ).toMatchObject({
+      zones: [zone],
+      summary: { activeZoneCount: 1 },
+    })
+  })
+
+  it('применяет одиночные подтверждения уборки только к предыдущей версии плана', async () => {
+    const owner = ['workspace-1', 'user-1'] as const
+    const plan = createCleaningPlan()
+    const action = createCleaningActionResponse()
+    plan.states.push({
+      ...action.state,
+      version: 1,
+      lastCompletedAt: null,
+      nextDueAt: null,
+    })
+    await replaceCachedCleaningPlan(...owner, plan)
+    const zone = { ...createCleaningZoneRecord(), title: 'Зал', version: 2 }
+    expect(
+      await applyCachedCleaningChange(...owner, { ...zone, version: 3 }),
+    ).toBe(false)
+    expect(
+      await applyCachedCleaningChange(...owner, { ...zone, dayOfWeek: 3 }),
+    ).toBe(false)
+    expect(await applyCachedCleaningChange(...owner, zone)).toBe(true)
+    expect(await applyCachedCleaningChange(...owner, action)).toBe(true)
+    expect(await applyCachedCleaningChange(...owner, action)).toBe(false)
+    expect((await loadCachedCleaningPlan(...owner))?.data).toMatchObject({
+      zones: [zone],
+      states: [action.state],
+      history: [action.historyItem],
+    })
+  })
+
+  it('получает изменения задач даже после двух подтверждений зоны во время чтения', async () => {
+    const plan = createCleaningPlan()
+    const zone = { ...plan.zones[0]!, title: 'Зал', version: 2 }
+    const updated = { ...zone, title: 'Гостиная', version: 3 }
+    const tasks = [{ ...plan.tasks[0]!, title: 'Стол', version: 2 }]
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(plan))
+      .mockImplementationOnce(async () => {
+        await applyCachedCleaningChange('workspace-1', 'user-1', zone)
+        return jsonResponse({ ...plan, tasks })
+      })
+      .mockImplementationOnce(async () => {
+        await applyCachedCleaningChange('workspace-1', 'user-1', updated)
+        return jsonResponse({ ...plan, tasks, zones: [zone] })
+      })
+      .mockResolvedValueOnce(jsonResponse({ ...plan, tasks, zones: [updated] }))
+    const { queryClient, wrapper } = createQueryWrapperWithClient()
+    const { result } = renderHook(() => useCleaningPlan(), { wrapper })
+    await waitFor(() => expect(result.current.data).toEqual(plan))
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['cleaning'] })
+    })
+    await waitFor(() =>
+      expect(result.current.data).toMatchObject({ tasks, zones: [updated] }),
+    )
+    expect(fetchMock).toHaveBeenCalledTimes(4)
   })
 
   it('explains that a first offline write needs a cached cleaning plan', async () => {
@@ -441,6 +615,286 @@ describe('useCleaning', () => {
         await listCleaningOfflineMutations('workspace-1', 'user-1'),
       ).toEqual([])
     })
+  })
+
+  const owner = ['workspace-1', 'user-1'] as const
+
+  async function markQueuedEditConflicted() {
+    const [queued] = await listCleaningOfflineMutations(...owner)
+    await markCleaningOfflineMutationConflicted(
+      queued!.operationId,
+      { actualVersion: 2, expectedVersion: 1, message: 'conflict' },
+      ...owner,
+      getCleaningOfflineWorkspaceWriteGeneration(owner[0]),
+    )
+  }
+
+  it.each([
+    { local: { title: 'Пол' }, remote: { frequencyInterval: 3 }, merged: true },
+    {
+      local: { frequencyInterval: 2 },
+      remote: { title: 'Стены' },
+      merged: true,
+    },
+    { local: { title: 'Пол' }, remote: { title: 'Стены' }, merged: false },
+    {
+      local: { frequencyInterval: 2 },
+      remote: { frequencyType: 'monthly' },
+      merged: false,
+    },
+  ] as const)(
+    'сверяет правку задачи $local с изменениями $remote',
+    async ({ local, remote, merged }) => {
+      vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
+      const plan = createCleaningPlan()
+      const task = plan.tasks[0]!
+      const { queryClient, wrapper } = createQueryWrapperWithClient()
+      await seedCleaningWriteBase(queryClient, plan)
+      const { result } = renderHook(() => useUpdateCleaningTask(), { wrapper })
+      await act(async () => {
+        await result.current.mutateAsync({
+          taskId: task.id,
+          input: {
+            title: task.title,
+            frequencyType: task.frequencyType,
+            frequencyInterval: task.frequencyInterval,
+            customIntervalDays: task.customIntervalDays,
+            expectedVersion: task.version,
+            ...local,
+          },
+        })
+      })
+      await markQueuedEditConflicted()
+      await replaceCachedCleaningPlan(
+        ...owner,
+        { ...plan, tasks: [{ ...task, ...remote, version: 2 }] },
+        '2026-05-27T00:00:00.000Z',
+      )
+      expect(await retryConflictedCleaningMutations(...owner)).toBe(
+        merged ? 1 : 0,
+      )
+      expect(await listCleaningOfflineMutations(...owner)).toMatchObject([
+        merged
+          ? {
+              status: 'pending',
+              expectedVersion: 2,
+              input: { ...local, ...remote },
+            }
+          : { status: 'conflicted', expectedVersion: 1, input: local },
+      ])
+    },
+  )
+
+  it('принимает новую задачу во время переименования зоны без повторной загрузки', async () => {
+    const zone = createCleaningZoneRecord()
+    const task = createCleaningTaskRecord()
+    await replaceCachedCleaningPlan(...owner, {
+      ...createCleaningPlan(),
+      tasks: [],
+    })
+    await enqueueCleaningOfflineMutation({
+      workspaceId: owner[0],
+      actorUserId: owner[1],
+      type: 'zone.update',
+      zoneId: zone.id,
+      expectedVersion: zone.version,
+      input: { title: 'Душевая' },
+      entityKeys: [`zone:${zone.id}`],
+    })
+    expect(
+      await applyCachedCleaningChange(...owner, { ...task, version: 2 }),
+    ).toBe(false)
+    expect(await applyCachedCleaningChange(...owner, task)).toBe(true)
+    expect(await applyCachedCleaningChange(...owner, task)).toBe(false)
+    expect((await loadCachedCleaningPlan(...owner))?.data).toMatchObject({
+      tasks: [task],
+      states: [{ taskId: task.id, version: 1 }],
+      zones: [{ title: 'Душевая' }],
+    })
+  })
+
+  it('сохраняет перенос и название в очереди до освобождения дня', async () => {
+    vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
+    const plan = createCleaningPlan()
+    const zone = plan.zones[0]!
+    const { queryClient, wrapper } = createQueryWrapperWithClient()
+    await seedCleaningWriteBase(queryClient, plan)
+    const { result } = renderHook(() => useUpdateCleaningZone(), { wrapper })
+    await act(async () => {
+      await result.current.mutateAsync({
+        input: {
+          title: 'Душевая',
+          dayOfWeek: 7,
+          expectedVersion: zone.version,
+        },
+        zoneId: zone.id,
+      })
+    })
+    await markQueuedEditConflicted()
+    await replaceCachedCleaningPlan(
+      ...owner,
+      { ...plan, zones: [zone, { ...zone, id: 'other', dayOfWeek: 7 }] },
+      '2026-05-27T00:00:00.000Z',
+    )
+    expect(await retryConflictedCleaningMutations(...owner)).toBe(0)
+    await replaceCachedCleaningPlan(...owner, plan, '2026-05-28T00:00:00.000Z')
+    expect(await retryConflictedCleaningMutations(...owner)).toBe(1)
+    expect(await listCleaningOfflineMutations(...owner)).toMatchObject([
+      { input: { title: 'Душевая', dayOfWeek: 7 } },
+    ])
+  })
+
+  it('при сверке зоны сохраняет чужое описание и не затирает спорное название', async () => {
+    vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
+    const plan = createCleaningPlan()
+    const zone = plan.zones[0]!
+    const { queryClient, wrapper } = createQueryWrapperWithClient()
+    await seedCleaningWriteBase(queryClient, plan)
+    const { result } = renderHook(() => useUpdateCleaningZone(), { wrapper })
+    await act(async () => {
+      await result.current.mutateAsync({
+        input: {
+          title: 'Душевая',
+          description: zone.description,
+          dayOfWeek: zone.dayOfWeek,
+          expectedVersion: zone.version,
+        },
+        zoneId: zone.id,
+      })
+    })
+    await markQueuedEditConflicted()
+    const retry = async (title: string, version: number) => {
+      await replaceCachedCleaningPlan(
+        ...owner,
+        {
+          ...plan,
+          zones: [
+            {
+              ...zone,
+              version,
+              title,
+              description: 'С телефона',
+              dayOfWeek: 4,
+            },
+          ],
+        },
+        '2026-05-27T00:00:00.000Z',
+      )
+      return retryConflictedCleaningMutations(...owner)
+    }
+    expect(await retry('Гостевая', 2)).toBe(0)
+    expect(await retry(zone.title, 3)).toBe(1)
+    expect(await listCleaningOfflineMutations(...owner)).toMatchObject([
+      {
+        status: 'pending',
+        expectedVersion: 3,
+        input: { title: 'Душевая', description: 'С телефона', dayOfWeek: 4 },
+      },
+    ])
+  })
+
+  it('оставляет перенос в очереди без повтора, когда целевую зону удалили', async () => {
+    vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
+    const plan = createCleaningPlan()
+    const other = { ...plan.zones[0]!, id: 'other', dayOfWeek: 6 }
+    const { queryClient, wrapper } = createQueryWrapperWithClient()
+    await seedCleaningWriteBase(queryClient, {
+      ...plan,
+      zones: [...plan.zones, other],
+    })
+    const { result } = renderHook(() => useUpdateCleaningTask(), { wrapper })
+    await act(() =>
+      result.current.mutateAsync({
+        taskId: plan.tasks[0]!.id,
+        input: { title: 'Пол', scope: 'zone', zoneId: other.id },
+      }),
+    )
+    await markQueuedEditConflicted()
+    const original = await listCleaningOfflineMutations(...owner)
+    await replaceCachedCleaningPlan(...owner, plan)
+    expect(await retryConflictedCleaningMutations(...owner)).toBe(0)
+    expect(await listCleaningOfflineMutations(...owner)).toEqual(original)
+  })
+
+  it('не переносит удаление на новую версию задачи при повторе', async () => {
+    vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
+    const plan = createCleaningPlan()
+    const task = plan.tasks[0]!
+    const { queryClient, wrapper } = createQueryWrapperWithClient()
+    await seedCleaningWriteBase(queryClient, plan)
+    const { result } = renderHook(() => useRemoveCleaningTask(), { wrapper })
+    await act(() => result.current.mutateAsync(task.id))
+    await markQueuedEditConflicted()
+    const original = await listCleaningOfflineMutations(...owner)
+    await replaceCachedCleaningPlan(...owner, {
+      ...plan,
+      tasks: [{ ...task, version: task.version + 1, title: 'С телефона' }],
+    })
+    expect(await retryConflictedCleaningMutations(...owner)).toBe(0)
+    expect(await listCleaningOfflineMutations(...owner)).toEqual(original)
+    await replaceCachedCleaningPlan(...owner, plan)
+    expect(await retryConflictedCleaningMutations(...owner)).toBe(1)
+  })
+
+  it('повторяет удаление зоны только с подтверждённым составом и версиями задач', async () => {
+    vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
+    const plan = createCleaningPlan()
+    const zone = plan.zones[0]!
+    const task = plan.tasks[0]!
+    const { queryClient, wrapper } = createQueryWrapperWithClient()
+    await seedCleaningWriteBase(queryClient, plan)
+    const { result } = renderHook(() => useRemoveCleaningZone(), { wrapper })
+    await act(() => result.current.mutateAsync(zone.id))
+    await markQueuedEditConflicted()
+    const original = await listCleaningOfflineMutations(...owner)
+    const retry = async (
+      tasks: CleaningTaskRecord[],
+      version = zone.version,
+    ) => {
+      await replaceCachedCleaningPlan(...owner, {
+        ...plan,
+        tasks,
+        zones: [{ ...zone, version }],
+      })
+      return retryConflictedCleaningMutations(...owner)
+    }
+    const added = { ...task, id: 'task-2' }
+    expect(await retry([task, added])).toBe(0)
+    expect(await retry([added])).toBe(0)
+    expect(await retry([{ ...task, version: 2 }])).toBe(0)
+    expect(await retry([task], 2)).toBe(0)
+    expect(await listCleaningOfflineMutations(...owner)).toEqual(original)
+    expect(await retry([task])).toBe(1)
+  })
+
+  it('не записывает старые формы после обновления задачи и зоны извне', async () => {
+    const { queryClient, wrapper } = createQueryWrapperWithClient()
+    const plan = createCleaningPlan()
+    await seedCleaningWriteBase(queryClient, plan)
+    const { result } = renderHook(
+      () => ({
+        task: useUpdateCleaningTask(),
+        zone: useUpdateCleaningZone(),
+      }),
+      { wrapper },
+    )
+    const input = { title: 'Черновик', expectedVersion: 1 }
+    queryClient.setQueryData(cleaningQueryKey('workspace-1', 'user-1'), {
+      ...plan,
+      tasks: plan.tasks.map((task) => ({ ...task, version: 2 })),
+      zones: plan.zones.map((zone) => ({ ...zone, version: 2 })),
+    })
+    await act(async () => {
+      await expect(
+        result.current.task.mutateAsync({ input, taskId: plan.tasks[0]!.id }),
+      ).rejects.toThrow(/изменилась/)
+      await expect(
+        result.current.zone.mutateAsync({ input, zoneId: plan.zones[0]!.id }),
+      ).rejects.toThrow(/изменилась/)
+    })
+    expect(await listCleaningOfflineMutations('workspace-1', 'user-1')).toEqual(
+      [],
+    )
   })
 
   it('edits once and resolves from the durable queue while the online request is stalled', async () => {

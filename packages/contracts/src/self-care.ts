@@ -1,7 +1,23 @@
 import { z } from 'zod'
 
+import {
+  optionalRatingSchema,
+  selfCareCompletedVariantSchema,
+  selfCareCompletionSchema,
+  selfCareCompletionStatusSchema,
+  selfCareRitualStepDraftInputSchema,
+  selfCareRitualStepDraftSchema,
+} from './self-care-completion.js'
 import { isValidTimeZone } from './time/time.service.js'
 import { uuidV7Schema } from './uuid.js'
+
+export {
+  selfCareCompletedVariantSchema,
+  selfCareCompletionSchema,
+  selfCareCompletionStatusSchema,
+  selfCareRitualStepDraftInputSchema,
+  selfCareRitualStepDraftSchema,
+}
 
 const nullableStringInput = z
   .string()
@@ -17,7 +33,6 @@ const positiveNullableIntegerInput = z
   .nullable()
   .optional()
   .transform((value) => value ?? null)
-const optionalRatingSchema = z.number().int().min(1).max(5).optional()
 const optionalMoneySchema = z.number().nonnegative().optional()
 const nullableNumberInput = z
   .number()
@@ -104,19 +119,6 @@ export const selfCareOccurrenceStatusSchema = z.enum([
   'moved',
   'cancelled',
   'missed',
-])
-export const selfCareCompletionStatusSchema = z.enum([
-  'done',
-  'partial',
-  'skipped',
-  'moved',
-  'cancelled',
-  'alternative_done',
-])
-export const selfCareCompletedVariantSchema = z.enum([
-  'full',
-  'minimum',
-  'alternative',
 ])
 export const selfCareCourseTypeSchema = z.enum(['sessions', 'days'])
 export const selfCareReminderToneSchema = z.enum(['soft', 'normal'])
@@ -235,40 +237,6 @@ export const selfCareOccurrenceSchema = z.object({
   version: z.number().int().positive(),
 })
 
-export const selfCareCompletionSchema = z.object({
-  alternativeTitle: z.string().nullable(),
-  completedAt: z.string(),
-  completedVariant: selfCareCompletedVariantSchema.nullable(),
-  createdAt: z.string(),
-  currency: z.string().nullable().optional().default(null),
-  durationMinutes: z.number().int().positive().nullable(),
-  energyAfter: optionalRatingSchema.nullable().optional().default(null),
-  energyBefore: optionalRatingSchema.nullable().optional().default(null),
-  exerciseSets: z
-    .array(
-      z.object({
-        index: z.number().int().positive(),
-        value: z.number().finite(),
-      }),
-    )
-    .optional()
-    .default([]),
-  id: z.string(),
-  itemId: z.string(),
-  measurementUnit: z.string().nullable(),
-  measurementValue: z.number().nullable(),
-  moodAfter: optionalRatingSchema.nullable().optional().default(null),
-  moodBefore: optionalRatingSchema.nullable().optional().default(null),
-  note: z.string(),
-  occurrenceId: z.string().nullable(),
-  price: z.number().nonnegative().nullable().optional().default(null),
-  scheduledFor: z.string().nullable(),
-  status: selfCareCompletionStatusSchema,
-  updatedAt: z.string(),
-  userId: z.string(),
-  version: z.number().int().positive(),
-})
-
 export const selfCareRitualStepSchema = z.object({
   createdAt: z.string(),
   defaultChecked: z.boolean().optional().default(false),
@@ -288,23 +256,6 @@ export const selfCareRitualStepCompletionSchema = z.object({
   stepTitle: z.string().nullable().optional(),
   stepOrder: z.number().int().nonnegative().nullable().optional(),
 })
-
-const selfCareRitualStepDraftInputObjectSchema = z.object({
-  date: z.string().min(1),
-  itemId: z.string().min(1),
-  occurrenceId: z.string().min(1).nullable(),
-  stepIds: z
-    .array(z.string().min(1))
-    .transform((values) => [...new Set(values)]),
-})
-
-export const selfCareRitualStepDraftSchema =
-  selfCareRitualStepDraftInputObjectSchema.extend({
-    version: z.number().int().positive(),
-  })
-
-export const selfCareRitualStepDraftInputSchema =
-  selfCareRitualStepDraftInputObjectSchema
 
 export const selfCareRitualStepDraftListResponseSchema = z.object({
   date: z.string().min(1),
@@ -984,6 +935,7 @@ export const selfCareCompletionUpdateInputSchema = z
 
 export const selfCareRitualCompletionInputSchema =
   selfCareCompletionInputSchema.extend({
+    completeAllSteps: z.literal(true).optional(),
     steps: z
       .array(z.object({ isDone: z.boolean(), stepId: z.string().min(1) }))
       .optional()

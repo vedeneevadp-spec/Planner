@@ -1,70 +1,18 @@
 import { z } from 'zod'
 
-import { uuidV7Schema } from './uuid.js'
+import {
+  chaosInboxItemRecordSchema,
+  chaosInboxItemSchema,
+  chaosInboxKindSchema,
+  chaosInboxPrioritySchema,
+  chaosInboxShoppingCategorySchema,
+  chaosInboxSourceSchema,
+  chaosInboxStatusSchema,
+  shoppingProductUrlSchema,
+} from './chaos-inbox-item.js'
+import { generateUuidV7, uuidV7Schema } from './uuid.js'
 
-const nullableStringWithDefault = z
-  .string()
-  .nullable()
-  .optional()
-  .transform((value) => value ?? null)
-
-export const chaosInboxSourceSchema = z.enum([
-  'manual',
-  'quick_add',
-  'widget',
-  'voice',
-])
-export const chaosInboxStatusSchema = z.enum([
-  'new',
-  'in_review',
-  'converted',
-  'archived',
-])
-export const chaosInboxKindSchema = z.enum([
-  'unknown',
-  'task',
-  'note',
-  'shopping',
-  'event',
-  'idea',
-])
-export const chaosInboxPrioritySchema = z.enum(['low', 'medium', 'high'])
-export const chaosInboxShoppingCategorySchema = z.enum([
-  'groceries',
-  'household',
-  'other',
-])
-
-// Share targets may supply arbitrary text. Only navigable HTTP(S) links belong on a purchase.
-export const shoppingProductUrlSchema = z
-  .url({ protocol: /^https?$/ })
-  .max(8192)
-  .regex(/^https?:\/\/[^\s\\]+$/iu)
-
-export const chaosInboxItemSchema = z.object({
-  id: z.string(),
-  userId: z.string(),
-  text: z.string().min(1).max(5000),
-  source: chaosInboxSourceSchema,
-  status: chaosInboxStatusSchema,
-  kind: chaosInboxKindSchema,
-  sphereId: nullableStringWithDefault,
-  priority: chaosInboxPrioritySchema.nullable().optional().default(null),
-  isFavorite: z.boolean().optional().default(false),
-  productUrl: shoppingProductUrlSchema.nullable().optional(),
-  shoppingCategory: chaosInboxShoppingCategorySchema
-    .nullable()
-    .optional()
-    .default(null),
-  dueDate: nullableStringWithDefault,
-  convertedTaskId: nullableStringWithDefault,
-  convertedNoteId: nullableStringWithDefault,
-  linkedTaskDeleted: z.boolean().default(false),
-  activatedAt: z.string().nullable().optional().default(null),
-  completedAt: z.string().nullable().optional().default(null),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-})
+export * from './chaos-inbox-item.js'
 
 export const newChaosInboxItemInputSchema = z.object({
   id: uuidV7Schema.optional(),
@@ -84,7 +32,7 @@ export const createChaosInboxItemsInputSchema = z.object({
   items: z.array(newChaosInboxItemInputSchema).min(1).max(100),
 })
 
-export const chaosInboxItemUpdateInputSchema = z
+const chaosInboxPatchSchema = z
   .object({
     text: z.string().trim().min(1).max(5000).optional(),
     kind: chaosInboxKindSchema.optional(),
@@ -110,9 +58,128 @@ export const chaosInboxItemUpdateInputSchema = z
     'At least one chaos inbox field must be provided.',
   )
 
+export const chaosInboxItemUpdateInputSchema = chaosInboxPatchSchema.safeExtend(
+  {
+    expectedVersion: z.number().int().positive().optional(),
+    expectedFavorite: z.boolean().optional(),
+    expectedShoppingRevision: z.uuid().optional(),
+    shoppingRevision: uuidV7Schema.optional(),
+  },
+)
+
+// Urgency and favorite marks belong to the same purchase until it is bought or re-added.
+export function nextShoppingRevision(patch: ChaosInboxItemUpdateInput) {
+  const {
+    expectedVersion: _version,
+    expectedFavorite: _favorite,
+    expectedShoppingRevision: _previous,
+    shoppingRevision,
+    isFavorite: _mark,
+    priority: _priority,
+    ...fields
+  } = patch
+  // Keep the token of an edit already persisted by an earlier client.
+  return (
+    shoppingRevision ??
+    (Object.keys(fields).length ? generateUuidV7() : undefined)
+  )
+}
+
+export function shoppingMarkMerge(patch: ChaosInboxItemUpdateInput) {
+  const {
+    status,
+    expectedVersion,
+    expectedFavorite,
+    expectedShoppingRevision,
+    shoppingRevision: _revision,
+    priority: _priority,
+    productUrl: _url,
+    shoppingCategory: _category,
+    ...other
+  } = patch
+  if (
+    expectedFavorite === undefined ||
+    expectedVersion === undefined ||
+    (status !== 'archived' && status !== 'new') ||
+    Object.keys(other).length
+  )
+    return
+  return {
+    status: status === 'archived' ? 'new' : 'archived',
+    // Older queues can only prove a single adjacent favorite change.
+    ...(expectedShoppingRevision
+      ? {}
+      : { favorite: !expectedFavorite, version: expectedVersion + 1 }),
+  } as const
+}
+
+export function matchesInboxUpdate(
+  item: ChaosInboxItemRecord,
+  patch: ChaosInboxItemUpdateInput,
+) {
+  const { expectedVersion, expectedShoppingRevision } = patch
+  if (
+    expectedShoppingRevision &&
+    (item.kind !== 'shopping' ||
+      item.shoppingRevision !== expectedShoppingRevision)
+  )
+    return false
+  // The repository handles restoration of deleted rows separately.
+  if (
+    item.deletedAt ||
+    expectedVersion === undefined ||
+    item.version === expectedVersion
+  )
+    return true
+  const merge = shoppingMarkMerge(patch)
+  return Boolean(
+    merge &&
+    item.kind === 'shopping' &&
+    item.status === merge.status &&
+    (merge.version === undefined ||
+      (item.version === merge.version && item.isFavorite === merge.favorite)),
+  )
+}
+
+export const chaosInboxDeleteQuerySchema = z.object({
+  expectedVersion: z.coerce.number().int().positive().optional(),
+  expectedShoppingRevision: z.uuid().optional(),
+  restoredRevision: uuidV7Schema.optional(),
+})
+export type ChaosInboxDeleteQuery = z.infer<typeof chaosInboxDeleteQuerySchema>
+
+export function matchesInboxDeletion(
+  item: ChaosInboxItemRecord,
+  {
+    expectedVersion,
+    expectedShoppingRevision,
+    restoredRevision,
+  }: ChaosInboxDeleteQuery,
+) {
+  if (item.kind === 'shopping') {
+    if (
+      restoredRevision &&
+      item.shoppingRevision === restoredRevision &&
+      item.status === 'new' &&
+      expectedVersion !== undefined &&
+      item.version > expectedVersion
+    )
+      return true
+    if (expectedShoppingRevision)
+      return (
+        item.shoppingRevision === expectedShoppingRevision &&
+        (expectedVersion === undefined || item.version >= expectedVersion)
+      )
+  }
+  return (
+    !expectedShoppingRevision &&
+    (expectedVersion === undefined || item.version === expectedVersion)
+  )
+}
+
 export const chaosInboxBulkUpdateInputSchema = z.object({
   ids: z.array(z.string().min(1)).min(1).max(200),
-  patch: chaosInboxItemUpdateInputSchema,
+  patch: chaosInboxPatchSchema,
 })
 
 export const chaosInboxListFiltersSchema = z.object({
@@ -139,11 +206,6 @@ export const chaosInboxConvertToTaskResponseSchema = z.object({
   taskId: z.string(),
 })
 
-export const chaosInboxItemRecordSchema = chaosInboxItemSchema.extend({
-  workspaceId: z.string(),
-  deletedAt: z.string().nullable(),
-  version: z.number().int().positive(),
-})
 export const chaosInboxListRecordResponseSchema =
   chaosInboxListResponseSchema.extend({
     items: z.array(chaosInboxItemRecordSchema),

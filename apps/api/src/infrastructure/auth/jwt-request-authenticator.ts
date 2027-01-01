@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises'
+
 import type { FastifyRequest } from 'fastify'
 import { errors as joseErrors, type JWTPayload, jwtVerify } from 'jose'
 import { z } from 'zod'
@@ -27,6 +29,8 @@ export interface AccessSessionValidator {
 }
 
 export class JwtRequestAuthenticator implements RequestAuthenticator {
+  private readonly pendingChecks = new Map<string, Promise<boolean>>()
+
   constructor(
     private readonly config: JwtAuthRuntimeConfig,
     private readonly sessionValidator?: AccessSessionValidator | undefined,
@@ -34,6 +38,7 @@ export class JwtRequestAuthenticator implements RequestAuthenticator {
 
   async authenticate(
     request: Pick<FastifyRequest, 'headers'>,
+    options?: { batchSessionCheck?: boolean },
   ): Promise<AuthenticatedRequestContext> {
     const accessToken = readBearerToken(request.headers.authorization)
 
@@ -48,21 +53,33 @@ export class JwtRequestAuthenticator implements RequestAuthenticator {
     const claims = await this.verifyAccessToken(accessToken)
 
     if (this.sessionValidator) {
-      if (
-        !claims.sessionId ||
-        !(await this.sessionValidator.isSessionActive(
-          claims.sub,
-          claims.sessionId,
-        ))
-      ) {
-        throw invalidAccessTokenError()
-      }
+      const { sub, sessionId } = claims
+      if (!sessionId) throw invalidAccessTokenError()
+      const validator = this.sessionValidator
+      const check = () => validator.isSessionActive(sub, sessionId)
+      const active = options?.batchSessionCheck
+        ? await this.batchCheck(sub + ':' + sessionId, check)
+        : await check()
+      if (!active) throw invalidAccessTokenError()
     }
 
     return {
       accessToken,
       claims,
     }
+  }
+
+  // JWT verification is per request. Share only checks waiting to start,
+  // never an earlier session result or a query already in progress.
+  private batchCheck(key: string, check: () => Promise<boolean>) {
+    const waiting = this.pendingChecks.get(key)
+    if (waiting) return waiting
+    const pending = delay(5).then(() => {
+      this.pendingChecks.delete(key)
+      return check()
+    })
+    this.pendingChecks.set(key, pending)
+    return pending
   }
 
   private async verifyAccessToken(

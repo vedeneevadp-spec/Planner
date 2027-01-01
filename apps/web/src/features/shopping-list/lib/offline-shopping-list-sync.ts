@@ -1,4 +1,7 @@
-import type { ChaosInboxItemRecord } from '@planner/contracts'
+import {
+  type ChaosInboxItemRecord,
+  chaosInboxItemRecordSchema,
+} from '@planner/contracts'
 
 import { assertOfflineWorkspaceEpoch } from '@/shared/lib/api-client'
 import {
@@ -19,10 +22,10 @@ import {
   listRetryableShoppingListOfflineMutations,
   markShoppingListOfflineMutationConflicted,
   markShoppingListOfflineMutationFailed,
-  markShoppingListOfflineMutationSyncing,
+  queuedShoppingUpdate,
   removeCachedShoppingListItem,
+  saveCachedShoppingListChange,
   type ShoppingListOfflineMutationRecord,
-  upsertCachedShoppingListItem,
 } from './offline-shopping-list-store'
 import {
   type ShoppingListApiClient,
@@ -36,17 +39,21 @@ export interface ShoppingListOfflineDrainResult {
   synced: number
 }
 
-export interface DrainShoppingListOfflineQueueOptions {
+export interface DrainShoppingListOfflineQueueOptions extends OfflineMutationCallbacks {
   actorUserId: string
   api: ShoppingListApiClient
-  onItemDeleted?: (itemId: string) => void
-  onItemSynced?: (item: ChaosInboxItemRecord) => void
   workspaceId: string
 }
 
 interface OfflineMutationCallbacks {
-  onItemDeleted?: (itemId: string) => void
-  onItemSynced?: (item: ChaosInboxItemRecord) => void
+  onItemDeleted?: (
+    itemId: string,
+    mutation: ShoppingListOfflineMutationRecord,
+  ) => void
+  onItemSynced?: (
+    item: ChaosInboxItemRecord,
+    mutation: ShoppingListOfflineMutationRecord,
+  ) => void
 }
 
 export function drainShoppingListOfflineQueue(
@@ -61,9 +68,8 @@ export function drainShoppingListOfflineQueue(
 async function drainShoppingListOfflineQueueUnlocked({
   actorUserId,
   api,
-  onItemDeleted,
-  onItemSynced,
   workspaceId,
+  ...callbacks
 }: DrainShoppingListOfflineQueueOptions): Promise<ShoppingListOfflineDrainResult> {
   const generation = getShoppingListOfflineWorkspaceWriteGeneration(workspaceId)
   const isCurrent = () =>
@@ -74,15 +80,6 @@ async function drainShoppingListOfflineQueueUnlocked({
   const result = createOfflineDrainResult<ShoppingListOfflineDrainResult>({
     conflicted: 0,
   })
-  const callbacks: OfflineMutationCallbacks = {}
-
-  if (onItemDeleted) {
-    callbacks.onItemDeleted = onItemDeleted
-  }
-
-  if (onItemSynced) {
-    callbacks.onItemSynced = onItemSynced
-  }
 
   return drainOfflineQueue({
     isCurrent,
@@ -92,7 +89,6 @@ async function drainShoppingListOfflineQueueUnlocked({
       getMutationId: (mutation) => mutation.id,
       listRetryableMutations: () =>
         listRetryableShoppingListOfflineMutations(workspaceId, actorUserId),
-      markMutationSyncing: markShoppingListOfflineMutationSyncing,
     },
     apply: (mutation) =>
       applyOfflineMutation(api, mutation, callbacks, isCurrent),
@@ -105,6 +101,9 @@ async function drainShoppingListOfflineQueueUnlocked({
           markShoppingListOfflineMutationConflicted(
             mutationId,
             conflict.message,
+            input.error instanceof ShoppingConflictForReview
+              ? input.error
+              : undefined,
           ),
         markFailed: (mutationId, message) =>
           markShoppingListOfflineMutationFailed(
@@ -129,6 +128,47 @@ export function isQueueableShoppingListMutationError(error: unknown): boolean {
   }
 
   return isBrowserRetryableOfflineError(error)
+}
+
+class ShoppingConflictForReview extends Error {
+  readonly current: ChaosInboxItemRecord | undefined
+
+  constructor(current?: ChaosInboxItemRecord) {
+    super('Не удалось подтвердить изменение покупки.')
+    this.current = current
+  }
+}
+
+function needsShoppingReview(
+  mutation: Exclude<
+    ShoppingListOfflineMutationRecord,
+    { type: 'shopping.create' }
+  >,
+  current: ChaosInboxItemRecord,
+) {
+  if (mutation.type === 'shopping.delete')
+    return !mutation.expectedVersion && !mutation.expectedShoppingRevision
+  const { patch } = mutation
+  // A retry can observe its own write after losing the response.
+  if (
+    patch.shoppingRevision &&
+    patch.shoppingRevision === current.shoppingRevision
+  )
+    return false
+  if (
+    patch.status === 'archived' &&
+    !patch.expectedVersion &&
+    !patch.expectedShoppingRevision &&
+    !mutation.baseRevision
+  )
+    return true
+  // Attaching a URL changes the revision, just like buying the item again.
+  return (
+    (patch.productUrl && patch.productUrl !== current.productUrl) ||
+    ((patch.productUrl || current.productUrl) &&
+      patch.status &&
+      patch.status !== current.status)
+  )
 }
 
 async function applyOfflineMutation(
@@ -156,25 +196,69 @@ async function applyOfflineMutation(
     return
   }
 
-  if (mutation.type === 'shopping.update') {
-    const item = await trackOfflineMutation(
-      mutation.workspaceId,
-      mutation.id,
-      () => api.updateItem(mutation.itemId, mutation.patch),
-    )
-
-    if (!isCurrent()) return
-    await commitSyncedShoppingListItem(mutation, item, callbacks, isCurrent)
-
-    return
-  }
-
   try {
+    if (mutation.type === 'shopping.update') {
+      const patch = queuedShoppingUpdate(mutation)
+      if (!patch) throw new ShoppingConflictForReview()
+      const item = await trackOfflineMutation(
+        mutation.workspaceId,
+        mutation.id,
+        () => api.updateItem(mutation.itemId, patch),
+      )
+      if (isCurrent())
+        await commitSyncedShoppingListItem(mutation, item, callbacks, isCurrent)
+      return
+    }
     await trackOfflineMutation(mutation.workspaceId, mutation.id, () =>
-      api.removeItem(mutation.itemId),
+      // Old queue entries can safely delete only the initial revision.
+      api.removeItem(mutation.itemId, {
+        expectedVersion: mutation.expectedVersion ?? 1,
+        expectedShoppingRevision: mutation.expectedShoppingRevision,
+        restoredRevision: mutation.restoredRevision,
+      }),
     )
   } catch (error) {
-    if (!isMissingShoppingListItemError(error)) {
+    // Keep a reactivated purchase, even if the device goes offline again.
+    if (
+      error instanceof ShoppingListApiError &&
+      error.code === 'chaos_inbox_version_conflict'
+    ) {
+      const current = chaosInboxItemRecordSchema.safeParse(error.details).data
+      if (
+        current?.kind !== 'shopping' ||
+        current.id !== mutation.itemId ||
+        current.workspaceId !== mutation.workspaceId
+      )
+        throw error
+      if (!isCurrent()) return
+      if (needsShoppingReview(mutation, current))
+        throw new ShoppingConflictForReview(current)
+      if (
+        mutation.type === 'shopping.update' &&
+        (mutation.patch.status === 'new' || !mutation.patch.status) &&
+        (!mutation.patch.shoppingRevision ||
+          mutation.patch.shoppingRevision !== current.shoppingRevision)
+      ) {
+        const saved = await saveCachedShoppingListChange(
+          mutation.workspaceId,
+          current,
+          undefined,
+          mutation,
+        )
+        if (saved && isCurrent()) callbacks.onItemSynced?.(current, mutation)
+      } else
+        await commitSyncedShoppingListItem(
+          mutation,
+          current,
+          callbacks,
+          isCurrent,
+        )
+      return
+    }
+    if (
+      mutation.type !== 'shopping.delete' ||
+      !isMissingShoppingListItemError(error)
+    ) {
       throw error
     }
   }
@@ -182,7 +266,7 @@ async function applyOfflineMutation(
   if (!isCurrent()) return
   if (!(await hasLaterShoppingListMutation(mutation))) {
     await removeCachedShoppingListItem(mutation.workspaceId, mutation.itemId)
-    if (isCurrent()) callbacks.onItemDeleted?.(mutation.itemId)
+    if (isCurrent()) callbacks.onItemDeleted?.(mutation.itemId, mutation)
   }
 }
 
@@ -242,8 +326,8 @@ async function commitSyncedShoppingListItem(
     return
   }
 
-  await upsertCachedShoppingListItem(mutation.workspaceId, item)
-  if (isCurrent()) callbacks.onItemSynced?.(item)
+  await saveCachedShoppingListChange(mutation.workspaceId, item)
+  if (isCurrent()) callbacks.onItemSynced?.(item, mutation)
 }
 
 async function hasLaterShoppingListMutation(
@@ -266,10 +350,11 @@ async function hasLaterShoppingListMutation(
     .some((queuedMutation) => queuedMutation.itemId === mutation.itemId)
 }
 
-function isTerminalShoppingListSyncError(
-  error: unknown,
-): error is ShoppingListApiError {
-  return isMissingShoppingListItemError(error)
+function isTerminalShoppingListSyncError(error: unknown): boolean {
+  return (
+    error instanceof ShoppingConflictForReview ||
+    isMissingShoppingListItemError(error)
+  )
 }
 
 function isMissingShoppingListItemError(

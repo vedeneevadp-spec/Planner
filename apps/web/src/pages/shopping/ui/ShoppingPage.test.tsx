@@ -458,6 +458,64 @@ describe('ShoppingPage', () => {
     ).toBeVisible()
   })
 
+  it('показывает неприменённое действие и снимает конфликт без повтора удаления', () => {
+    const acceptServerItem = vi.fn()
+    const retry = vi.fn()
+    mocks.useShoppingListSyncStatus.mockReturnValue({
+      conflictedMutationCount: 1,
+      queuedMutationCount: 0,
+      review: { id: 'legacy', type: 'shopping.delete', reviewTitle: 'Чай' },
+      acceptServerItem,
+      retry,
+    })
+    renderShoppingPage('/shopping')
+    expect(screen.getByText(/Не удалось удалить «Чай»/)).toBeVisible()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Оставить как на сервере' }),
+    )
+    expect(acceptServerItem).toHaveBeenCalledExactlyOnceWith('legacy')
+    expect(retry).not.toHaveBeenCalled()
+    expect(mocks.removeItem).not.toHaveBeenCalled()
+  })
+
+  it('повторяет чтение списка при конфликте, не принимая серверную версию', () => {
+    const refetch = vi.fn()
+    const acceptServerItem = vi.fn()
+    const retry = vi.fn()
+    mocks.useShoppingListSummary.mockReturnValue(
+      createShoppingListSummary({
+        refetch,
+        hasNetworkReadError: true,
+        readError: new TypeError('Failed to fetch'),
+      }),
+    )
+    mocks.useShoppingListSyncStatus.mockReturnValue({
+      conflictedMutationCount: 1,
+      queuedMutationCount: 0,
+      review: { id: 'legacy', type: 'shopping.delete', reviewTitle: 'Чай' },
+      acceptServerItem,
+      retry,
+    })
+    const { rerender } = renderShoppingPage('/shopping')
+    const accept = screen.getByRole('button', {
+      name: 'Оставить как на сервере',
+    })
+    expect(accept).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Обновить' }))
+    expect(refetch).toHaveBeenCalledOnce()
+    expect(retry).not.toHaveBeenCalled()
+    expect(acceptServerItem).not.toHaveBeenCalled()
+    mocks.useShoppingListSummary.mockReturnValue(createShoppingListSummary())
+    rerender(
+      <MemoryRouter>
+        <ShoppingPage />
+      </MemoryRouter>,
+    )
+    expect(screen.getByText(/Не удалось удалить «Чай»/)).toBeVisible()
+    expect(accept).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Обновить' })).toBeNull()
+  })
+
   it('keeps the draft through loading and a failed save, then clears it on retry', async () => {
     mocks.createItem.mockRejectedValueOnce(new Error('Ошибка сохранения'))
     const { rerender } = renderShoppingPage('/shopping')

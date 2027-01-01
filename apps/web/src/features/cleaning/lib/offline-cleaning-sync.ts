@@ -40,11 +40,15 @@ const activeCleaningDrains = new Map<
   Promise<CleaningOfflineDrainResult>
 >()
 
+export function pendingCleaningSync(workspaceId: string, actorUserId: string) {
+  return activeCleaningDrains.get(`${workspaceId}:${actorUserId}`)
+}
+
 export function drainCleaningOfflineQueue(
   options: DrainCleaningOfflineQueueOptions,
 ): Promise<CleaningOfflineDrainResult> {
   const scopeKey = `${options.workspaceId}:${options.actorUserId}`
-  const active = activeCleaningDrains.get(scopeKey)
+  const active = pendingCleaningSync(options.workspaceId, options.actorUserId)
 
   if (active) {
     if (!options.afterEnqueue) return active
@@ -406,11 +410,18 @@ async function applyCleaningOfflineMutation(
   }
 
   if (mutation.type === 'task.update') {
+    const { input, editedFrom, expectedVersion } = mutation
+    const titleOnly =
+      input.title &&
+      editedFrom &&
+      Object.keys(editedFrom).every((key) => key === 'title')
     return {
       kind: 'task',
       value: await api.updateTask(
         mutation.taskId,
-        { ...mutation.input, expectedVersion: mutation.expectedVersion },
+        titleOnly
+          ? { title: input.title, expectedVersion }
+          : { ...input, expectedVersion },
         operation,
       ),
     }

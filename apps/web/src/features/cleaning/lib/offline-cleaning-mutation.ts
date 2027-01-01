@@ -35,6 +35,7 @@ export type CleaningOfflineMutationRecord =
       zoneId: string
     })
   | (CleaningOfflineMutationBase & {
+      editedFrom?: Record<string, unknown>
       expectedVersion: number
       input: CleaningZoneUpdateInput
       type: 'zone.update'
@@ -52,6 +53,7 @@ export type CleaningOfflineMutationRecord =
       type: 'task.create'
     })
   | (CleaningOfflineMutationBase & {
+      editedFrom?: Record<string, unknown>
       expectedVersion: number
       input: CleaningTaskUpdateInput
       taskId: string

@@ -55,7 +55,8 @@ export function registerApiObservability(
     reply.header('x-request-id', request.id)
   })
 
-  app.addHook('onResponse', async (request, reply) => {
+  function recordResponse(request: FastifyRequest, reply: FastifyReply) {
+    if (!requestStartTimes.has(request)) return
     const durationMs = readRequestDurationMs(request)
     metrics.inFlightRequests = Math.max(metrics.inFlightRequests - 1, 0)
     metrics.requestsTotal += 1
@@ -68,7 +69,18 @@ export function registerApiObservability(
       reply.statusCode,
       (metrics.responsesByStatus.get(reply.statusCode) ?? 0) + 1,
     )
+    requestStartTimes.delete(request)
+  }
+
+  // Account for stream setup once. Its lifetime includes time idle on the client.
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (String(reply.getHeader('content-type')).startsWith('text/event-stream'))
+      recordResponse(request, reply)
+    return payload
   })
+  app.addHook('onResponse', async (request, reply) =>
+    recordResponse(request, reply),
+  )
 
   app.get('/api/metrics', async (_request, reply) => {
     reply.type('text/plain; version=0.0.4; charset=utf-8')

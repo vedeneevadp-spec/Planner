@@ -23,6 +23,7 @@ import {
   reconcileCleaningDueDate,
 } from './cleaning.schedule-reconciliation.js'
 import {
+  assertCleaningDayFree,
   buildCleaningTodayResponse,
   calculateNextCleaningDueDate,
   calculateNextCleaningZoneCycleDate,
@@ -32,6 +33,7 @@ import {
   createStoredCleaningTaskRecord,
   createStoredCleaningTaskStateRecord,
   createStoredCleaningZoneRecord,
+  nextZoneSortOrder,
   normalizeSeasonMonths,
   normalizeTags,
   sortCleaningHistory,
@@ -108,6 +110,14 @@ export class MemoryCleaningRepository implements CleaningRepository {
           },
         )
       }
+
+      const day = command.input.dayOfWeek
+      if (day !== undefined && day !== zone.dayOfWeek)
+        assertCleaningDayFree(
+          this.listWorkspaceZones(zone.workspaceId).some(
+            (z) => z.dayOfWeek === day,
+          ),
+        )
 
       const nextZone: StoredCleaningZoneRecord = {
         ...zone,
@@ -491,29 +501,14 @@ export class MemoryCleaningRepository implements CleaningRepository {
       }
 
       try {
-        const occupiedDayById = new Map(
-          this.listWorkspaceZones(command.context.workspaceId).map((zone) => [
-            zone.dayOfWeek,
-            zone.id,
-          ]),
-        )
-
         for (const entry of command.input.zones) {
-          const occupiedZoneId = occupiedDayById.get(entry.zone.dayOfWeek)
-
-          if (occupiedZoneId && occupiedZoneId !== entry.zone.id) {
-            throw new HttpError(
-              409,
-              'cleaning_seed_day_conflict',
-              'A cleaning zone already uses one of the seed weekdays.',
-            )
-          }
-
-          const zone = this.createZoneRecord({
-            context: command.context,
-            input: entry.zone,
-          })
-          occupiedDayById.set(zone.dayOfWeek, zone.id)
+          const zone = this.createZoneRecord(
+            {
+              context: command.context,
+              input: entry.zone,
+            },
+            true,
+          )
 
           for (const input of entry.tasks) {
             if (input.zoneId !== zone.id) {
@@ -541,6 +536,7 @@ export class MemoryCleaningRepository implements CleaningRepository {
 
   private createZoneRecord(
     command: CreateCleaningZoneCommand,
+    seed = false,
   ): StoredCleaningZoneRecord {
     const existingZone = command.input.id
       ? this.zones.get(command.input.id)
@@ -558,16 +554,23 @@ export class MemoryCleaningRepository implements CleaningRepository {
       throwCreateIdConflict('zone')
     }
 
+    const zones = this.listWorkspaceZones(command.context.workspaceId)
+    assertCleaningDayFree(
+      zones.some((z) => z.dayOfWeek === command.input.dayOfWeek),
+      seed,
+    )
     const zone = createStoredCleaningZoneRecord(command.input, {
       actorUserId: command.context.actorUserId,
       sortOrder:
         command.input.sortOrder ??
-        this.listWorkspaceZones(command.context.workspaceId).length,
+        nextZoneSortOrder(zones.map((z) => z.sortOrder)),
       workspaceId: command.context.workspaceId,
     })
 
     this.zones.set(zone.id, zone)
-
+    command.onInserted?.(
+      zones.filter((z) => z.isActive).length + Number(zone.isActive),
+    )
     return zone
   }
 
@@ -623,6 +626,7 @@ export class MemoryCleaningRepository implements CleaningRepository {
       ),
     )
 
+    command.onInserted?.()
     return task
   }
 

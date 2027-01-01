@@ -1,5 +1,7 @@
 import {
   type CleaningPriority,
+  type CleaningTaskRecord,
+  type CleaningZoneRecord,
   type CleaningZoneUpdateInput,
   generateUuidV7,
 } from '@planner/contracts'
@@ -487,12 +489,22 @@ export function CleaningPage() {
 }
 
 export function CleaningSettingsPage() {
+  const planQuery = useCleaningPlan()
+  return (
+    <CleaningSettings key={planQuery.cacheIdentity} planQuery={planQuery} />
+  )
+}
+
+function CleaningSettings({
+  planQuery,
+}: {
+  planQuery: ReturnType<typeof useCleaningPlan>
+}) {
   const params = useParams()
   const location = useLocation()
   const navigate = useNavigate()
   const plannerTimeZone = usePlannerTimeZone()
   const todayKey = getTodayDate(plannerTimeZone)
-  const planQuery = useCleaningPlan()
   const seedMutation = useSeedCleaningTemplates()
   const createZoneMutation = useCreateCleaningZone()
   const updateZoneMutation = useUpdateCleaningZone()
@@ -506,10 +518,17 @@ export function CleaningSettingsPage() {
     getIsoWeekdayFromDate(todayKey),
   )
   const [taskDraft, setTaskDraft] = useState<TaskDraft>(EMPTY_TASK_DRAFT)
+  const [taskEditors, setTaskEditors] = useState<
+    { task: CleaningTaskRecord; zone: CleaningZoneRecord | null }[]
+  >([])
   const [formError, setFormError] = useState<string | null>(null)
   const [isZoneCreateOpen, setIsZoneCreateOpen] = useState(false)
-  const [isZoneEditOpen, setIsZoneEditOpen] = useState(false)
-  const [isTaskCreateOpen, setIsTaskCreateOpen] = useState(false)
+  const [zoneEditor, setZoneEditor] = useState<{
+    zone: CleaningZoneRecord | null
+    locationKey: string
+  }>()
+  const [taskZone, setTaskZone] = useState<typeof zoneEditor>()
+  const isTaskCreateOpen = taskZone !== undefined
   const [isSeeding, setIsSeeding] = useState(false)
   const isBrowserOffline = useBrowserOffline()
   const plan = planQuery.data
@@ -546,16 +565,38 @@ export function CleaningSettingsPage() {
   const isGeneralSelected = location.pathname === CLEANING_GENERAL_SETTINGS_PATH
   const todayZone =
     zones.find((zone) => zone.dayOfWeek === todayWeekday) ?? zones[0] ?? null
+  // Keep the draft's zone across sync, but respect Back and Forward.
+  const pinnedZone = [taskZone, zoneEditor].find(
+    (editor) => editor?.locationKey === location.key,
+  )?.zone
+  const selectedZoneId = pinnedZone?.id ?? params.zoneId
   const selectedZone = isGeneralSelected
     ? null
-    : (zones.find((zone) => zone.id === params.zoneId) ?? todayZone)
-  const selectedTasks = isGeneralSelected
-    ? tasks.filter((task) => task.scope === 'general')
-    : selectedZone
-      ? tasks.filter(
-          (task) => task.scope === 'zone' && task.zoneId === selectedZone.id,
-        )
-      : []
+    : (zones.find((zone) => zone.id === selectedZoneId) ??
+      pinnedZone ??
+      todayZone ??
+      taskEditors[0]?.zone ??
+      null)
+  const selection = { zone: selectedZone, locationKey: location.key }
+  if (taskZone && taskZone.locationKey !== location.key) setTaskZone(selection)
+  const zoneRemoved = !!selectedZone && !zones.includes(selectedZone)
+  const isZoneEditOpen = !!zoneEditor
+  const inSection = (task: (typeof tasks)[number]) =>
+    isGeneralSelected
+      ? task.scope === 'general'
+      : task.scope === 'zone' && task.zoneId === selectedZone?.id
+  const selectedTasks = tasks.filter(inSection)
+  // Keep open editors mounted across remote moves and deletions, outside statistics.
+  const isEditing = (task: CleaningTaskRecord) =>
+    taskEditors.some((editor) => editor.task.id === task.id)
+  const removedTasks = taskEditors
+    .map((editor) => editor.task)
+    .filter((task) => !tasks.some((t) => t.id === task.id))
+  const visibleTasks = taskEditors.length
+    ? tasks
+        .filter((task) => inSection(task) || isEditing(task))
+        .concat(removedTasks)
+    : selectedTasks
   const taskDraftRepeatInterval =
     taskDraft.frequencyType === 'custom'
       ? taskDraft.customIntervalDays
@@ -598,27 +639,16 @@ export function CleaningSettingsPage() {
       seedMutation.error,
     ])
 
-  const selectedZoneDayOfWeek = freeWeekdays.some(
-    (day) => day.value === zoneDayOfWeek,
-  )
-    ? zoneDayOfWeek
-    : (freeWeekdays[0]?.value ?? zoneDayOfWeek)
+  const isZoneDayFree = freeWeekdays.some((day) => day.value === zoneDayOfWeek)
 
   async function handleCreateZone(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
+    if (!isZoneDayFree) return
     const title = zoneTitle.trim()
-    const selectedFreeWeekday = freeWeekdays.find(
-      (day) => day.value === selectedZoneDayOfWeek,
-    )
 
     if (!title) {
       setFormError('Введите название зоны.')
-      return
-    }
-
-    if (!selectedFreeWeekday) {
-      setFormError('Свободных дней для новой зоны нет.')
       return
     }
 
@@ -626,7 +656,7 @@ export function CleaningSettingsPage() {
 
     try {
       await createZoneMutation.mutateAsync({
-        dayOfWeek: selectedFreeWeekday.value,
+        dayOfWeek: zoneDayOfWeek,
         description: zoneDescription.trim(),
         isActive: true,
         title,
@@ -644,6 +674,10 @@ export function CleaningSettingsPage() {
 
     if (!selectedZone && !isGeneralSelected) {
       setFormError('Сначала добавьте зону.')
+      return
+    }
+    if (zoneRemoved) {
+      setFormError('Исходная зона недоступна. Выберите зону заново.')
       return
     }
 
@@ -683,10 +717,10 @@ export function CleaningSettingsPage() {
         scope: isGeneralSelected ? 'general' : 'zone',
         tags: parseTags(taskDraft.tags),
         title,
-        zoneId: isGeneralSelected ? null : selectedZone!.id,
+        zoneId: selectedZone?.id ?? null,
       })
       setTaskDraft(EMPTY_TASK_DRAFT)
-      setIsTaskCreateOpen(false)
+      setTaskZone(undefined)
     } catch {
       // mutation state renders the error
     }
@@ -709,7 +743,7 @@ export function CleaningSettingsPage() {
       })
       .then(() => {
         if (options.closeEditorOnSuccess) {
-          setIsZoneEditOpen(false)
+          setZoneEditor(undefined)
         }
       })
       .catch(() => {
@@ -879,7 +913,7 @@ export function CleaningSettingsPage() {
               <span aria-hidden="true">*</span>
               <span>Неделя</span>
             </div>
-            {freeWeekdays.length > 0 ? (
+            {freeWeekdays.length > 0 || isZoneCreateOpen ? (
               <button
                 className={cx(
                   styles.zoneAddButton,
@@ -892,6 +926,14 @@ export function CleaningSettingsPage() {
                 }
                 aria-expanded={isZoneCreateOpen}
                 onClick={() => {
+                  if (
+                    !isZoneCreateOpen &&
+                    !isZoneDayFree &&
+                    freeWeekdays[0] &&
+                    !zoneTitle &&
+                    !zoneDescription
+                  )
+                    setZoneDayOfWeek(freeWeekdays[0].value)
                   setIsZoneCreateOpen((current) => !current)
                   setFormError(null)
                 }}
@@ -907,20 +949,29 @@ export function CleaningSettingsPage() {
             selectedZone={selectedZone}
             zones={zones}
             onSelect={(zoneId) => {
-              setIsZoneEditOpen(false)
-              setIsTaskCreateOpen(false)
+              setTaskEditors([])
+              setZoneEditor(undefined)
+              setTaskZone(undefined)
               setFormError(null)
               void navigate(`/cleaning/settings/zones/${zoneId}`)
             }}
             onSelectGeneral={() => {
-              setIsZoneEditOpen(false)
-              setIsTaskCreateOpen(false)
+              setTaskEditors([])
+              setZoneEditor(undefined)
+              setTaskZone(undefined)
               setFormError(null)
               void navigate(CLEANING_GENERAL_SETTINGS_PATH)
             }}
           />
 
-          {freeWeekdays.length > 0 && isZoneCreateOpen ? (
+          {isZoneCreateOpen && !isZoneDayFree ? (
+            <p role="alert" className={styles.emptyCopy}>
+              {freeWeekdays.length
+                ? 'Этот день уже занят. Выберите другой день.'
+                : 'Свободных дней для новой зоны нет. Скопируйте нужный текст перед закрытием.'}
+            </p>
+          ) : null}
+          {isZoneCreateOpen ? (
             <form
               className={cx(styles.inlineForm, styles.zoneCreateForm)}
               onSubmit={(event) => {
@@ -940,8 +991,9 @@ export function CleaningSettingsPage() {
               />
               <SelectPicker
                 ariaLabel="День новой зоны"
-                value={String(selectedZoneDayOfWeek)}
-                disabled={isBusy}
+                value={String(zoneDayOfWeek)}
+                placeholder={getWeekdayLabel(zoneDayOfWeek)}
+                disabled={isBusy || !freeWeekdays.length}
                 options={freeWeekdays.map((day) => ({
                   label: day.label,
                   value: String(day.value),
@@ -963,7 +1015,7 @@ export function CleaningSettingsPage() {
               <button
                 className={styles.primaryButton}
                 type="submit"
-                disabled={isBusy}
+                disabled={isBusy || !isZoneDayFree}
               >
                 <PlusIcon size={17} strokeWidth={2.15} />
                 <span>Добавить</span>
@@ -996,7 +1048,7 @@ export function CleaningSettingsPage() {
                           isZoneEditOpen && styles.iconButtonActive,
                         )}
                         type="button"
-                        disabled={isBusy}
+                        disabled={isBusy || (zoneRemoved && !isZoneEditOpen)}
                         aria-label={
                           isZoneEditOpen
                             ? 'Скрыть редактирование зоны'
@@ -1004,7 +1056,7 @@ export function CleaningSettingsPage() {
                         }
                         aria-expanded={isZoneEditOpen}
                         onClick={() => {
-                          setIsZoneEditOpen((current) => !current)
+                          setZoneEditor(isZoneEditOpen ? undefined : selection)
                           setFormError(null)
                         }}
                       >
@@ -1019,7 +1071,7 @@ export function CleaningSettingsPage() {
                       isTaskCreateOpen && styles.iconButtonAddActive,
                     )}
                     type="button"
-                    disabled={isBusy}
+                    disabled={isBusy || (zoneRemoved && !isTaskCreateOpen)}
                     aria-label={
                       isTaskCreateOpen
                         ? 'Скрыть добавление задачи'
@@ -1027,7 +1079,7 @@ export function CleaningSettingsPage() {
                     }
                     aria-expanded={isTaskCreateOpen}
                     onClick={() => {
-                      setIsTaskCreateOpen((current) => !current)
+                      setTaskZone(isTaskCreateOpen ? undefined : selection)
                       setFormError(null)
                     }}
                   >
@@ -1059,6 +1111,7 @@ export function CleaningSettingsPage() {
                   key={selectedZone.id}
                   availableWeekdays={zoneSettingsWeekdays}
                   disabled={isBusy}
+                  removed={zoneRemoved}
                   zone={selectedZone}
                   onRemove={() => {
                     if (
@@ -1066,7 +1119,17 @@ export function CleaningSettingsPage() {
                         `Удалить зону «${selectedZone.title}» вместе с задачами?`,
                       )
                     ) {
-                      void removeZoneMutation.mutateAsync(selectedZone.id)
+                      removeZoneMutation.mutate(selectedZone.id, {
+                        onSuccess: () => {
+                          setZoneEditor(undefined)
+                          setTaskEditors((editors) =>
+                            editors.filter(
+                              ({ task }) =>
+                                !selectedTasks.some((t) => t.id === task.id),
+                            ),
+                          )
+                        },
+                      })
                     }
                   }}
                   onSave={(input) => {
@@ -1078,6 +1141,11 @@ export function CleaningSettingsPage() {
                 />
               ) : null}
 
+              {isTaskCreateOpen && zoneRemoved && !isZoneEditOpen ? (
+                <p role="alert" className={styles.emptyCopy}>
+                  Зона удалена. Скопируйте нужный текст перед закрытием.
+                </p>
+              ) : null}
               {isTaskCreateOpen ? (
                 <form
                   className={styles.taskForm}
@@ -1217,7 +1285,7 @@ export function CleaningSettingsPage() {
                       styles.taskSubmitButton,
                     )}
                     type="submit"
-                    disabled={isBusy}
+                    disabled={isBusy || zoneRemoved}
                   >
                     <CheckIcon size={17} strokeWidth={2.15} />
                     <span>Создать</span>
@@ -1262,7 +1330,7 @@ export function CleaningSettingsPage() {
               ) : null}
 
               <div className={styles.zoneTaskList}>
-                {selectedTasks.length === 0 ? (
+                {visibleTasks.length === 0 ? (
                   <div className={styles.emptyTaskState}>
                     <p className={styles.emptyCopy}>
                       {isGeneralSelected
@@ -1275,7 +1343,7 @@ export function CleaningSettingsPage() {
                         type="button"
                         disabled={isBusy}
                         onClick={() => {
-                          setIsTaskCreateOpen(true)
+                          setTaskZone(selection)
                           setFormError(null)
                         }}
                       >
@@ -1285,16 +1353,34 @@ export function CleaningSettingsPage() {
                     ) : null}
                   </div>
                 ) : (
-                  selectedTasks.map((task) => (
+                  visibleTasks.map((task) => (
                     <ZoneTaskRow
                       key={task.id}
+                      isEditing={isEditing(task)}
+                      removed={removedTasks.includes(task)}
+                      onEditChange={(editing) => {
+                        setTaskEditors((editors) =>
+                          editing
+                            ? [...editors, { task, zone: selectedZone }]
+                            : editors.filter(
+                                (editor) => editor.task.id !== task.id,
+                              ),
+                        )
+                      }}
                       disabled={isBusy}
                       history={plan?.history ?? []}
                       state={statesByTaskId.get(task.id)}
                       task={task}
                       zones={zones}
                       onRemove={() => {
-                        void removeTaskMutation.mutateAsync(task.id)
+                        removeTaskMutation.mutate(task.id, {
+                          onSuccess: () =>
+                            setTaskEditors((editors) =>
+                              editors.filter(
+                                (editor) => editor.task.id !== task.id,
+                              ),
+                            ),
+                        })
                       }}
                       onUpdate={(input) => {
                         return updateTaskMutation.mutateAsync({
@@ -1338,7 +1424,11 @@ function CleaningQueueStatus({
         <PageStatusBanner
           kind="error"
           title="Некоторые изменения требуют проверки"
-          description={`${queue.conflicted} ${queue.conflicted === 1 ? 'изменение не совпало' : 'изменения не совпали'} с актуальными данными. Мы не заменили их без вашего решения.`}
+          description={
+            queue.conflictRetryBlocked
+              ? 'Не удалось объединить изменения с новой версией на сервере. Ваши правки остались на устройстве. После отмены локальных изменений внесите нужные правки заново.'
+              : `${queue.conflicted} ${queue.conflicted === 1 ? 'изменение не совпало' : 'изменения не совпали'} с актуальными данными. Мы не заменили их без вашего решения.`
+          }
           action={{
             label: 'Обновить и повторить',
             onClick: () => {

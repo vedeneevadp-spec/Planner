@@ -640,10 +640,12 @@ test('creates, marks, and completes a shopping item', async ({ page }) => {
 })
 
 test('redirects legacy habits route and manages a self-care item', async ({
+  browser,
   page,
 }) => {
   const user = createE2eUser('e2e-self-care')
-  const careTitle = `E2E water ${user.suffix}`
+  const original = `E2E water ${user.suffix}`
+  const careTitle = `${original} renamed`
 
   await registerUser({ ...user, page })
 
@@ -659,11 +661,11 @@ test('redirects legacy habits route and manages a self-care item', async ({
   const dialog = page.getByRole('dialog', { name: 'Создать свою заботу' })
 
   await expect(dialog).toBeVisible()
-  await dialog.getByLabel('Название').fill(careTitle)
+  await dialog.getByLabel('Название').fill(original)
   await dialog.getByRole('button', { name: 'Создать заботу' }).click()
 
   await expect(
-    page.getByRole('heading', { name: careTitle }).last(),
+    page.getByRole('heading', { name: original }).last(),
   ).toBeVisible()
 
   await expect(
@@ -671,6 +673,35 @@ test('redirects legacy habits route and manages a self-care item', async ({
   ).toBeVisible()
 
   await page.goto('/self-care?tab=rituals')
+  const reader = await browser.newPage({
+    storageState: await page.context().storageState(),
+  })
+  const stream = reader.waitForResponse(/\/workspace-changes\?/)
+  await reader.goto(page.url())
+  await stream
+  await expect(
+    reader.getByRole('heading', { name: original }).last(),
+  ).toBeVisible()
+  await page
+    .getByRole('button', { name: `Настроить заботу «${original}»` })
+    .first()
+    .click()
+  const editor = page.getByRole('dialog', { name: 'Настроить заботу' })
+  await editor.getByLabel('Название', { exact: true }).fill(careTitle)
+  const reads: string[] = []
+  reader.on('request', (request) => {
+    if (
+      request.method() === 'GET' &&
+      request.url().includes('/api/v1/self-care')
+    )
+      reads.push(request.url())
+  })
+  await editor.getByRole('button', { name: 'Сохранить', exact: true }).click()
+  await expect(
+    reader.getByRole('heading', { name: careTitle }).last(),
+  ).toBeVisible()
+  expect(reads).toEqual([])
+  await reader.close()
   await expect(
     page.getByRole('heading', { name: careTitle }).last(),
   ).toBeVisible()
@@ -807,6 +838,8 @@ test('keeps Today and Cleaning in sync after a task is completed', async ({
     await goHome(page)
     await expect(cleaningCard(page)).toHaveCount(0)
     await confirmed
+    // The second device must update while Today is still open.
+    await expect(cleaningCard(observer)).toHaveCount(0)
 
     // Keep the old full plan on this device while the day endpoint returns the completion.
     let releasePlan!: () => void
@@ -818,7 +851,7 @@ test('keeps Today and Cleaning in sync after a task is completed', async ({
       await route.continue()
     })
     try {
-      await cleaningCard(observer).click()
+      await observer.getByRole('link', { name: 'Уборка', exact: true }).click()
       await expect(
         observer
           .locator('#cleaning-tasks')
@@ -840,7 +873,8 @@ test('keeps Today and Cleaning in sync after a task is completed', async ({
   }
 })
 
-test('creates a cleaning zone offline and keeps it after reconnect and reload', async ({
+test('creates a cleaning zone offline and explains a conflicting rename after reconnect', async ({
+  browser,
   context,
   page,
 }) => {
@@ -878,4 +912,45 @@ test('creates a cleaning zone offline and keeps it after reconnect and reload', 
 
   await page.reload()
   await expect(page.getByRole('heading', { name: zoneTitle })).toBeVisible()
+
+  const rename = async (client: Page, title: string) => {
+    await client.getByRole('button', { name: 'Редактировать зону' }).click()
+    const save = client.getByRole('button', { name: 'Сохранить зону' })
+    await client
+      .locator('form')
+      .filter({ has: save })
+      .getByRole('textbox')
+      .first()
+      .fill(title)
+    await save.click()
+    await expect(client.getByRole('heading', { name: title })).toBeVisible()
+  }
+  const other = await browser.newPage({
+    storageState: await context.storageState(),
+  })
+  try {
+    await other.goto(page.url())
+    await expect(other.getByRole('heading', { name: zoneTitle })).toBeVisible()
+    await context.setOffline(true)
+    await rename(page, 'Кухня А')
+    const saved = other.waitForResponse(
+      (r) =>
+        r.request().method() === 'PATCH' &&
+        r.url().includes('/cleaning/zones/') &&
+        r.ok(),
+    )
+    await rename(other, 'Кухня Б')
+    await saved
+    await context.setOffline(false)
+    await page.getByRole('button', { name: 'Обновить и повторить' }).click()
+    await expect(
+      page.getByText(/Не удалось объединить изменения/),
+    ).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Кухня Б' })).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'Отменить локальные изменения' }),
+    ).toBeVisible()
+  } finally {
+    await other.close()
+  }
 })

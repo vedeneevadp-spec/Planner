@@ -88,17 +88,36 @@ export function createPlanFromToday(
 export function collectTodayItems(
   today: CleaningTodayResponse,
 ): CleaningTaskWithState[] {
-  return uniqueBy(
-    [
-      ...today.items,
-      ...today.generalItems,
-      ...today.accumulatedItems,
-      ...today.quickItems,
-      ...today.seasonalItems,
-      ...today.urgentItems,
-    ],
-    (item) => item.task.id,
-  )
+  return uniqueBy(dayLists(today).flat(), (item) => item.task.id)
+}
+
+function dayLists(today: CleaningTodayResponse) {
+  return [
+    today.items,
+    today.generalItems,
+    today.accumulatedItems,
+    today.quickItems,
+    today.seasonalItems,
+    today.urgentItems,
+  ]
+}
+
+// A rename cannot add a hidden task to the day or change its totals.
+export function renameCachedDayTask(
+  today: CleaningTodayResponse,
+  task: CleaningTaskRecord,
+) {
+  let changed = false
+  for (const list of dayLists(today)) {
+    const index = list.findIndex((item) => item.task.id === task.id)
+    const entry = list[index]
+    if (!entry || entry.task.version >= task.version) continue
+    if (entry.task.version < task.version - 1) return 'gap'
+    list[index] = { ...entry, task }
+    list.sort(compareItems)
+    changed = true
+  }
+  return changed
 }
 
 function uniqueBy<T>(items: T[], getKey: (item: T) => string): T[] {
@@ -153,7 +172,7 @@ export function applyConfirmedCleaningDayAction(
   return projectChangedCleaningPlan(
     today,
     base,
-    applyConfirmedCleaningAction(base, confirmation),
+    applyConfirmedCleaningChange(base, confirmation),
   )
 }
 
@@ -234,49 +253,26 @@ function applyServerConfirmation(
     confirmation.kind === 'zone' &&
     (mutation.type === 'zone.create' || mutation.type === 'zone.update')
   ) {
-    return sortPlan({
-      ...confirmed,
-      zones: replaceByVersion(
-        confirmed.zones,
-        confirmation.value,
-        mutation.type === 'zone.create',
-        (zone) => zone.id,
-      ),
-    })
+    return applyConfirmedCleaningChange(
+      confirmed,
+      confirmation.value,
+      mutation.type === 'zone.create',
+    )
   }
 
   if (
     confirmation.kind === 'task' &&
     (mutation.type === 'task.create' || mutation.type === 'task.update')
   ) {
-    const hasState = confirmed.states.some(
-      (state) => state.taskId === confirmation.value.id,
+    return applyConfirmedCleaningChange(
+      confirmed,
+      confirmation.value,
+      mutation.type === 'task.create',
     )
-
-    return sortPlan({
-      ...confirmed,
-      states:
-        mutation.type === 'task.create' && !hasState
-          ? [
-              ...confirmed.states,
-              createInitialState(
-                confirmation.value.id,
-                confirmation.value.workspaceId,
-                confirmation.value.createdAt,
-              ),
-            ]
-          : confirmed.states,
-      tasks: replaceByVersion(
-        confirmed.tasks,
-        confirmation.value,
-        mutation.type === 'task.create' && !hasState,
-        (task) => task.id,
-      ),
-    })
   }
 
   if (confirmation.kind === 'action' && mutation.type === 'task.action') {
-    return applyConfirmedCleaningAction(confirmed, confirmation.value)
+    return applyConfirmedCleaningChange(confirmed, confirmation.value)
   }
 
   if (mutation.type === 'zone.delete') {
@@ -297,10 +293,42 @@ function applyServerConfirmation(
   return confirmed
 }
 
-function applyConfirmedCleaningAction(
+export function applyConfirmedCleaningChange(
   confirmed: CleaningListResponse,
-  { historyItem, state }: CleaningTaskActionResponse,
+  change: CleaningTaskActionResponse | CleaningZoneRecord | CleaningTaskRecord,
+  create = false,
 ): CleaningListResponse {
+  if ('scope' in change) {
+    const insert =
+      create && !confirmed.states.some((state) => state.taskId === change.id)
+    return sortPlan({
+      ...confirmed,
+      states: insert
+        ? [
+            ...confirmed.states,
+            createInitialState(change.id, change.workspaceId, change.createdAt),
+          ]
+        : confirmed.states,
+      tasks: replaceByVersion(
+        confirmed.tasks,
+        change,
+        insert,
+        (task) => task.id,
+      ),
+    })
+  }
+  if (!('state' in change)) {
+    return sortPlan({
+      ...confirmed,
+      zones: replaceByVersion(
+        confirmed.zones,
+        change,
+        create,
+        (zone) => zone.id,
+      ),
+    })
+  }
+  const { historyItem, state } = change
   return sortPlan({
     ...confirmed,
     history: [
@@ -1207,6 +1235,21 @@ function findNextSeasonalDate(fromDate: string, months: number[]): string {
   return fromDate
 }
 
+export function hasCleaningScheduleChanged(
+  task: CleaningTaskRecord,
+  oldTask: CleaningTaskRecord,
+) {
+  return (
+    task.scope !== oldTask.scope ||
+    task.zoneId !== oldTask.zoneId ||
+    task.frequencyType !== oldTask.frequencyType ||
+    task.frequencyInterval !== oldTask.frequencyInterval ||
+    task.customIntervalDays !== oldTask.customIntervalDays ||
+    task.isSeasonal !== oldTask.isSeasonal ||
+    task.seasonMonths.join(',') !== oldTask.seasonMonths.join(',')
+  )
+}
+
 function reconcilePlanSchedule(
   previous: CleaningListResponse,
   next: CleaningListResponse,
@@ -1231,13 +1274,7 @@ function reconcilePlanSchedule(
         ? previousZonesById.get(oldTask.zoneId)
         : undefined
       const scheduleChanged =
-        task.scope !== oldTask.scope ||
-        task.zoneId !== oldTask.zoneId ||
-        task.frequencyType !== oldTask.frequencyType ||
-        task.frequencyInterval !== oldTask.frequencyInterval ||
-        task.customIntervalDays !== oldTask.customIntervalDays ||
-        task.isSeasonal !== oldTask.isSeasonal ||
-        task.seasonMonths.join(',') !== oldTask.seasonMonths.join(',') ||
+        hasCleaningScheduleChanged(task, oldTask) ||
         zone?.dayOfWeek !== oldZone?.dayOfWeek
       if (!scheduleChanged) return state
       const nextDueAt = previewCleaningTaskDueDate(

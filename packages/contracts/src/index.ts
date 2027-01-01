@@ -78,6 +78,7 @@ export type {
   UserPreferences,
   UserPreferencesUpdateInput,
   UserProfile,
+  WorkspaceChangesResponse,
   WorkspaceGroupRole,
   WorkspaceInvitationCreateInput,
   WorkspaceInvitationListResponse,
@@ -181,6 +182,8 @@ export {
   userPreferencesUpdateInputSchema,
   userProfileSchema,
   weeklySphereStatsRecordResponseSchema,
+  workspaceChangesQuerySchema,
+  workspaceChangesResponseSchema,
   workspaceGroupRoleSchema,
   workspaceInvitationCreateInputSchema,
   workspaceInvitationListResponseSchema,
@@ -212,6 +215,7 @@ export type {
   ChaosInboxConvertToTaskResponse,
   ChaosInboxCreatedRecordResponse,
   ChaosInboxCreatedResponse,
+  ChaosInboxDeleteQuery,
   ChaosInboxItem,
   ChaosInboxItemRecord,
   ChaosInboxItemUpdateInput,
@@ -232,6 +236,7 @@ export {
   chaosInboxConvertToTaskResponseSchema,
   chaosInboxCreatedRecordResponseSchema,
   chaosInboxCreatedResponseSchema,
+  chaosInboxDeleteQuerySchema,
   chaosInboxItemRecordSchema,
   chaosInboxItemSchema,
   chaosInboxItemUpdateInputSchema,
@@ -244,7 +249,11 @@ export {
   chaosInboxSourceSchema,
   chaosInboxStatusSchema,
   createChaosInboxItemsInputSchema,
+  matchesInboxDeletion,
+  matchesInboxUpdate,
   newChaosInboxItemInputSchema,
+  nextShoppingRevision,
+  shoppingMarkMerge,
   shoppingProductUrlSchema,
 } from './chaos-inbox.js'
 export type {
@@ -564,6 +573,11 @@ export {
   selfCareTimeOfDaySchema,
   selfCareTodayItemSchema,
 } from './self-care.js'
+export {
+  sortSelfCareItems,
+  sortSelfCarePlanEntries,
+  sortSelfCareTodayEntries,
+} from './self-care-order.js'
 export {
   isSelfCarePausedOnDate,
   updateSelfCarePausePeriods,

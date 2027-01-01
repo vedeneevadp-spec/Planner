@@ -68,6 +68,7 @@ import {
   registerProfileAvatarRoutes,
   registerSessionRoutes,
 } from '../modules/session/index.js'
+import { registerWorkspaceChanges } from '../modules/session/workspace-changes.routes.js'
 import type { TaskTemplateService } from '../modules/task-templates/index.js'
 import { registerTaskTemplateRoutes } from '../modules/task-templates/index.js'
 import type { TaskService } from '../modules/tasks/index.js'
@@ -169,6 +170,7 @@ export function buildApiApp({
       'x-workspace-epoch',
       'x-workspace-epochs',
       'x-workspace-actor-id',
+      'x-workspace-revision',
     ],
     credentials: true,
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -284,10 +286,22 @@ export function buildApiApp({
         return payload
       }
 
-      request.authContext = await requestAuthenticator.authenticate(request)
+      request.authContext = await requestAuthenticator.authenticate(request, {
+        batchSessionCheck:
+          request.method === 'GET' &&
+          /^\/api\/v1\/self-care(?:\/(?:plan|dashboard))?$/.test(
+            request.routeOptions.url ?? '',
+          ),
+      })
       return payload
     })
 
+    registerWorkspaceChanges(
+      instance,
+      sessionService,
+      taskService,
+      requestAuthenticator,
+    )
     if (apiKeyService)
       registerApiKeyRoutes(instance, apiKeyService, sessionService)
 
