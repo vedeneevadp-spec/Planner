@@ -1,5 +1,6 @@
 import type {
   ChaosInboxBulkUpdateInput,
+  ChaosInboxDeleteQuery,
   ChaosInboxItemRecord,
   ChaosInboxItemUpdateInput,
   ChaosInboxListFilters,
@@ -62,7 +63,7 @@ export interface BulkUpdateChaosInboxItemsCommand {
   input: ChaosInboxBulkUpdateInput
 }
 
-export interface DeleteChaosInboxItemCommand {
+export interface DeleteChaosInboxItemCommand extends ChaosInboxDeleteQuery {
   context: ChaosInboxWriteContext
   id: string
 }

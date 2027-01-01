@@ -642,12 +642,6 @@ export async function countConflictedHabitOfflineMutations(
     : 0
 }
 
-export async function markHabitOfflineMutationSyncing(
-  mutationId: string,
-): Promise<void> {
-  await claimHabitOfflineMutation(mutationId)
-}
-
 export async function claimHabitOfflineMutation(
   mutationId: string,
 ): Promise<HabitOfflineMutationRecord | null> {

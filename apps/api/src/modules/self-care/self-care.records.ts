@@ -440,8 +440,20 @@ export function createRitualStepCompletions(
   completionId: string,
   input: SelfCareRitualCompletionInput,
   steps: SelfCareRitualStep[] = [],
+  draftStepIds?: readonly string[],
 ): SelfCareRitualStepCompletion[] {
-  return input.steps.map((step) => ({
+  // A full completion without a local draft explicitly confirms all displayed
+  // steps. Otherwise keep the saved selection, including remote unchecks.
+  const selected = draftStepIds
+    ? steps.map(({ id }) => ({
+        stepId: id,
+        isDone:
+          draftStepIds.includes(id) ||
+          (input.completeAllSteps === true &&
+            input.steps.some((step) => step.stepId === id && step.isDone)),
+      }))
+    : input.steps
+  return selected.map((step) => ({
     completionId,
     id: generateUuidV7(),
     isDone: step.isDone,

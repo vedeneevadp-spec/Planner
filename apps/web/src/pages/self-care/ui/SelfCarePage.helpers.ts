@@ -75,7 +75,9 @@ export type SelfCareCourseRestartPayload = {
   input: SelfCareItemUpdateInput
   restartDate: string
 }
-export type SelfCareSettingsPatch = SelfCareSettingsUpdateInput
+export type SelfCareSettingsPatch = SelfCareSettingsUpdateInput & {
+  expectedVersion: number
+}
 export type AddCareTemplateFilter = 'beauty' | 'health' | 'movement' | 'rest'
 export type RitualStepDrafts = Record<string, readonly string[]>
 export type RitualStepDraftOverrides = Record<string, readonly string[] | null>

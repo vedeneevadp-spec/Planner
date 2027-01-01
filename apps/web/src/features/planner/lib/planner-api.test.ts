@@ -1,6 +1,8 @@
 import { isUuidV7 } from '@planner/contracts'
 import { describe, expect, it, vi } from 'vitest'
 
+import { createApiRequester } from '@/shared/lib/api-client'
+
 import {
   createPlannerApiClient,
   isUnauthorizedPlannerApiError,
@@ -24,6 +26,83 @@ function parseJsonRequestBody<T>(requestInit: RequestInit | undefined): T {
 }
 
 describe('plannerApi', () => {
+  it('собирает события из частей потока и прекращает чтение при отмене', async () => {
+    const controller = new AbortController()
+    const frame = {
+      changed: ['shopping'],
+      tasks: [],
+      nextEventId: 7,
+      revision: 'две части',
+    }
+    const bytes = new TextEncoder().encode(
+      'data: ' + JSON.stringify(frame) + '\n\n',
+    )
+    const split = bytes.findIndex((byte) => byte > 127) + 1
+    const cancel = vi.fn()
+    const body = new ReadableStream<Uint8Array>({
+      start(stream) {
+        stream.enqueue(bytes.slice(0, split))
+        stream.enqueue(
+          new Uint8Array([...bytes.slice(split), ...bytes, ...bytes]),
+        )
+      },
+      cancel,
+    })
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(body, {
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    )
+    const api = createPlannerApiClient(TEST_CONFIG, fetchMock)
+    const received: unknown[] = []
+    await api.watchWorkspaceChanges(
+      6,
+      controller.signal,
+      (event) => {
+        received.push(event)
+        if (received.length === 2) controller.abort()
+        return Promise.resolve()
+      },
+      'previous',
+    )
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      TEST_CONFIG.apiBaseUrl +
+        '/api/v1/workspace-changes?afterEventId=6&revision=previous',
+    )
+    expect(received).toEqual([frame, frame])
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+
+  it('использует первую версию из сессии даже если клиент создали до её загрузки', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+    const { send } = createApiRequester(
+      TEST_CONFIG,
+      (message) => new Error(message),
+      fetchMock,
+    )
+    for (const value of ['first', 'refreshed']) {
+      fetchMock.mockResolvedValueOnce(
+        new Response(null, {
+          headers: {
+            'x-workspace-actor-id': TEST_CONFIG.actorUserId,
+            'x-workspace-id': TEST_CONFIG.workspaceId,
+            'x-workspace-revision': value,
+          },
+        }),
+      )
+      await send({ path: '/api/v1/session' })
+    }
+    fetchMock.mockResolvedValueOnce(new Response(null))
+    await send({
+      path: '/api/v1/workspace-changes',
+      query: { afterEventId: 4 },
+    })
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+      TEST_CONFIG.apiBaseUrl +
+        '/api/v1/workspace-changes?afterEventId=4&revision=first',
+    )
+  })
+
   it('requests task list with workspace header', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(

@@ -1,4 +1,10 @@
-import { generateUuidV7, serializeDateOnly } from '@planner/contracts'
+import {
+  type ChaosInboxDeleteQuery,
+  generateUuidV7,
+  nextShoppingRevision,
+  serializeDateOnly,
+  shoppingMarkMerge,
+} from '@planner/contracts'
 import { type Kysely, type Selectable, sql } from 'kysely'
 
 import { HttpError } from '../../bootstrap/http-error.js'
@@ -34,10 +40,16 @@ import type {
 import type { ChaosInboxRepository } from './chaos-inbox.repository.js'
 import {
   buildChaosInboxTaskInput,
+  inboxVersionConflict,
   resolveShoppingCreateReplay,
 } from './chaos-inbox.shared.js'
 
 type ChaosInboxRow = Selectable<DatabaseSchema['app.chaos_inbox_items']>
+
+function shoppingRevisionMatches(revision: string) {
+  return sql<boolean>`(kind = 'shopping' and coalesce(shopping_revision, id) = ${revision})`
+}
+
 type TaskRow = Pick<
   Selectable<DatabaseSchema['app.tasks']>,
   'deleted_at' | 'id'
@@ -192,6 +204,21 @@ export class PostgresChaosInboxRepository implements ChaosInboxRepository {
           .executeTakeFirst()
 
         if (!updated) {
+          if (
+            command.input.expectedVersion !== undefined ||
+            command.input.expectedShoppingRevision
+          ) {
+            const current = await this.loadItemRow(
+              trx,
+              command.context,
+              command.id,
+            )
+            if (
+              current &&
+              (!command.requiredKind || current.kind === command.requiredKind)
+            )
+              throw inboxVersionConflict(this.mapItemRecord(current, new Set()))
+          }
           throw new HttpError(
             404,
             'chaos_inbox_item_not_found',
@@ -383,7 +410,7 @@ export class PostgresChaosInboxRepository implements ChaosInboxRepository {
   }
 
   async remove(command: DeleteChaosInboxItemCommand): Promise<void> {
-    await this.softDelete(command.context, [command.id])
+    await this.softDelete(command.context, [command.id], command)
   }
 
   async bulkRemove(command: BulkDeleteChaosInboxItemsCommand): Promise<void> {
@@ -495,10 +522,21 @@ export class PostgresChaosInboxRepository implements ChaosInboxRepository {
     requiredKind?: 'shopping',
   ) {
     const statusTimestamps = buildStatusTimestampPatch(patch.status)
+    const revision = nextShoppingRevision(patch)
     let query = executor
       .updateTable('app.chaos_inbox_items')
       .set({
         ...statusTimestamps,
+        ...(revision
+          ? {
+              shopping_revision:
+                patch.kind === 'shopping'
+                  ? revision
+                  : sql<
+                      string | null
+                    >`case when kind = 'shopping' then ${revision}::uuid else shopping_revision end`,
+            }
+          : {}),
         ...(patch.text !== undefined
           ? { text: normalizeText(patch.text) }
           : {}),
@@ -520,9 +558,42 @@ export class PostgresChaosInboxRepository implements ChaosInboxRepository {
       })
       .where('workspace_id', '=', context.workspaceId)
       .where('id', 'in', ids)
-      .where('deleted_at', 'is', null)
 
     if (requiredKind) query = query.where('kind', '=', requiredKind)
+    const { expectedVersion, expectedShoppingRevision } = patch
+    if (expectedShoppingRevision)
+      query = query.where(shoppingRevisionMatches(expectedShoppingRevision))
+    if (expectedVersion === undefined)
+      query = query.where('deleted_at', 'is', null)
+    else {
+      const merge = shoppingMarkMerge(patch)
+      if (patch.status === 'new') query = query.set({ deleted_at: null })
+      query = query.where((eb) => {
+        const allowed = [eb.and({ deleted_at: null, version: expectedVersion })]
+        if (merge)
+          allowed.push(
+            eb.and({
+              deleted_at: null,
+              kind: 'shopping',
+              status: merge.status,
+              ...(merge.version === undefined
+                ? {}
+                : { is_favorite: merge.favorite, version: merge.version }),
+            }),
+          )
+        // A deletion of the exact archived revision may race re-adding it.
+        if (patch.status === 'new')
+          allowed.push(
+            eb.and([
+              eb('deleted_at', 'is not', null),
+              eb('kind', '=', 'shopping'),
+              eb('status', '=', 'archived'),
+              eb('version', '=', expectedVersion + 1),
+            ]),
+          )
+        return eb.or(allowed)
+      })
+    }
 
     if (context.workspaceKind !== 'shared') {
       query = query.where('user_id', '=', context.actorUserId)
@@ -534,6 +605,11 @@ export class PostgresChaosInboxRepository implements ChaosInboxRepository {
   private async softDelete(
     context: DeleteChaosInboxItemCommand['context'],
     ids: string[],
+    {
+      expectedVersion,
+      expectedShoppingRevision,
+      restoredRevision,
+    }: ChaosInboxDeleteQuery = {},
   ): Promise<void> {
     const deletedAt = new Date().toISOString()
 
@@ -554,7 +630,44 @@ export class PostgresChaosInboxRepository implements ChaosInboxRepository {
           query = query.where('user_id', '=', context.actorUserId)
         }
 
-        await query.execute()
+        const guarded =
+          expectedVersion !== undefined || expectedShoppingRevision
+        if (guarded) {
+          query = query.where((eb) => {
+            const original = eb.and([
+              ...(expectedVersion !== undefined
+                ? [
+                    eb(
+                      'version',
+                      expectedShoppingRevision ? '>=' : '=',
+                      expectedVersion,
+                    ),
+                  ]
+                : []),
+              ...(expectedShoppingRevision
+                ? [shoppingRevisionMatches(expectedShoppingRevision)]
+                : []),
+            ])
+            // The return may already have committed before its response was lost.
+            return restoredRevision && expectedVersion !== undefined
+              ? eb.or([
+                  original,
+                  eb.and([
+                    eb('kind', '=', 'shopping'),
+                    eb('status', '=', 'new'),
+                    eb('version', '>', expectedVersion),
+                    eb('shopping_revision', '=', restoredRevision),
+                  ]),
+                ])
+              : original
+          })
+        }
+        const result = await query.executeTakeFirst()
+        if (guarded && !result.numUpdatedRows) {
+          const current = await this.loadItemRow(trx, context, ids[0]!)
+          if (current)
+            throw inboxVersionConflict(this.mapItemRecord(current, new Set()))
+        }
       },
       context.actorUserId,
     )
@@ -623,6 +736,9 @@ export class PostgresChaosInboxRepository implements ChaosInboxRepository {
       priority: row.priority,
       productUrl: row.product_url,
       shoppingCategory: row.shopping_category,
+      ...(row.kind === 'shopping'
+        ? { shoppingRevision: row.shopping_revision ?? row.id }
+        : {}),
       source: row.source,
       sphereId: row.sphere_id,
       status: row.status,

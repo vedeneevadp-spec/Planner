@@ -1,9 +1,13 @@
 import {
+  type ChaosInboxDeleteQuery,
   type ChaosInboxItemRecord,
   type ChaosInboxItemUpdateInput,
   type ChaosInboxPriority,
   type ChaosInboxShoppingCategory,
   generateUuidV7,
+  matchesInboxDeletion,
+  matchesInboxUpdate,
+  type WorkspaceChangesResponse,
 } from '@planner/contracts'
 import Dexie, { type Table } from 'dexie'
 
@@ -12,6 +16,8 @@ import {
   assertOfflineMutationsSettled,
   waitForWorkspaceMutations,
 } from '@/shared/lib/offline-sync'
+
+import type { ShoppingListItemCreateInput } from './shopping-list-api'
 
 export type ShoppingListOfflineMutationStatus =
   'conflicted' | 'failed' | 'pending' | 'syncing'
@@ -35,12 +41,14 @@ export interface CachedShoppingListSnapshot {
 }
 
 interface ShoppingListOfflineMutationBase {
+  order?: number
   writeEpoch?: string
   actorUserId: string
   attemptCount: number
   createdAt: string
   id: string
   itemId: string
+  reviewTitle?: string
   lastError: string | null
   lastFailureWasNetworkError?: boolean
   status: ShoppingListOfflineMutationStatus
@@ -58,12 +66,14 @@ export type ShoppingListOfflineMutationRecord =
       type: 'shopping.create'
     })
   | (ShoppingListOfflineMutationBase & {
+      baseRevision?: string | undefined
       patch: ChaosInboxItemUpdateInput
       type: 'shopping.update'
     })
-  | (ShoppingListOfflineMutationBase & {
-      type: 'shopping.delete'
-    })
+  | (ShoppingListOfflineMutationBase &
+      ChaosInboxDeleteQuery & {
+        type: 'shopping.delete'
+      })
 
 export type ShoppingListOfflineMutationInput =
   | {
@@ -80,16 +90,17 @@ export type ShoppingListOfflineMutationInput =
   | {
       actorUserId: string
       itemId: string
+      baseRevision?: string | undefined
       patch: ChaosInboxItemUpdateInput
       type: 'shopping.update'
       workspaceId: string
     }
-  | {
+  | (ChaosInboxDeleteQuery & {
       actorUserId: string
       itemId: string
       type: 'shopping.delete'
       workspaceId: string
-    }
+    })
 
 export interface EnqueueShoppingListOfflineMutationOptions {
   optimisticItem?: ChaosInboxItemRecord | undefined
@@ -275,51 +286,255 @@ export async function loadCachedShoppingListSnapshot(
   }
 }
 
+export function createOptimisticShoppingListItem(
+  input: ShoppingListItemCreateInput & { id: string },
+  options: {
+    actorUserId: string
+    workspaceId: string
+  },
+  now = new Date().toISOString(),
+): ChaosInboxItemRecord {
+  return {
+    activatedAt: now,
+    completedAt: null,
+    convertedNoteId: null,
+    convertedTaskId: null,
+    createdAt: now,
+    deletedAt: null,
+    dueDate: null,
+    id: input.id,
+    shoppingRevision: input.id,
+    isFavorite: input.isFavorite ?? false,
+    kind: 'shopping',
+    linkedTaskDeleted: false,
+    priority: input.priority ?? null,
+    productUrl: input.productUrl ?? null,
+    shoppingCategory: input.shoppingCategory ?? null,
+    source: 'manual',
+    sphereId: null,
+    status: 'new',
+    text: input.text.trim(),
+    updatedAt: now,
+    userId: options.actorUserId,
+    version: 1,
+    workspaceId: options.workspaceId,
+  }
+}
+
+export function applyShoppingListItemPatch(
+  item: ChaosInboxItemRecord,
+  patch: ChaosInboxItemUpdateInput,
+  updatedAt = new Date().toISOString(),
+): ChaosInboxItemRecord {
+  return {
+    ...item,
+    ...(patch.shoppingRevision
+      ? { shoppingRevision: patch.shoppingRevision }
+      : {}),
+    ...(patch.text !== undefined ? { text: patch.text } : {}),
+    ...(patch.dueDate !== undefined ? { dueDate: patch.dueDate } : {}),
+    ...(patch.isFavorite !== undefined ? { isFavorite: patch.isFavorite } : {}),
+    ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
+    ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
+    ...(patch.productUrl !== undefined ? { productUrl: patch.productUrl } : {}),
+    ...(patch.shoppingCategory !== undefined
+      ? { shoppingCategory: patch.shoppingCategory }
+      : {}),
+    ...(patch.sphereId !== undefined ? { sphereId: patch.sphereId } : {}),
+    ...(patch.status !== undefined ? { status: patch.status } : {}),
+    updatedAt,
+    version: item.version + 1,
+  }
+}
+
+function baseRevision(row: ShoppingListOfflineMutationRecord) {
+  if (row.type === 'shopping.update')
+    return row.baseRevision ?? row.patch.expectedShoppingRevision
+  if (row.type === 'shopping.delete') return row.expectedShoppingRevision
+}
+
+// Queues from before version checks can safely target only the initial row.
+// A return necessarily follows an earlier purchase, so its base is unknown.
+export function queuedShoppingUpdate(
+  mutation: Extract<
+    ShoppingListOfflineMutationRecord,
+    { type: 'shopping.update' }
+  >,
+): ChaosInboxItemUpdateInput | null {
+  const { patch, baseRevision } = mutation
+  if (
+    patch.status === 'new' &&
+    !patch.expectedVersion &&
+    !patch.expectedShoppingRevision &&
+    !baseRevision
+  )
+    return null
+  return {
+    ...patch,
+    expectedVersion:
+      patch.expectedVersion ?? (patch.status === 'archived' ? 1 : undefined),
+    expectedShoppingRevision:
+      patch.expectedShoppingRevision ??
+      (patch.priority !== undefined || patch.shoppingRevision || patch.status
+        ? baseRevision
+        : undefined),
+  }
+}
+
 export async function replaceCachedShoppingListItems(
   workspaceId: string,
   items: ChaosInboxItemRecord[],
   lastSuccessfulSyncAt = new Date().toISOString(),
-): Promise<void> {
+  actorUserId?: string,
+) {
   const writeGeneration =
     getShoppingListOfflineWorkspaceWriteGeneration(workspaceId)
 
-  const updatedAt = lastSuccessfulSyncAt
-  const rows = items.map((item): ShoppingListCachedItemRow => ({
-    item,
-    itemId: item.id,
-    key: createCachedShoppingListItemKey(workspaceId, item.id),
-    updatedAt,
+  return runShoppingListWorkspaceWrite(
     workspaceId,
-  }))
-
-  await runShoppingListWorkspaceWrite(workspaceId, writeGeneration, (db) =>
-    db.transaction('rw', [db.cachedItems, db.cachedSnapshots], async () => {
-      await db.cachedItems.where('workspaceId').equals(workspaceId).delete()
-
-      if (rows.length > 0) {
-        await db.cachedItems.bulkPut(rows)
+    writeGeneration,
+    async (db) => {
+      // Read the queue and replace the snapshot in the same transaction.
+      const pending = await retryableMutations(db, workspaceId, actorUserId)
+      if (pending.length) {
+        const byId = new Map(items.map((item) => [item.id, item]))
+        for (const change of pending) {
+          const { itemId, createdAt } = change
+          const current = byId.get(itemId)
+          const revision = baseRevision(change)
+          if (change.type === 'shopping.delete') {
+            if (
+              current &&
+              matchesInboxDeletion(current, {
+                ...change,
+                expectedVersion: change.expectedVersion ?? 1,
+              })
+            )
+              byId.delete(itemId)
+          } else if (change.type === 'shopping.update' && current) {
+            if (revision && current.shoppingRevision !== revision) continue
+            const patch = queuedShoppingUpdate(change)
+            if (!patch || !matchesInboxUpdate(current, patch)) continue
+            byId.set(
+              itemId,
+              applyShoppingListItemPatch(current, change.patch, createdAt),
+            )
+          } else if (change.type === 'shopping.create' && !current)
+            byId.set(
+              itemId,
+              createOptimisticShoppingListItem(
+                { ...change, id: itemId },
+                change,
+                createdAt,
+              ),
+            )
+        }
+        items = [...byId.values()]
       }
-
+      const rows = items.map((item): ShoppingListCachedItemRow => ({
+        item,
+        itemId: item.id,
+        key: createCachedShoppingListItemKey(workspaceId, item.id),
+        updatedAt: lastSuccessfulSyncAt,
+        workspaceId,
+      }))
+      await db.cachedItems.where('workspaceId').equals(workspaceId).delete()
+      if (rows.length) await db.cachedItems.bulkPut(rows)
       await db.cachedSnapshots.put({ lastSuccessfulSyncAt, workspaceId })
-    }),
+      return items
+    },
   )
 }
 
-export async function upsertCachedShoppingListItem(
+export type ShoppingListChange = NonNullable<
+  WorkspaceChangesResponse['shoppingChange']
+>
+
+// Only settle the chain based on this edit. A new server revision or a new
+// write epoch starts an independent chain even if the version number matches.
+async function settleDependentShoppingChanges(
+  db: ShoppingListOfflineDatabase,
+  rejected: ShoppingListOfflineMutationRecord,
+  review?: Pick<
+    ShoppingListOfflineMutationRecord,
+    'status' | 'updatedAt' | 'lastError' | 'reviewTitle'
+  >,
+) {
+  const rows = await retryableMutations(
+    db,
+    rejected.workspaceId,
+    rejected.actorUserId,
+  )
+  let revision =
+    rejected.type === 'shopping.update'
+      ? (rejected.patch.shoppingRevision ?? baseRevision(rejected))
+      : baseRevision(rejected)
+  for (const row of rows) {
+    if (
+      row.itemId !== rejected.itemId ||
+      compareOfflineMutations(row, rejected) <= 0
+    )
+      continue
+    const base = baseRevision(row)
+    if (
+      row.type === 'shopping.create' ||
+      row.writeEpoch !== rejected.writeEpoch ||
+      (base && base !== revision)
+    )
+      return false
+    if (review) await db.mutationQueue.update(row.id, review)
+    else await db.mutationQueue.delete(row.id)
+    if (row.type === 'shopping.update')
+      revision = row.patch.shoppingRevision ?? revision
+  }
+  return true
+}
+
+export async function saveCachedShoppingListChange(
   workspaceId: string,
-  item: ChaosInboxItemRecord,
-): Promise<void> {
+  item: ShoppingListChange,
+  previous?: ChaosInboxItemRecord | null,
+  rejected?: Extract<
+    ShoppingListOfflineMutationRecord,
+    { type: 'shopping.update' }
+  >,
+) {
   const writeGeneration =
     getShoppingListOfflineWorkspaceWriteGeneration(workspaceId)
 
-  await runShoppingListWorkspaceWrite(workspaceId, writeGeneration, (db) =>
-    db.cachedItems.put({
-      item,
-      itemId: item.id,
-      key: createCachedShoppingListItemKey(workspaceId, item.id),
-      updatedAt: new Date().toISOString(),
-      workspaceId,
-    }),
+  return runShoppingListWorkspaceWrite(
+    workspaceId,
+    writeGeneration,
+    async (db) => {
+      const itemId = 'deletedId' in item ? item.deletedId : item.id
+      const key = createCachedShoppingListItemKey(workspaceId, itemId)
+      if (rejected && !(await settleDependentShoppingChanges(db, rejected)))
+        return false
+      if (previous !== undefined) {
+        const current = await db.cachedItems.get(key)
+        if (
+          current?.item.version !== previous?.version ||
+          (await db.mutationQueue
+            .where('workspaceId')
+            .equals(workspaceId)
+            .filter((mutation) => mutation.itemId === itemId)
+            .first())
+        )
+          return false
+      }
+      if ('deletedId' in item) {
+        await db.cachedItems.delete(key)
+        return true
+      }
+      await db.cachedItems.put({
+        item,
+        itemId: item.id,
+        key,
+        updatedAt: new Date().toISOString(),
+        workspaceId,
+      })
+      return true
+    },
   )
 }
 
@@ -327,13 +542,13 @@ export async function removeCachedShoppingListItem(
   workspaceId: string,
   itemId: string,
 ): Promise<void> {
-  const writeGeneration =
-    getShoppingListOfflineWorkspaceWriteGeneration(workspaceId)
-
-  await runShoppingListWorkspaceWrite(workspaceId, writeGeneration, (db) =>
-    db.cachedItems.delete(createCachedShoppingListItemKey(workspaceId, itemId)),
-  )
+  await saveCachedShoppingListChange(workspaceId, {
+    workspaceId,
+    deletedId: itemId,
+  })
 }
+
+let enqueueOrder = 0
 
 export async function enqueueShoppingListOfflineMutation(
   input: ShoppingListOfflineMutationInput,
@@ -346,6 +561,7 @@ export async function enqueueShoppingListOfflineMutation(
   const now = new Date().toISOString()
   const mutation = {
     ...input,
+    order: ++enqueueOrder,
     writeEpoch: readWorkspaceWriteEpoch(input.workspaceId),
     attemptCount: 0,
     createdAt: now,
@@ -421,15 +637,7 @@ export async function listRetryableShoppingListOfflineMutations(
     return []
   }
 
-  const rows = await db.mutationQueue
-    .where('workspaceId')
-    .equals(workspaceId)
-    .filter(
-      (mutation) =>
-        (!actorUserId || mutation.actorUserId === actorUserId) &&
-        RETRYABLE_QUEUE_STATUSES.includes(mutation.status),
-    )
-    .toArray()
+  const rows = await retryableMutations(db, workspaceId, actorUserId)
 
   if (
     !isShoppingListOfflineWorkspaceWriteGenerationCurrent(
@@ -440,6 +648,23 @@ export async function listRetryableShoppingListOfflineMutations(
     return []
   }
 
+  return rows
+}
+
+async function retryableMutations(
+  db: ShoppingListOfflineDatabase,
+  workspaceId: string,
+  actorUserId?: string,
+) {
+  const rows = await db.mutationQueue
+    .where('workspaceId')
+    .equals(workspaceId)
+    .filter(
+      (mutation) =>
+        (!actorUserId || mutation.actorUserId === actorUserId) &&
+        RETRYABLE_QUEUE_STATUSES.includes(mutation.status),
+    )
+    .toArray()
   return rows.sort(compareOfflineMutations)
 }
 
@@ -459,15 +684,24 @@ export async function countConflictedShoppingListOfflineMutations(
   workspaceId: string,
   actorUserId?: string,
 ): Promise<number> {
+  return (
+    await listConflictedShoppingListOfflineMutations(workspaceId, actorUserId)
+  ).length
+}
+
+export async function listConflictedShoppingListOfflineMutations(
+  workspaceId: string,
+  actorUserId?: string,
+) {
   const readGeneration =
     getShoppingListOfflineWorkspaceWriteGeneration(workspaceId)
   const db = await getShoppingListOfflineDatabaseForAccess(workspaceId)
 
   if (!db) {
-    return 0
+    return []
   }
 
-  const count = await db.mutationQueue
+  const conflicts = await db.mutationQueue
     .where('workspaceId')
     .equals(workspaceId)
     .filter(
@@ -475,20 +709,14 @@ export async function countConflictedShoppingListOfflineMutations(
         (!actorUserId || mutation.actorUserId === actorUserId) &&
         mutation.status === 'conflicted',
     )
-    .count()
+    .toArray()
 
   return isShoppingListOfflineWorkspaceWriteGenerationCurrent(
     workspaceId,
     readGeneration,
   )
-    ? count
-    : 0
-}
-
-export async function markShoppingListOfflineMutationSyncing(
-  mutationId: string,
-): Promise<void> {
-  await claimShoppingListOfflineMutation(mutationId)
+    ? conflicts.sort(compareOfflineMutations)
+    : []
 }
 
 export async function claimShoppingListOfflineMutation(
@@ -497,6 +725,42 @@ export async function claimShoppingListOfflineMutation(
   return (
     (await runShoppingListMutationWrite(mutationId, async (db, mutation) => {
       if (!RETRYABLE_QUEUE_STATUSES.includes(mutation.status)) return null
+      // Collapse a local return and deletion, including an unacknowledged return.
+      if (
+        mutation.type === 'shopping.update' &&
+        mutation.patch.status === 'new' &&
+        mutation.patch.expectedVersion !== undefined
+      ) {
+        const rows = await retryableMutations(
+          db,
+          mutation.workspaceId,
+          mutation.actorUserId,
+        )
+        const next = rows.find(
+          (row) =>
+            row.itemId === mutation.itemId &&
+            compareOfflineMutations(row, mutation) > 0,
+        )
+        if (
+          next?.type === 'shopping.delete' &&
+          (!next.expectedShoppingRevision ||
+            next.expectedShoppingRevision ===
+              mutation.patch.shoppingRevision) &&
+          next.expectedVersion === mutation.patch.expectedVersion + 1 &&
+          next.writeEpoch === mutation.writeEpoch
+        ) {
+          await db.mutationQueue.put({
+            ...next,
+            expectedVersion: mutation.patch.expectedVersion,
+            expectedShoppingRevision: mutation.patch.expectedShoppingRevision,
+            restoredRevision: mutation.attemptCount
+              ? mutation.patch.shoppingRevision
+              : undefined,
+          })
+          await db.mutationQueue.delete(mutationId)
+          return null
+        }
+      }
       const claimed: ShoppingListOfflineMutationRecord = {
         ...mutation,
         attemptCount: mutation.attemptCount + 1,
@@ -536,14 +800,49 @@ export async function markShoppingListOfflineMutationFailed(
 export async function markShoppingListOfflineMutationConflicted(
   mutationId: string,
   errorMessage: string,
+  review?: { current?: ChaosInboxItemRecord | undefined },
 ): Promise<void> {
-  await runShoppingListMutationWrite(mutationId, (db) =>
-    db.mutationQueue.update(mutationId, {
+  await runShoppingListMutationWrite(mutationId, async (db, mutation) => {
+    const conflict = {
       lastError: errorMessage,
-      status: 'conflicted',
+      status: 'conflicted' as const,
       updatedAt: new Date().toISOString(),
-    }),
-  )
+    }
+    if (!review) return db.mutationQueue.update(mutationId, conflict)
+
+    const { workspaceId, itemId } = mutation
+    const key = createCachedShoppingListItemKey(workspaceId, itemId)
+    const item = review.current
+    const reviewTitle =
+      item?.text ?? (await db.cachedItems.get(key))?.item.text ?? ''
+    const saved = { ...conflict, reviewTitle }
+    await db.mutationQueue.update(mutationId, saved)
+    if (!(await settleDependentShoppingChanges(db, mutation, saved))) return
+    if (item)
+      await db.cachedItems.put({
+        key,
+        itemId,
+        workspaceId,
+        item,
+        updatedAt: conflict.updatedAt,
+      })
+  })
+}
+
+export async function acceptShoppingListServerItem(
+  workspaceId: string,
+  actorUserId: string,
+  mutationId: string,
+) {
+  await runShoppingListMutationWrite(mutationId, async (db, mutation) => {
+    if (
+      mutation.workspaceId === workspaceId &&
+      mutation.actorUserId === actorUserId &&
+      mutation.status === 'conflicted' &&
+      mutation.reviewTitle !== undefined
+    )
+      await db.mutationQueue.delete(mutationId)
+  })
 }
 
 function getShoppingListOfflineDatabaseForMaintenance(): ShoppingListOfflineDatabase | null {
@@ -1039,6 +1338,14 @@ function compareOfflineMutations(
   if (left.createdAt !== right.createdAt) {
     return left.createdAt < right.createdAt ? -1 : 1
   }
+
+  // UUIDv7 has a random tail for writes in the same millisecond.
+  if (left.order && right.order && left.order !== right.order)
+    return left.order - right.order
+  const deletionOrder =
+    Number(left.type === 'shopping.delete') -
+    Number(right.type === 'shopping.delete')
+  if (deletionOrder) return deletionOrder
 
   if (left.id === right.id) {
     return 0

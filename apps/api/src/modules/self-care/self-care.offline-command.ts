@@ -166,6 +166,7 @@ export async function dispatchSelfCareOfflineCommand(
     }
     case 'complete_occurrence': {
       const completion = await repository.completeOccurrence({
+        useRitualDraft: true,
         completionId: command.completionId,
         context,
         expectedVersion: command.expectedVersion,
@@ -181,6 +182,7 @@ export async function dispatchSelfCareOfflineCommand(
     }
     case 'complete_item_now': {
       const completion = await repository.completeItemNow({
+        useRitualDraft: true,
         completionId: command.completionId,
         context,
         expectedVersion: command.expectedVersion,

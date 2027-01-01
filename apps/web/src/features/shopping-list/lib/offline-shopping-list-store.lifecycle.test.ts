@@ -13,11 +13,11 @@ import {
   replaceCachedShoppingListItems,
   resetShoppingListOfflineDatabaseForTests,
   resetShoppingListOfflineRuntimeForTests,
+  saveCachedShoppingListChange,
   SHOPPING_LIST_OFFLINE_DATABASE_NAME,
   SHOPPING_LIST_OFFLINE_LIFECYCLE_STORAGE_KEY_PREFIX,
   SHOPPING_LIST_OFFLINE_SCHEMA_VERSION,
   ShoppingListOfflinePurgeUnavailableError,
-  upsertCachedShoppingListItem,
 } from './offline-shopping-list-store'
 
 type TestDexieTransaction = (this: Dexie, ...args: unknown[]) => unknown
@@ -166,7 +166,7 @@ describe('offline shopping-list workspace lifecycle', () => {
       }),
     )
 
-    await upsertCachedShoppingListItem(
+    await saveCachedShoppingListChange(
       WORKSPACE_ID,
       createShoppingListItem('item-2'),
     )

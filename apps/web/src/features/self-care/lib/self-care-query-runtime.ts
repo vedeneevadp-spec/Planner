@@ -9,11 +9,13 @@ import {
   type SelfCareItemInput,
   type SelfCareItemScheduleInput,
   type SelfCareItemUpdateInput,
+  selfCareItemUpdateInputSchema,
   type SelfCareListResponse,
   type SelfCareOccurrence,
   type SelfCareOfflineCommand,
   type SelfCareOfflineCommandResult,
   type SelfCarePlanResponse,
+  type SelfCareRitualStepDraftInput,
   type SelfCareRitualStepDraftListResponse,
   type SelfCareSettingsResponse,
   type SelfCareTemplate,
@@ -24,7 +26,11 @@ import {
 import { type QueryClient } from '@tanstack/react-query'
 import { ZodError } from 'zod'
 
-import { isBrowserRetryableOfflineError } from '@/shared/lib/offline-sync'
+import {
+  getOfflineEditBase,
+  isBrowserRetryableOfflineError,
+  mergeOfflineEdit,
+} from '@/shared/lib/offline-sync'
 
 import {
   commitSelfCareOfflineMutationResult,
@@ -86,6 +92,7 @@ export interface ItemCompletionVariables<TInput> {
 
 export interface CompletionUpdateVariables {
   completionId: string
+  expectedVersion: number
   input: SelfCareCompletionUpdateInput
 }
 
@@ -328,6 +335,7 @@ export interface SelfCareCommandMutationOptions<TData, TVariables> {
     source: SelfCareOptimisticSource,
     occurredAt: string,
   ) => unknown
+  getChangedStepId?: (variables: TVariables) => string
   getInvalidationOptions?:
     ((variables: TVariables) => SelfCareInvalidationOptions) | undefined
   getPendingKey?: ((variables: TVariables) => string) | undefined
@@ -396,6 +404,7 @@ export function serializeSelfCareCommandKey(value: unknown): string {
 }
 
 export async function executeSelfCareCommand(input: {
+  changedStepId?: string | undefined
   command: SelfCareOfflineCommand
   context: SelfCareApiContext
   occurredAt: string
@@ -445,10 +454,12 @@ export async function executeSelfCareCommand(input: {
     const operationId = generateUuidV7()
     const record = await enqueueSelfCareOfflineMutation({
       actorUserId: context.actorUserId,
+      changedStepId: input.changedStepId,
       clientTimeZone: context.clientTimeZone,
       command,
       dependsOn: (current) =>
         getSelfCareMutationDependencies(current, entityKeys),
+      editedFrom: getEditedFields(command, source),
       expectedWriteGeneration,
       occurredAt,
       operationId,
@@ -517,6 +528,7 @@ export function scheduleSelfCareOfflineDrain(
         mutation,
         response.result,
         context,
+        queryClient,
       )
     },
     workspaceId: context.storageWorkspaceId,
@@ -688,6 +700,7 @@ export function buildSelfCareOptimisticSource(
   actorUserId: string,
   workspaceId: string,
   occurredAt: string,
+  draftDate?: string,
 ): SelfCareOptimisticSource {
   const dashboards = readScopeData<SelfCareDashboardResponse>(
     values,
@@ -702,7 +715,7 @@ export function buildSelfCareOptimisticSource(
     drafts: readScopeData<SelfCareRitualStepDraftListResponse>(
       values,
       'ritual-step-drafts',
-    )[0],
+    ).find((entry) => !draftDate || entry.date === draftDate),
     history: mergeSelfCareHistories(histories),
     list: readScopeData<SelfCareListResponse>(values, 'items')[0],
     occurredAt,
@@ -873,10 +886,29 @@ export async function hydrateSelfCareQueriesFromCache(
     SelfCareApiContext,
     'actorUserId' | 'storageWorkspaceId' | 'workspaceId'
   >,
+  stale?: ReadonlySet<string>,
+  draftDate?: string,
 ): Promise<void> {
   const values = readSelfCareScopeValues(queryClient, context.workspaceId)
   await Promise.all(
     values.map(async (value) => {
+      if (
+        draftDate &&
+        (value.scope !== 'ritual-step-drafts' ||
+          value.parameters[0] !== draftDate)
+      )
+        return
+      const queryKey = [
+        'self-care',
+        context.workspaceId,
+        value.scope,
+        ...value.parameters,
+      ]
+      if (stale?.has(value.cacheKey))
+        return queryClient.invalidateQueries(
+          { queryKey, exact: true },
+          { throwOnError: true },
+        )
       const read = await loadProjectedCachedSelfCareRead(
         context.storageWorkspaceId,
         context.actorUserId,
@@ -885,12 +917,7 @@ export async function hydrateSelfCareQueriesFromCache(
           projectSelfCareRead(value.scope, value.parameters, data, overlay),
       )
 
-      if (read) {
-        queryClient.setQueryData(
-          ['self-care', context.workspaceId, value.scope, ...value.parameters],
-          read.data,
-        )
-      }
+      if (read) queryClient.setQueryData(queryKey, read.data)
     }),
   )
 }
@@ -899,6 +926,7 @@ export async function reconcileAcknowledgedSelfCareMutation(
   mutation: SelfCareOfflineMutationRecord,
   authoritativeResult: SelfCareOfflineCommandResult,
   context: SelfCareApiContext,
+  queryClient: QueryClient,
 ): Promise<void> {
   const committed = await commitSelfCareOfflineMutationResult(
     mutation.id,
@@ -912,96 +940,69 @@ export async function reconcileAcknowledgedSelfCareMutation(
     throw new Error('Self-care result reconciliation is incomplete.')
   }
 
-  await rebaseSelfCareDependentsAfterAcknowledgement(
-    mutation,
-    authoritativeResult,
-    context,
+  await finishSelfCareMutation(mutation, context, authoritativeResult)
+  const { command } = mutation
+  if (
+    command.type === 'update_item' &&
+    command.input.isActive === true &&
+    !command.scheduleChange &&
+    Object.keys(command.input).length === 1
   )
+    queueSelfCareInvalidation(queryClient, context.workspaceId, [
+      'dashboard',
+      'plan',
+      'analytics',
+    ])
+}
+
+export function isSelfCareFieldEdit(command: SelfCareOfflineCommand) {
+  return (
+    command.type === 'update_completion' ||
+    command.type === 'update_item' ||
+    command.type === 'update_settings' ||
+    command.type === 'upsert_ritual_step_draft'
+  )
+}
+
+// After accepting the server version, later edits still need their own replay.
+export async function finishSelfCareMutation(
+  mutation: SelfCareOfflineMutationRecord,
+  context: SelfCareApiContext,
+  authoritativeResult?: SelfCareOfflineCommandResult,
+): Promise<boolean> {
+  const mutations = await listSelfCareOfflineMutations(
+    context.storageWorkspaceId,
+    context.actorUserId,
+  )
+  const dependentIds = collectSelfCareDependentIds(mutations, mutation.id)
+  const resume = dependentIds.size > 0
+  for (const row of mutations) {
+    // Replay legacy drafts as originally queued after a successful write.
+    // Keep later edits and finish a ritual with the accepted server steps.
+    if (
+      authoritativeResult
+        ? row.command.type === 'upsert_ritual_step_draft' && !row.changedStepId
+        : !isSelfCareFieldEdit(row.command) &&
+          row.pendingDraft?.id !== mutation.id
+    )
+      dependentIds.delete(row.id)
+  }
+  if (dependentIds.size) {
+    await rebaseSelfCareMutations(
+      context,
+      mutations,
+      dependentIds,
+      'acknowledge',
+      authoritativeResult &&
+        getCompletionIdAliases(mutation.optimisticResult, authoritativeResult),
+    )
+  }
   await completeSelfCareOfflineMutation(
     mutation.id,
     context.storageWorkspaceId,
     context.actorUserId,
   )
-}
-
-export async function rebaseSelfCareDependentsAfterAcknowledgement(
-  acknowledged: SelfCareOfflineMutationRecord,
-  authoritativeResult: SelfCareOfflineCommandResult,
-  context: SelfCareApiContext,
-): Promise<void> {
-  const mutations = await listSelfCareOfflineMutations(
-    context.storageWorkspaceId,
-    context.actorUserId,
-  )
-  const dependentIds = collectSelfCareDependentIds(mutations, acknowledged.id)
-
-  if (!dependentIds.size) {
-    return
-  }
-
-  const snapshots = await loadConfirmedSelfCareCachedScopes(
-    context.storageWorkspaceId,
-    context.actorUserId,
-  )
-  let virtualValues: SelfCareScopeValue[] = snapshots.map((snapshot) => ({
-    ...snapshot,
-    parameters: readSelfCareCacheParameters(snapshot.scope, snapshot.cacheKey),
-  }))
-  const completionIdAliases = getCompletionIdAliases(
-    acknowledged.optimisticResult,
-    authoritativeResult,
-  )
-  const rebases = []
-
-  for (const mutation of mutations) {
-    if (mutation.status === 'conflicted') {
-      continue
-    }
-
-    if (dependentIds.has(mutation.id)) {
-      const source = buildSelfCareOptimisticSource(
-        virtualValues,
-        context.actorUserId,
-        context.storageWorkspaceId,
-        mutation.occurredAt,
-      )
-      const command = rebaseSelfCareCommand(
-        mutation.command,
-        source,
-        completionIdAliases,
-      )
-      const optimisticResult = createOptimisticSelfCareResult(command, source)
-      rebases.push({
-        command,
-        mutationId: mutation.id,
-        optimisticResult,
-      })
-      virtualValues = projectSelfCareScopeValues(virtualValues, {
-        command,
-        operationId: mutation.operationId,
-        result: optimisticResult,
-        sequence: mutation.sequence,
-        status: 'pending',
-      })
-      continue
-    }
-
-    if (mutation.status !== 'awaiting_refresh') {
-      virtualValues = projectSelfCareScopeValues(virtualValues, {
-        command: mutation.command,
-        operationId: mutation.operationId,
-        result: mutation.serverResult ?? mutation.optimisticResult,
-        sequence: mutation.sequence,
-        status: mutation.status,
-      })
-    }
-  }
-
-  await rebaseSelfCareOfflineMutations(
-    context.storageWorkspaceId,
-    context.actorUserId,
-    rebases,
-  )
+  return resume
 }
 
 export async function rebaseConflictedSelfCareMutations(
@@ -1044,6 +1045,16 @@ export async function rebaseConflictedSelfCareMutations(
     }
   }
 
+  await rebaseSelfCareMutations(context, mutations, rebaseIds, 'retry')
+}
+
+async function rebaseSelfCareMutations(
+  context: SelfCareApiContext,
+  mutations: readonly SelfCareOfflineMutationRecord[],
+  rebaseIds: ReadonlySet<string>,
+  mode: 'acknowledge' | 'retry',
+  completionIdAliases: ReadonlyMap<string, string> = new Map(),
+): Promise<void> {
   const snapshots = await loadConfirmedSelfCareCachedScopes(
     context.storageWorkspaceId,
     context.actorUserId,
@@ -1053,16 +1064,41 @@ export async function rebaseConflictedSelfCareMutations(
     parameters: readSelfCareCacheParameters(snapshot.scope, snapshot.cacheKey),
   }))
   const rebases = []
+  const blocked = new Set<string>()
 
   for (const mutation of mutations) {
+    if (
+      blocked.has(mutation.id) ||
+      (mode === 'acknowledge' && mutation.status === 'conflicted')
+    )
+      continue
     if (rebaseIds.has(mutation.id)) {
       const source = buildSelfCareOptimisticSource(
         virtualValues,
         context.actorUserId,
         context.storageWorkspaceId,
         mutation.occurredAt,
+        mutation.command.type === 'upsert_ritual_step_draft'
+          ? mutation.command.input.date
+          : mutation.pendingDraft?.input.date,
       )
-      const command = rebaseSelfCareCommand(mutation.command, source, new Map())
+      const command = rebaseSelfCareCommand(
+        mutation,
+        source,
+        completionIdAliases,
+      )
+      if (!command) {
+        if (mutation.status !== 'conflicted') {
+          rebases.push({
+            mutationId: mutation.id,
+            conflict: EDIT_CONFLICT_MESSAGE,
+          })
+        }
+        for (const id of collectSelfCareDependentIds(mutations, mutation.id)) {
+          blocked.add(id)
+        }
+        continue
+      }
       const optimisticResult = createOptimisticSelfCareResult(command, source)
       rebases.push({
         command,
@@ -1082,7 +1118,10 @@ export async function rebaseConflictedSelfCareMutations(
       continue
     }
 
-    if (mutation.status !== 'conflicted') {
+    if (
+      mutation.status !== 'conflicted' &&
+      (mode === 'retry' || mutation.status !== 'awaiting_refresh')
+    ) {
       virtualValues = projectSelfCareScopeValues(virtualValues, {
         command: mutation.command,
         operationId: mutation.operationId,
@@ -1093,6 +1132,8 @@ export async function rebaseConflictedSelfCareMutations(
     }
   }
 
+  if (mode === 'retry' && !rebases.length)
+    throw new Error(EDIT_CONFLICT_MESSAGE)
   await rebaseSelfCareOfflineMutations(
     context.storageWorkspaceId,
     context.actorUserId,
@@ -1151,11 +1192,120 @@ export function getCompletionIdAliases(
     : new Map()
 }
 
-export function rebaseSelfCareCommand(
+export function buildRitualStepCommand(
+  input: SelfCareRitualStepDraftInput,
+  source: SelfCareOptimisticSource,
+  changedStepId: string,
+): Extract<SelfCareOfflineCommand, { type: 'upsert_ritual_step_draft' }> {
+  const current = source.drafts?.drafts.find(
+    (draft) =>
+      draft.date === input.date &&
+      draft.itemId === input.itemId &&
+      draft.occurrenceId === input.occurrenceId,
+  )
+  const stepIds = new Set(current?.stepIds ?? input.stepIds)
+  if (input.stepIds.includes(changedStepId)) {
+    stepIds.add(changedStepId)
+  } else {
+    stepIds.delete(changedStepId)
+  }
+
+  return {
+    expectedVersion: current?.version ?? null,
+    input: { ...input, stepIds: [...stepIds] },
+    type: 'upsert_ritual_step_draft',
+  }
+}
+
+const EDIT_CONFLICT_MESSAGE =
+  'Не удалось безопасно объединить изменения. Локальная правка осталась на устройстве.'
+
+// Match the input shape so relation timestamps and owner IDs are never edits.
+function itemEditBase(
+  item: SelfCareItem,
+  list: SelfCareListResponse | undefined,
+  input: SelfCareItemUpdateInput,
+): SelfCareItemUpdateInput {
+  if (Object.keys(input).every((key) => Object.hasOwn(item, key))) return item
+  const owns = (row: { itemId: string }) => row.itemId === item.id
+  const fields = {
+    ...item,
+    id: undefined,
+    minimumVersion: item.minimumVersionTitle
+      ? {
+          title: item.minimumVersionTitle,
+          durationMinutes: item.minimumVersionDurationMinutes,
+          description: item.minimumVersionDescription ?? '',
+        }
+      : null,
+    scheduleRule: list?.scheduleRules.find(owns),
+    alternatives: list?.alternatives.filter(owns),
+    steps: list?.steps.filter(owns).sort((a, b) => a.order - b.order),
+    appointmentDetails: list?.appointmentDetails.find(owns),
+    courseDetails: list?.courseDetails.find(owns),
+    exerciseDetails: list?.exerciseDetails.find(owns),
+    measurementDetails: list?.measurementDetails.find(owns),
+    medicalDetails: list?.medicalDetails.find(owns),
+    procedureDetails: list?.procedureDetails.find(owns),
+  }
+  const parsed = selfCareItemUpdateInputSchema.safeParse(fields)
+  return parsed.success ? parsed.data : fields
+}
+
+function getEditedFields(
   command: SelfCareOfflineCommand,
   source: SelfCareOptimisticSource,
+) {
+  switch (command.type) {
+    case 'update_item':
+      return getOfflineEditBase(
+        command.input,
+        itemEditBase(
+          requireSelfCareItemFromSource(source, command.itemId),
+          source.list,
+          command.input,
+        ),
+      )
+    case 'update_completion':
+      return getOfflineEditBase(
+        command.input,
+        requireSelfCareCompletionFromSource(source, command.completionId),
+      )
+    case 'update_settings': {
+      const current = source.settings?.settings ?? source.dashboard?.settings
+      if (!current) throw new SelfCareOfflineBaseUnavailableError()
+      return getOfflineEditBase(command.input, current)
+    }
+  }
+}
+
+export function rebaseSelfCareCommand(
+  {
+    command,
+    changedStepId,
+    editedFrom,
+    pendingDraft,
+  }: SelfCareOfflineMutationRecord,
+  source: SelfCareOptimisticSource,
   completionIdAliases: ReadonlyMap<string, string>,
-): SelfCareOfflineCommand {
+): SelfCareOfflineCommand | null {
+  if (
+    pendingDraft &&
+    (command.type === 'complete_occurrence' ||
+      command.type === 'complete_item_now')
+  ) {
+    const { itemId, occurrenceId } = pendingDraft.input
+    const draft = source.drafts?.drafts.find(
+      (row) => row.itemId === itemId && row.occurrenceId === occurrenceId,
+    )
+    if (!draft || draft.version < (pendingDraft.version ?? 0))
+      throw new Error(EDIT_CONFLICT_MESSAGE)
+    const steps = command.input.steps.map(({ stepId }) => ({
+      stepId,
+      isDone: draft.stepIds.includes(stepId),
+    }))
+    return { ...command, input: { ...command.input, steps } }
+  }
   switch (command.type) {
     case 'create_item':
     case 'create_item_from_template':
@@ -1163,24 +1313,22 @@ export function rebaseSelfCareCommand(
     case 'release_overdue_occurrences':
       return command
     case 'update_item': {
-      const scheduleChange = command.scheduleChange
-      return {
-        ...command,
-        expectedVersion: requireSelfCareItemFromSource(source, command.itemId)
-          .version,
-        ...(scheduleChange?.type === 'reschedule' ||
-        scheduleChange?.type === 'update_schedule'
-          ? {
-              scheduleChange: {
-                ...scheduleChange,
-                expectedVersion: requireSelfCareOccurrenceFromSource(
-                  source,
-                  scheduleChange.occurrenceId,
-                ).version,
-              },
-            }
-          : {}),
-      }
+      const item = requireSelfCareItemFromSource(source, command.itemId)
+      const input = mergeOfflineEdit(
+        command.input,
+        itemEditBase(item, source.list, command.input),
+        editedFrom,
+      )
+      if (!input) return null
+      const { scheduleChange } = command
+      if (
+        scheduleChange &&
+        'expectedVersion' in scheduleChange &&
+        findSelfCareOccurrence(source, scheduleChange.occurrenceId)?.version !==
+          scheduleChange.expectedVersion
+      )
+        return null
+      return { ...command, input, expectedVersion: item.version }
     }
     case 'archive_item':
     case 'complete_item_now':
@@ -1219,14 +1367,16 @@ export function rebaseSelfCareCommand(
     case 'update_completion': {
       const completionId =
         completionIdAliases.get(command.completionId) ?? command.completionId
-      return {
-        ...command,
-        completionId,
-        expectedVersion: requireSelfCareCompletionFromSource(
-          source,
+      const current = requireSelfCareCompletionFromSource(source, completionId)
+      const input = mergeOfflineEdit(command.input, current, editedFrom)
+      return (
+        input && {
+          ...command,
           completionId,
-        ).version,
-      }
+          expectedVersion: current.version,
+          input,
+        }
+      )
     }
     case 'update_settings': {
       const settings = source.settings?.settings ?? source.dashboard?.settings
@@ -1235,19 +1385,17 @@ export function rebaseSelfCareCommand(
         throw new SelfCareOfflineBaseUnavailableError()
       }
 
-      return { ...command, expectedVersion: settings.version }
+      const input = mergeOfflineEdit(command.input, settings, editedFrom)
+      return input && { ...command, expectedVersion: settings.version, input }
     }
-    case 'upsert_ritual_step_draft':
-      return {
-        ...command,
-        expectedVersion:
-          source.drafts?.drafts.find(
-            (draft) =>
-              draft.date === command.input.date &&
-              draft.itemId === command.input.itemId &&
-              draft.occurrenceId === command.input.occurrenceId,
-          )?.version ?? null,
-      }
+    case 'upsert_ritual_step_draft': {
+      // Older drafts only contain the full selection, not the toggled step.
+      if (!changedStepId || !source.drafts) return null
+      const next = buildRitualStepCommand(command.input, source, changedStepId)
+      return command.expectedVersion !== null && next.expectedVersion === null
+        ? null
+        : next
+    }
   }
 }
 

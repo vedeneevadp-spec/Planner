@@ -1,4 +1,4 @@
-import { apiErrorSchema } from '@planner/contracts'
+import { apiErrorSchema, generateUuidV7 } from '@planner/contracts'
 
 import { resolveClientTimeZone } from '@/shared/lib/date'
 import { withWorkspaceMutationLock } from '@/shared/lib/offline-sync'
@@ -11,6 +11,13 @@ import {
 
 export type ApiClientFetch = typeof fetch
 export type ApiRequestSignal = AbortSignal | undefined
+
+// Each tab has its own identity, even when two tabs share a login.
+let workspaceClientId: string | undefined
+// Only the first session read precedes all the page's data queries. A token
+// refresh must never advance the live cursor past an unseen edit.
+let initialRevision:
+  { workspaceId: string; actorUserId: string; value: string } | undefined
 
 export interface ApiClientErrorOptions {
   code: string
@@ -136,6 +143,15 @@ export function createApiRequester<TError extends Error>(
       }
     }
 
+    if (
+      options.path === '/api/v1/workspace-changes' &&
+      !url.searchParams.has('revision') &&
+      initialRevision &&
+      initialRevision.workspaceId === config.workspaceId &&
+      initialRevision.actorUserId === config.actorUserId
+    ) {
+      url.searchParams.set('revision', initialRevision.value)
+    }
     const headers = createRequestHeaders(config, options)
     if (config.workspaceId) headers.set('x-workspace-epoch', writeEpoch)
     if (config.workspaceId)
@@ -147,8 +163,14 @@ export function createApiRequester<TError extends Error>(
       ...(options.credentials ? { credentials: options.credentials } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     })
-    if (response.ok && options.path === '/api/v1/session')
+    if (response.ok && options.path === '/api/v1/session') {
       rememberWorkspaceWriteEpoch(response)
+      const workspaceId = response.headers.get('x-workspace-id')
+      const actorUserId = response.headers.get('x-workspace-actor-id')
+      const value = response.headers.get('x-workspace-revision')
+      if (workspaceId && actorUserId && value)
+        initialRevision ??= { workspaceId, actorUserId, value }
+    }
     return response
   }
 
@@ -209,6 +231,16 @@ function createRequestHeaders(
 
   if (config.workspaceId) {
     headers.set('x-workspace-id', config.workspaceId)
+    if (
+      (options.writeAccess &&
+        /^\/api\/v1\/(tasks|chaos-inbox|cleaning|self-care)(?:\/|$)/.test(
+          options.path,
+        )) ||
+      options.path === '/api/v1/workspace-changes'
+    ) {
+      workspaceClientId ??= generateUuidV7()
+      headers.set('x-workspace-client', workspaceClientId)
+    }
   }
 
   if (config.accessToken) {

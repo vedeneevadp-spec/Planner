@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import { chaosInboxItemRecordSchema } from './chaos-inbox-item.js'
 import {
   cleaningTaskHistoryItemSchema,
   cleaningTaskSchema,
@@ -13,6 +14,10 @@ import {
   lifeSphereSchema,
   weeklySphereStatsResponseSchema,
 } from './life-sphere.js'
+import {
+  selfCareCompletionSchema,
+  selfCareRitualStepDraftSchema,
+} from './self-care-completion.js'
 import {
   taskCompletionMomentSchema,
   taskNextStageUndoInputSchema,
@@ -639,6 +644,67 @@ export const taskEventListResponseSchema = z.object({
   events: z.array(taskEventRecordSchema),
   nextEventId: z.number().int().nonnegative(),
 })
+
+export const workspaceChangesQuerySchema = z.object({
+  afterEventId: z.coerce.number().int().nonnegative(),
+  revision: z.string().max(128).optional(),
+})
+export const workspaceChangesResponseSchema = z.object({
+  revision: z.string(),
+  nextEventId: z.number().int().nonnegative(),
+  tasks: z.array(taskRecordSchema),
+  shoppingChange: z
+    .union([
+      chaosInboxItemRecordSchema.extend({
+        restored: z.literal(true).optional(),
+      }),
+      z.object({ workspaceId: z.string(), deletedId: z.string().min(1) }),
+    ])
+    .optional(),
+  cleaningChange: z
+    .union([
+      cleaningZoneRecordSchema.extend({
+        activeZoneCount: z.number().int().nonnegative().optional(),
+      }),
+      cleaningTaskActionResponseSchema,
+      cleaningTaskRecordSchema.extend({
+        titleOnly: z.literal(true).optional(),
+      }),
+    ])
+    .optional(),
+  selfCareChange: z
+    .union([
+      z.object({
+        description: z.string().optional(),
+        id: z.string(),
+        activity: z
+          .object({ active: z.boolean(), date: z.iso.date() })
+          .optional(),
+        title: z.string().min(1),
+        updatedAt: z.string(),
+        version: z.number().int().positive(),
+      }),
+      z.object({
+        completion: selfCareCompletionSchema,
+        expectedVersion: z.number().int().positive(),
+      }),
+      z.object({ draft: selfCareRitualStepDraftSchema }),
+    ])
+    .optional(),
+  changed: z.array(
+    z.enum([
+      'tasks',
+      'shopping',
+      'cleaning',
+      'self-care',
+      'self-care-created',
+      'self-care-drafts',
+    ]),
+  ),
+})
+export type WorkspaceChangesResponse = z.infer<
+  typeof workspaceChangesResponseSchema
+>
 
 export const taskStatusUpdateInputSchema = z.object({
   completion: taskCompletionMomentSchema.optional(),

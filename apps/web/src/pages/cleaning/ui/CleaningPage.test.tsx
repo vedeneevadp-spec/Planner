@@ -5,6 +5,7 @@ import type {
   CleaningZoneRecord,
 } from '@planner/contracts'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -12,12 +13,21 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router'
+import {
+  createMemoryRouter,
+  MemoryRouter,
+  Route,
+  RouterProvider,
+  Routes,
+} from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { getTodayDate } from '@/shared/time/time.service'
+
 import { CleaningPage, CleaningSettingsPage } from './CleaningPage'
+import { getIsoWeekdayFromDate } from './CleaningPage.model'
 import styles from './CleaningPage.module.css'
-import { TaskSection } from './CleaningPage.sections'
+import { TaskSection, ZoneSettings } from './CleaningPage.sections'
 
 interface CleaningOfflineQueueStub {
   canQueueWrites: boolean
@@ -272,17 +282,20 @@ function createTodayResponse(
   }
 }
 
-function renderCleaningSettingsPage() {
-  return render(
-    <MemoryRouter initialEntries={['/cleaning/settings/zones/zone-1']}>
+function renderCleaningSettingsPage(path = '/cleaning/settings/zones/zone-1') {
+  const page = () => (
+    <MemoryRouter initialEntries={[path]}>
       <Routes>
+        <Route path="/cleaning/settings" element={<CleaningSettingsPage />} />
         <Route
           path="/cleaning/settings/zones/:zoneId"
           element={<CleaningSettingsPage />}
         />
       </Routes>
-    </MemoryRouter>,
+    </MemoryRouter>
   )
+  const view = render(page())
+  return () => view.rerender(page())
 }
 
 function renderCleaningGeneralSettingsPage() {
@@ -425,6 +438,219 @@ describe('CleaningSettingsPage', () => {
     vi.restoreAllMocks()
   })
 
+  it('разрешает сохранить текст зоны после переключения активности, но сохраняет исходную версию при чужой правке', () => {
+    const zone = createZone()
+    const save = vi.fn()
+    const editor = (current: CleaningZoneRecord) => (
+      <ZoneSettings
+        zone={current}
+        disabled={false}
+        availableWeekdays={[]}
+        onRemove={vi.fn()}
+        onSave={save}
+        onUpdate={vi.fn()}
+      />
+    )
+    const { rerender } = render(editor(zone))
+    rerender(editor({ ...zone, isActive: false, version: 2 }))
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить зону' }))
+    expect(save).toHaveBeenLastCalledWith(
+      expect.objectContaining({ expectedVersion: 2 }),
+    )
+    rerender(editor({ ...zone, title: 'Новая зона', version: 3 }))
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить зону' }))
+    expect(save).toHaveBeenLastCalledWith(
+      expect.objectContaining({ expectedVersion: 1 }),
+    )
+  })
+
+  it.each([{ priority: 'high' }, { scope: 'general', zoneId: null }] as const)(
+    'сохраняет ввод при внешнем изменении задачи %o',
+    async (change) => {
+      const zone = createZone()
+      const plan = createPlanWithItems(zone, [
+        createCleaningItem(zone, { title: 'Пол' }),
+      ])
+      mocks.useCleaningPlan.mockReturnValue({
+        data: plan,
+        error: null,
+        isLoading: false,
+      })
+      const refresh = renderCleaningSettingsPage()
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Редактировать задачу «Пол»' }),
+      )
+      const field = screen.getByLabelText('Название задачи')
+      field.focus()
+      fireEvent.change(field, { target: { value: 'Помыть пол' } })
+      const task = { ...plan.tasks[0]!, ...change, version: 2 }
+      mocks.useCleaningPlan.mockReturnValue({
+        data: { ...plan, tasks: [task] },
+        error: null,
+        isLoading: false,
+      })
+      refresh()
+      expect(field).toHaveFocus()
+      fireEvent.click(screen.getByRole('button', { name: 'Сохранить задачу' }))
+      await waitFor(() =>
+        expect(screen.queryByLabelText('Название задачи')).toBeNull(),
+      )
+      expect(mocks.updateTask.mock.calls[0]?.[0]).toMatchObject({
+        taskId: task.id,
+        input: {
+          title: 'Помыть пол',
+          expectedVersion: 2,
+          scope: task.scope,
+          zoneId: task.zoneId,
+        },
+      })
+    },
+  )
+
+  it('сохраняет черновик, если выбранную для переноса зону удалили', async () => {
+    const zone = createZone()
+    const plan = createPlanWithItems(zone, [createCleaningItem(zone)])
+    const other = { ...zone, id: 'other', title: 'Кухня', dayOfWeek: 3 }
+    const show = (zones: CleaningZoneRecord[]) =>
+      mocks.useCleaningPlan.mockReturnValue({
+        data: { ...plan, zones },
+        error: null,
+        isLoading: false,
+      })
+    show([zone, other])
+    const refresh = renderCleaningSettingsPage()
+    const button = (name: string) => screen.getByRole('button', { name })
+    fireEvent.click(button(`Редактировать задачу «${plan.tasks[0]!.title}»`))
+    const field = screen.getByLabelText('Название задачи')
+    fireEvent.change(field, { target: { value: 'Помыть пол' } })
+    fireEvent.click(button('Зона задачи'))
+    fireEvent.click(screen.getByRole('option', { name: other.title }))
+    show([zone])
+    refresh()
+    expect(button('Сохранить задачу')).toBeDisabled()
+    fireEvent.submit(field.closest('form')!)
+    expect(mocks.updateTask).not.toHaveBeenCalled()
+    expect(field).toHaveValue('Помыть пол')
+    fireEvent.click(button('Зона задачи'))
+    fireEvent.click(screen.getByRole('option', { name: zone.title }))
+    fireEvent.click(button('Сохранить задачу'))
+    await waitFor(() => expect(mocks.updateTask).toHaveBeenCalledOnce())
+    expect(mocks.updateTask.mock.calls[0]?.[0]).toMatchObject({
+      input: { title: 'Помыть пол', zoneId: zone.id },
+    })
+  })
+
+  it('сохраняет оба черновика после удаления зоны, пока их не закроют', () => {
+    const zone = createZone()
+    const plan = createPlanWithItems(zone, [createCleaningItem(zone)])
+    mocks.useCleaningPlan.mockReturnValue({
+      data: plan,
+      error: null,
+      isLoading: false,
+    })
+    const refresh = renderCleaningSettingsPage()
+    const click = (name: string) =>
+      fireEvent.click(screen.getByRole('button', { name }))
+    click('Редактировать зону')
+    click('Редактировать задачу «Протереть пол»')
+    const title = screen.getByDisplayValue(zone.title)
+    const task = screen.getByLabelText('Название задачи')
+    fireEvent.change(title, { target: { value: 'Детская' } })
+    fireEvent.change(task, { target: { value: 'Помыть пол' } })
+    task.focus()
+    mocks.useCleaningPlan.mockReturnValue({
+      data: { ...createPlan(), zones: [] },
+      error: null,
+      isLoading: false,
+    })
+    refresh()
+    expect(task).toHaveFocus()
+    expect(screen.getByDisplayValue('Детская')).toBe(title)
+    for (const name of ['Сохранить задачу', 'Сохранить зону'])
+      expect(screen.getByRole('button', { name })).toBeDisabled()
+    fireEvent.submit(task.closest('form')!)
+    fireEvent.submit(title.closest('form')!)
+    expect(mocks.updateTask).not.toHaveBeenCalled()
+    expect(mocks.updateZone).not.toHaveBeenCalled()
+    click('Скрыть редактирование зоны')
+    expect(screen.getByDisplayValue('Помыть пол')).toBe(task)
+    click('Отменить редактирование задачи')
+    expect(task).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['задачу', 'Например: помыть холодильник', 'Создать', 0],
+    ['зону', 'Новая зона', 'Добавить', 7],
+  ] as const)(
+    'сохраняет ввод, если добавить %s больше нельзя',
+    (kind, placeholder, action, count) => {
+      const refresh = renderCleaningSettingsPage()
+      fireEvent.click(screen.getByRole('button', { name: `Добавить ${kind}` }))
+      const input = screen.getByPlaceholderText(placeholder)
+      fireEvent.change(input, { target: { value: 'Детская' } })
+      input.focus()
+      const zones = Array.from({ length: count }, (_, i) => ({
+        ...createZone(),
+        id: `zone-${i + 1}`,
+        dayOfWeek: i + 1,
+      }))
+      mocks.useCleaningPlan.mockReturnValue({
+        data: { ...createPlan(), zones },
+        error: null,
+        isLoading: false,
+      })
+      refresh()
+      expect(input).toHaveFocus()
+      expect(input).toHaveValue('Детская')
+      expect(screen.getByRole('button', { name: action })).toBeDisabled()
+      expect(screen.getByRole('alert')).toBeVisible()
+      fireEvent.submit(input.closest('form')!)
+      expect(mocks.createTask).not.toHaveBeenCalled()
+      expect(mocks.createZone).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: /Скрыть добавление/ }))
+      expect(input).not.toBeInTheDocument()
+    },
+  )
+
+  it.each(['создании', 'редактировании'])(
+    'при %s зоны сохраняет выбранный день, если его заняли на другом устройстве',
+    (mode) => {
+      const zone = createZone()
+      const editing = mode === 'редактировании'
+      const refresh = renderCleaningSettingsPage()
+      const button = (name: string) => screen.getByRole('button', { name })
+      fireEvent.click(button(editing ? 'Редактировать зону' : 'Добавить зону'))
+      const day = button(editing ? 'День зоны' : 'День новой зоны')
+      const save = button(editing ? 'Сохранить зону' : 'Добавить')
+      fireEvent.click(day)
+      fireEvent.click(screen.getByRole('option', { name: 'Воскресенье' }))
+      const field = editing
+        ? screen.getByDisplayValue(zone.title)
+        : screen.getByPlaceholderText('Новая зона')
+      fireEvent.change(field, { target: { value: 'Кабинет' } })
+      mocks.useCleaningPlan.mockReturnValue({
+        data: {
+          ...createPlan(zone),
+          zones: [zone, { ...zone, id: 'other', dayOfWeek: 7 }],
+        },
+        error: null,
+        isLoading: false,
+      })
+      refresh()
+      expect(day).toHaveTextContent('Воскресенье')
+      expect(save).toBeDisabled()
+      expect(screen.getByRole('alert')).toHaveTextContent('Этот день уже занят')
+      fireEvent.submit(field.closest('form')!)
+      expect(mocks.createZone).not.toHaveBeenCalled()
+      expect(mocks.updateZone).not.toHaveBeenCalled()
+      fireEvent.click(day)
+      fireEvent.click(screen.getByRole('option', { name: 'Суббота' }))
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(save).toBeEnabled()
+      expect(field).toHaveValue('Кабинет')
+    },
+  )
+
   it('closes zone editing after saving zone settings', async () => {
     renderCleaningSettingsPage()
 
@@ -434,6 +660,7 @@ describe('CleaningSettingsPage', () => {
     await waitFor(() => {
       expect(mocks.updateZone).toHaveBeenCalledWith({
         input: {
+          expectedVersion: 1,
           dayOfWeek: 4,
           description: 'Игрушки, одежда, рабочее место и вещи',
           title: 'Комната Кирилла',
@@ -460,6 +687,104 @@ describe('CleaningSettingsPage', () => {
     expect(screen.queryByLabelText('Объём уборки')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Энергия')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Исполнитель')).not.toBeInTheDocument()
+  })
+
+  function openSettingsBeforeTodayZoneAppears() {
+    const dayOfWeek = getIsoWeekdayFromDate(getTodayDate('Europe/Astrakhan'))
+    const zone = { ...createZone(), dayOfWeek: (dayOfWeek % 7) + 1 }
+    const plan = createPlan(zone)
+    mocks.useCleaningPlan.mockReturnValue({
+      data: plan,
+      error: null,
+      isLoading: false,
+    })
+    const refresh = renderCleaningSettingsPage('/cleaning/settings')
+    return () => {
+      const today = { ...zone, id: 'zone-2', dayOfWeek, title: 'Спальня' }
+      mocks.useCleaningPlan.mockReturnValue({
+        data: { ...plan, zones: [zone, today] },
+        error: null,
+        isLoading: false,
+      })
+      refresh()
+    }
+  }
+
+  it('при возврате назад показывает зону из адреса даже с открытой формой', async () => {
+    const zone = createZone()
+    const other = { ...zone, id: 'zone-2', dayOfWeek: 1, title: 'Спальня' }
+    const plan = { ...createPlan(zone), zones: [zone, other] }
+    mocks.useCleaningPlan.mockReturnValue({
+      data: plan,
+      error: null,
+      isLoading: false,
+    })
+    const router = createMemoryRouter(
+      [
+        {
+          path: '/cleaning/settings/zones/:zoneId',
+          element: <CleaningSettingsPage />,
+        },
+      ],
+      {
+        initialEntries: [zone, other].map(
+          (z) => `/cleaning/settings/zones/${z.id}`,
+        ),
+      },
+    )
+    render(<RouterProvider router={router} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Редактировать зону' }))
+    expect(screen.getByDisplayValue(other.title)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Добавить задачу' }))
+    const field = screen.getByPlaceholderText('Например: помыть холодильник')
+    fireEvent.change(field, { target: { value: 'Помыть окно' } })
+    await act(() => router.navigate(-1))
+    expect(screen.getByDisplayValue(zone.title)).toBeVisible()
+    expect(screen.getByDisplayValue('Помыть окно')).toBe(field)
+    plan.zones = [other]
+    fireEvent.change(field, { target: { value: 'Помыть окна' } })
+    expect(screen.getByRole('button', { name: 'Создать' })).toBeDisabled()
+    plan.zones = [zone, other]
+    fireEvent.change(field, { target: { value: 'Помыть окно' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Создать' }))
+    await waitFor(() =>
+      expect(mocks.createTask).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'Помыть окно', zoneId: zone.id }),
+      ),
+    )
+  })
+
+  it('сохраняет черновик и фокус при появлении зоны на сегодня', async () => {
+    const addTodayZone = openSettingsBeforeTodayZoneAppears()
+    fireEvent.click(screen.getByRole('button', { name: 'Редактировать зону' }))
+    const field = screen.getByDisplayValue('Комната Кирилла')
+    field.focus()
+    fireEvent.change(field, { target: { value: 'Детская' } })
+    addTodayZone()
+    expect(field).toHaveFocus()
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить зону' }))
+    await waitFor(() =>
+      expect(mocks.updateZone.mock.calls[0]?.[0]).toMatchObject({
+        zoneId: 'zone-1',
+        input: { title: 'Детская' },
+      }),
+    )
+  })
+
+  it('сохраняет задачу в исходной зоне, если на другом устройстве появилась зона на сегодня', async () => {
+    const addTodayZone = openSettingsBeforeTodayZoneAppears()
+    fireEvent.click(screen.getByRole('button', { name: 'Добавить задачу' }))
+    fireEvent.change(
+      screen.getByPlaceholderText('Например: помыть холодильник'),
+      { target: { value: 'Пол' } },
+    )
+    addTodayZone()
+    fireEvent.click(screen.getByRole('button', { name: 'Создать' }))
+    await waitFor(() =>
+      expect(mocks.createTask).toHaveBeenCalledWith(
+        expect.objectContaining({ zoneId: 'zone-1', title: 'Пол' }),
+      ),
+    )
   })
 
   it('creates cleaning tasks with hidden default volume, energy and assignee', async () => {
@@ -526,6 +851,7 @@ describe('CleaningSettingsPage', () => {
     await waitFor(() => {
       expect(mocks.updateTask).toHaveBeenCalledWith({
         input: {
+          expectedVersion: 1,
           customIntervalDays: 9,
           frequencyInterval: 9,
           frequencyType: 'custom',

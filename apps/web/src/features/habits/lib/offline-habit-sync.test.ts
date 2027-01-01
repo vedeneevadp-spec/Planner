@@ -9,13 +9,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { type HabitsApiClient, HabitsApiError } from './habits-api'
 import {
+  claimHabitOfflineMutation,
   countConflictedHabitOfflineMutations,
   countRetryableHabitOfflineMutations,
   enqueueHabitOfflineMutation,
   listRetryableHabitOfflineMutations,
   loadCachedHabitRecords,
   markHabitOfflineMutationFailed,
-  markHabitOfflineMutationSyncing,
   resetHabitOfflineDatabaseForTests,
 } from './offline-habit-store'
 import { drainHabitOfflineQueue } from './offline-habit-sync'
@@ -206,7 +206,7 @@ describe('offline habit sync', () => {
       input: createEntryInput({ note: 'original' }),
     })
     expect(first).not.toBeNull()
-    await markHabitOfflineMutationSyncing(first!.id)
+    await claimHabitOfflineMutation(first!.id)
     await markHabitOfflineMutationFailed(first!.id, 'Lost response')
     await enqueueHabitOfflineMutation({
       ...command,

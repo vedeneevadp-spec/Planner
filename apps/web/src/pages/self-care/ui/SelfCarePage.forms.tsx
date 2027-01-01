@@ -9,6 +9,7 @@ import { useState } from 'react'
 
 import { usePlannerTimeZone } from '@/features/session'
 import { cx } from '@/shared/lib/classnames'
+import { areJsonValuesEqual } from '@/shared/lib/offline-sync'
 import type { UploadedIconAsset } from '@/shared/ui/Icon'
 import { SelectPicker, type SelectPickerOption } from '@/shared/ui/SelectPicker'
 import { TimePicker } from '@/shared/ui/TimePicker'
@@ -1135,6 +1136,7 @@ export function SelfCareEditForm({
     usesExactSchedule,
     usesExactTimePreference,
   } = getSelfCareEditFormModel(formDraft)
+  const [initial] = useState(formDraft)
 
   return (
     <form
@@ -1148,6 +1150,24 @@ export function SelfCareEditForm({
           return
         }
 
+        // Text edits must not rewrite other fields from form defaults.
+        const { input } = payload
+        const titleChanged = input.title !== entry.item.title
+        const descriptionChanged = input.description !== entry.item.description
+        if (
+          (!payload.scheduleInput || entry.occurrence) &&
+          (titleChanged || descriptionChanged) &&
+          areJsonValuesEqual({ ...initial, title, description }, formDraft)
+        ) {
+          onSubmit({
+            input: {
+              expectedVersion: entry.item.version,
+              ...(titleChanged && { title: input.title }),
+              ...(descriptionChanged && { description: input.description }),
+            },
+          })
+          return
+        }
         onSubmit(payload)
       }}
     >

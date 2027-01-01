@@ -5,9 +5,14 @@ import {
   type TaskCursorListResponse,
   type TaskReadModelResponse,
   type TaskRecord,
+  taskRecurrenceInputSchema,
   taskUpdateInputSchema,
 } from '@planner/contracts'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+} from '@tanstack/react-query'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import type { PropsWithChildren } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -24,6 +29,7 @@ import {
   mergePlannerTaskSnapshot,
 } from './planner-task-cache'
 import { usePlannerState } from './usePlannerState'
+import { useWorkspaceChanges } from './useWorkspaceChanges'
 
 const mocks = vi.hoisted(() => ({
   plannerTimeZone: 'UTC',
@@ -32,6 +38,7 @@ const mocks = vi.hoisted(() => ({
     listLifeSpheres: vi.fn(),
     listTaskTemplates: vi.fn(),
     listTaskEvents: vi.fn(),
+    watchWorkspaceChanges: vi.fn<PlannerApiClient['watchWorkspaceChanges']>(),
     listTasksCursor: vi.fn(),
     updateTask: vi.fn<PlannerApiClient['updateTask']>(),
     removeTask: vi.fn(),
@@ -167,6 +174,9 @@ describe('commands on tasks loaded only by cursor pages', () => {
       },
     } satisfies TaskReadModelResponse)
     mocks.api.listLifeSpheres.mockResolvedValue([])
+    mocks.api.watchWorkspaceChanges.mockImplementation(
+      () => new Promise(() => {}),
+    )
     mocks.api.listTaskTemplates.mockResolvedValue([])
     mocks.api.listTaskEvents.mockResolvedValue({
       items: [],
@@ -460,6 +470,237 @@ describe('commands on tasks loaded only by cursor pages', () => {
     })
   })
 
+  it('обновляет только изменённые разделы без перезагрузки и останавливается в фоне', async () => {
+    const visibility = vi
+      .spyOn(document, 'visibilityState', 'get')
+      .mockReturnValue('visible')
+    const shopping = ['shopping-list', 'workspace-1']
+    const other = ['shopping-list', 'workspace-2']
+    const owner = JSON.stringify(['workspace-1', 'user-1'])
+    const plan = ['self-care', owner, 'plan']
+    const dashboard = ['self-care', owner, 'dashboard']
+    const drafts = ['self-care', owner, 'ritual-step-drafts']
+    const care = ['self-care', owner, 'items']
+    const cleaning = ['cleaning', 'workspace-1', 'user-1']
+    for (const key of [
+      shopping,
+      other,
+      care,
+      cleaning,
+      plan,
+      dashboard,
+      drafts,
+    ])
+      queryClient.setQueryData(key, [])
+    const { result } = await setup()
+    const [, signal, update] = mocks.api.watchWorkspaceChanges.mock.calls[0]!
+    serverTask = { ...serverTask!, title: 'На другом устройстве', version: 8 }
+    await act(() =>
+      update({
+        revision: 'batch',
+        nextEventId: 7,
+        tasks: [serverTask!],
+        changed: ['shopping', 'cleaning', 'self-care-created'],
+      }),
+    )
+    expect(mocks.api.getTaskReadModel).toHaveBeenCalledOnce()
+    await waitFor(() =>
+      expect(result.current.calendar.data?.items[0]?.title).toBe(
+        'На другом устройстве',
+      ),
+    )
+    for (const key of [shopping, care, cleaning, plan, dashboard])
+      expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true)
+    expect(queryClient.getQueryState(other)?.isInvalidated).toBe(false)
+    expect(queryClient.getQueryState(drafts)?.isInvalidated).toBe(false)
+    await act(() =>
+      update({
+        revision: 'batch',
+        nextEventId: 7,
+        changed: [],
+        tasks: [{ ...serverTask!, version: 7, title: 'Устаревшая версия' }],
+      }),
+    )
+    expect(
+      getPlannerCachedTaskRecord(queryClient, taskKey, serverTask.id)?.title,
+    ).toBe('На другом устройстве')
+    expect(mocks.api.watchWorkspaceChanges).toHaveBeenCalledOnce()
+    visibility.mockReturnValue('hidden')
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    expect(signal.aborted).toBe(true)
+    visibility.mockReturnValue('visible')
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await waitFor(() =>
+      expect(mocks.api.watchWorkspaceChanges).toHaveBeenCalledTimes(2),
+    )
+    expect(mocks.api.watchWorkspaceChanges.mock.calls[1]![0]).toBe(7)
+    expect(mocks.api.watchWorkspaceChanges.mock.calls[1]![3]).toBe('batch')
+  })
+
+  const owner = JSON.stringify(['workspace-1', 'user-1'])
+  it.each([
+    ['cleaning', ['cleaning', 'workspace-1', 'user-1']],
+    ['shopping', ['shopping-list', 'workspace-1']],
+    ['self-care', ['self-care', owner, 'dashboard']],
+    ['self-care-created', ['self-care', owner, 'items']],
+    ['self-care-drafts', ['self-care', owner, 'ritual-step-drafts']],
+  ] as const)(
+    'обновляет %s при событии во время первой загрузки',
+    async (area, queryKey) => {
+      await setup()
+      const [, , update] = mocks.api.watchWorkspaceChanges.mock.calls[0]!
+      let finish!: (value: string) => void
+      const first = new Promise<string>((resolve) => {
+        finish = resolve
+      })
+      const queryFn = vi
+        .fn(() => Promise.resolve('Новые данные'))
+        .mockReturnValueOnce(first)
+      renderHook(() => useQuery({ queryKey, queryFn }), { wrapper: Wrapper })
+      await act(async () => {
+        const applied = update({
+          revision: 'new',
+          nextEventId: 0,
+          tasks: [],
+          changed: [area],
+        })
+        finish('Старые данные')
+        await applied
+      })
+      expect(queryClient.getQueryData(queryKey)).toBe('Новые данные')
+      expect(queryFn).toHaveBeenCalledTimes(2)
+    },
+  )
+
+  it('загружает следующий повтор сразу при завершении на другом устройстве', async () => {
+    const { result } = await setup()
+    const [, , update] = mocks.api.watchWorkspaceChanges.mock.calls[0]!
+    const recurrence = taskRecurrenceInputSchema.parse({
+      startDate: '2027-01-15',
+    })
+    const next = {
+      ...serverTask!,
+      id: 'next',
+      plannedDate: '2027-01-16',
+      recurrence,
+    }
+    serverTask = { ...serverTask!, status: 'done', version: 8, recurrence }
+    mocks.api.getTaskReadModel.mockResolvedValue({
+      ...createTaskSnapshot(next),
+      eventCursor: 2,
+    })
+    await act(() =>
+      update({
+        revision: 'same',
+        nextEventId: 0,
+        tasks: [serverTask!],
+        changed: [],
+      }),
+    )
+    await waitFor(() => {
+      expect(result.current.planner.tasks.map((task) => task.id)).toContain(
+        next.id,
+      )
+    })
+    await act(() =>
+      update({
+        revision: 'same',
+        nextEventId: 2,
+        tasks: [],
+        changed: ['tasks'],
+      }),
+    )
+    expect(mocks.api.getTaskReadModel).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['EOF', 'сбой сети', 'обрыв после кадра'] as const)(
+    'чередует резервный опрос и подключение при повторных обрывах (%s)',
+    async (mode) => {
+      vi.useFakeTimers()
+      try {
+        const poll = vi.fn().mockResolvedValue(undefined)
+        const watch = mocks.api.watchWorkspaceChanges.mockImplementation(
+          async (_cursor, _signal, apply) => {
+            if (mode === 'EOF') return
+            if (mode === 'обрыв после кадра') {
+              await apply({
+                revision: 'batch',
+                nextEventId: 7,
+                tasks: [],
+                changed: [],
+              })
+            }
+            throw new TypeError('Failed to fetch')
+          },
+        )
+        const { unmount } = renderHook(() =>
+          useWorkspaceChanges(
+            mocks.api,
+            queryClient,
+            taskKey,
+            'user-1',
+            0,
+            poll,
+          ),
+        )
+        await vi.advanceTimersByTimeAsync(91_000)
+        expect(watch.mock.calls.length + poll.mock.calls.length).toBe(7)
+        expect(watch).toHaveBeenCalledTimes(3)
+        expect(poll).toHaveBeenCalledTimes(4)
+        if (mode === 'обрыв после кадра') {
+          expect(watch.mock.calls[2]![0]).toBe(7)
+          expect(watch.mock.calls[2]![3]).toBe('batch')
+        }
+        watch.mockImplementation(() => new Promise(() => {}))
+        await vi.advanceTimersByTimeAsync(90_000)
+        expect(watch).toHaveBeenCalledTimes(4)
+        expect(poll).toHaveBeenCalledTimes(6)
+        unmount()
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it.each([404, 429, 500, 502, 503, 504])(
+    'после %i чередует опрос с переподключением и прекращает опрос при восстановлении',
+    async (status) => {
+      vi.useFakeTimers()
+      try {
+        const poll = vi.fn().mockResolvedValue(undefined)
+        mocks.api.watchWorkspaceChanges.mockRejectedValueOnce(
+          new PlannerApiError('Unavailable', {
+            status,
+            code: 'workspace_stream_unavailable',
+          }),
+        )
+        const { unmount } = renderHook(() =>
+          useWorkspaceChanges(
+            mocks.api,
+            queryClient,
+            taskKey,
+            'user-1',
+            0,
+            poll,
+          ),
+        )
+        await vi.advanceTimersByTimeAsync(31_000)
+        expect(mocks.api.watchWorkspaceChanges).toHaveBeenCalledOnce()
+        expect(poll).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(mocks.api.watchWorkspaceChanges).toHaveBeenCalledTimes(2)
+        expect(poll).toHaveBeenCalledTimes(2)
+        unmount()
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
   it('invalidates paged tasks when the server event cursor advances', async () => {
     const { result } = await setup()
     serverTask = { ...serverTask!, title: 'Changed elsewhere', version: 8 }
@@ -468,7 +709,16 @@ describe('commands on tasks loaded only by cursor pages', () => {
       nextEventId: 1,
       hasMore: false,
     })
-    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    mocks.api.watchWorkspaceChanges.mockRejectedValueOnce(
+      new Error('stream interrupted'),
+    )
+    const visibility = vi
+      .spyOn(document, 'visibilityState', 'get')
+      .mockReturnValue('hidden')
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    visibility.mockReturnValue('visible')
     act(() => {
       document.dispatchEvent(new Event('visibilitychange'))
     })

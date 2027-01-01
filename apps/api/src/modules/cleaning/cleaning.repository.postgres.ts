@@ -32,12 +32,14 @@ import {
   reconcileCleaningDueDate,
 } from './cleaning.schedule-reconciliation.js'
 import {
+  assertCleaningDayFree,
   buildCleaningTodayResponse,
   calculateNextCleaningDueDate,
   calculateNextCleaningZoneCycleDate,
   calculateNextGeneralCleaningDueDate,
   calculateNextGeneralCleaningPostponeDate,
   createStoredCleaningTaskStateRecord,
+  nextZoneSortOrder,
   normalizeSeasonMonths,
   normalizeTags,
   serializeDate,
@@ -68,6 +70,10 @@ interface CleaningOperationStartRow {
 interface CleaningOperationCommand {
   context: CleaningWriteContext
   operation: CleaningOperationMetadata
+}
+
+function zoneDaysLock(workspaceId: string) {
+  return sql`pg_advisory_xact_lock(hashtextextended(${`cleaning-seed:${workspaceId}`}, 0))`
 }
 
 export class PostgresCleaningRepository implements CleaningRepository {
@@ -116,23 +122,33 @@ export class PostgresCleaningRepository implements CleaningRepository {
   async createZone(
     command: CreateCleaningZoneCommand,
   ): Promise<StoredCleaningZoneRecord> {
-    return this.withOperation(command, (trx) =>
-      this.createZoneWithExecutor(trx, command),
-    )
+    return this.withOperation(command, async (trx) => {
+      const zones = await this.lockZoneDays(trx, command.context.workspaceId)
+      return this.createZoneWithExecutor(trx, command, zones)
+    })
   }
 
   async updateZone(
     command: UpdateCleaningZoneCommand,
   ): Promise<StoredCleaningZoneRecord> {
     return this.withOperation(command, async (trx) => {
+      const day = command.input.dayOfWeek
+      const { workspaceId } = command.context
+      // Take the workspace lock during the existing read. The following UPDATE
+      // sees the committed day assignments even if this read had to wait.
       const previous = await trx
         .selectFrom('app.cleaning_zones')
-        .selectAll()
+        .select(['day_of_week', 'version'])
+        .$if(day !== undefined, (query) =>
+          query.select(zoneDaysLock(workspaceId).as('day_lock')),
+        )
         .where('id', '=', command.zoneId)
         .where('workspace_id', '=', command.context.workspaceId)
         .where('deleted_at', 'is', null)
         .forUpdate()
         .executeTakeFirst()
+      const moving =
+        previous && day !== undefined && day !== previous.day_of_week
       let updateQuery = trx
         .updateTable('app.cleaning_zones')
         .set({
@@ -165,9 +181,28 @@ export class PostgresCleaningRepository implements CleaningRepository {
         )
       }
 
+      if (moving) {
+        updateQuery = updateQuery.where((eb) =>
+          eb.not(
+            eb.exists(
+              eb
+                .selectFrom('app.cleaning_zones as occupied')
+                .select('occupied.id')
+                .where('occupied.workspace_id', '=', workspaceId)
+                .where('occupied.day_of_week', '=', day)
+                .where('occupied.deleted_at', 'is', null),
+            ),
+          ),
+        )
+      }
       const updated = await updateQuery.returningAll().executeTakeFirst()
 
       if (!updated) {
+        assertCleaningDayFree(
+          !!moving &&
+            (command.input.expectedVersion === undefined ||
+              command.input.expectedVersion === previous.version),
+        )
         return this.throwZoneUpdateError(
           trx,
           command.context.workspaceId,
@@ -763,20 +798,18 @@ export class PostgresCleaningRepository implements CleaningRepository {
     })
   }
 
+  private async lockZoneDays(
+    trx: Transaction<DatabaseSchema>,
+    workspaceId: string,
+  ) {
+    // Read after obtaining the lock so concurrent moves, creates and seeds are visible.
+    await sql`select ${zoneDaysLock(workspaceId)}`.execute(trx)
+    return this.loadZoneRows(trx, workspaceId)
+  }
+
   async seed(command: SeedCleaningCommand) {
     return this.withOperation(command, async (trx) => {
-      await sql`
-        select pg_advisory_xact_lock(
-          hashtextextended(${`cleaning-seed:${command.context.workspaceId}`}, 0)
-        )
-      `.execute(trx)
-      const existingZones = await this.loadZoneRows(
-        trx,
-        command.context.workspaceId,
-      )
-      const occupiedDayById = new Map(
-        existingZones.map((zone) => [zone.day_of_week, zone.id]),
-      )
+      const occupied = await this.lockZoneDays(trx, command.context.workspaceId)
 
       for (const entry of command.input.zones) {
         if (!entry.zone.id) {
@@ -787,21 +820,15 @@ export class PostgresCleaningRepository implements CleaningRepository {
           )
         }
 
-        const occupiedZoneId = occupiedDayById.get(entry.zone.dayOfWeek)
-
-        if (occupiedZoneId && occupiedZoneId !== entry.zone.id) {
-          throw new HttpError(
-            409,
-            'cleaning_seed_day_conflict',
-            'A cleaning zone already uses one of the seed weekdays.',
-          )
-        }
-
-        await this.createZoneWithExecutor(trx, {
-          context: command.context,
-          input: entry.zone,
-        })
-        occupiedDayById.set(entry.zone.dayOfWeek, entry.zone.id)
+        await this.createZoneWithExecutor(
+          trx,
+          {
+            context: command.context,
+            input: entry.zone,
+          },
+          occupied,
+          true,
+        )
 
         for (const input of entry.tasks) {
           if (!input.id) {
@@ -848,11 +875,19 @@ export class PostgresCleaningRepository implements CleaningRepository {
   private async createZoneWithExecutor(
     trx: Transaction<DatabaseSchema>,
     command: CreateCleaningZoneCommand,
+    zones: CleaningZoneRow[],
+    seed = false,
   ): Promise<StoredCleaningZoneRecord> {
     const zoneId = command.input.id ?? generateUuidV7()
+    // Let the existing idempotency check handle a replay, including a changed payload.
+    if (!zones.some((z) => z.id === zoneId))
+      assertCleaningDayFree(
+        zones.some((z) => z.day_of_week === command.input.dayOfWeek),
+        seed,
+      )
     const sortOrder =
       command.input.sortOrder ??
-      (await this.loadNextZoneSortOrder(trx, command.context.workspaceId))
+      nextZoneSortOrder(zones.map((z) => z.sort_order))
     const inserted = await trx
       .insertInto('app.cleaning_zones')
       .values({
@@ -881,6 +916,9 @@ export class PostgresCleaningRepository implements CleaningRepository {
 
     if (!inserted) {
       assertZoneCreateMatches(this.mapZoneRecord(zone), command.input)
+    } else {
+      zones.push(inserted)
+      command.onInserted?.(zones.filter((z) => z.is_active).length)
     }
 
     return this.mapZoneRecord(zone)
@@ -980,6 +1018,7 @@ export class PostgresCleaningRepository implements CleaningRepository {
       .onConflict((conflict) => conflict.column('task_id').doNothing())
       .execute()
 
+    if (inserted) command.onInserted?.()
     return this.mapTaskRecord(task)
   }
 
@@ -1297,20 +1336,6 @@ export class PostgresCleaningRepository implements CleaningRepository {
       .where('task_id', '=', taskId)
       .forUpdate()
       .executeTakeFirst()
-  }
-
-  private async loadNextZoneSortOrder(
-    executor: DatabaseExecutor,
-    workspaceId: string,
-  ): Promise<number> {
-    const row = await executor
-      .selectFrom('app.cleaning_zones')
-      .select(sql<number>`coalesce(max(sort_order), -1)`.as('max_sort_order'))
-      .where('workspace_id', '=', workspaceId)
-      .where('deleted_at', 'is', null)
-      .executeTakeFirst()
-
-    return Number(row?.max_sort_order ?? -1) + 1
   }
 
   private async loadNextTaskSortOrder(

@@ -3392,6 +3392,7 @@ function createPlannerApiClientMock(
     updateLifeSphere: vi.fn(),
     updateTask: vi.fn(),
     unloadDailyPlan: vi.fn(),
+    watchWorkspaceChanges: vi.fn(),
     ...overrides,
   }
 }

@@ -1,3 +1,10 @@
+// Retry once per distinct confirmation. Both caches reject reads started
+// in the same millisecond as the write.
+export async function retryAfterConfirmation<T>(read: () => Promise<T>) {
+  await new Promise((resolve) => setTimeout(resolve, 1))
+  return read()
+}
+
 export interface OfflineDrainResultBase {
   failed: number
   processed: number
@@ -15,33 +22,11 @@ export interface OfflineDrainConflictInput extends OfflineConflictDetails {
 
 export type OfflineDrainErrorDecision = 'break' | 'continue'
 
-export interface OfflineQueueAdapter<TMutation> {
-  claimMutation?:
-    ((mutationId: string) => Promise<TMutation | null>) | undefined
+interface OfflineQueueAdapter<TMutation> {
+  claimMutation: (mutationId: string) => Promise<TMutation | null>
   completeMutation: (mutationId: string) => Promise<void>
   getMutationId: (mutation: TMutation) => string
   listRetryableMutations: () => Promise<TMutation[]>
-  markMutationSyncing: (mutationId: string) => Promise<void>
-}
-
-interface DrainOfflineMutationsOptions<
-  TMutation,
-  TResult extends OfflineDrainResultBase,
-> {
-  apply: (mutation: TMutation) => Promise<void>
-  claim?: ((mutationId: string) => Promise<TMutation | null>) | undefined
-  isCurrent?: (() => boolean) | undefined
-  complete: (mutationId: string) => Promise<void>
-  getMutationId: (mutation: TMutation) => string
-  markSyncing: (mutationId: string) => Promise<void>
-  mutations: TMutation[]
-  result: TResult
-  onError: (input: {
-    error: unknown
-    mutation: TMutation
-    mutationId: string
-    result: TResult
-  }) => Promise<OfflineDrainErrorDecision>
 }
 
 interface DrainOfflineQueueOptions<
@@ -100,53 +85,24 @@ export async function drainOfflineQueue<
   TResult extends OfflineDrainResultBase,
 >({
   adapter,
-  isCurrent,
+  isCurrent = () => true,
   apply,
   result,
   onError,
 }: DrainOfflineQueueOptions<TMutation, TResult>): Promise<TResult> {
   const mutations = await adapter.listRetryableMutations()
 
-  return drainOfflineMutations({
-    apply,
-    claim: adapter.claimMutation,
-    isCurrent,
-    complete: adapter.completeMutation,
-    getMutationId: adapter.getMutationId,
-    markSyncing: adapter.markMutationSyncing,
-    mutations,
-    result,
-    onError,
-  })
-}
-
-export async function drainOfflineMutations<
-  TMutation,
-  TResult extends OfflineDrainResultBase,
->({
-  apply,
-  complete,
-  claim,
-  isCurrent = () => true,
-  getMutationId,
-  markSyncing,
-  mutations,
-  result,
-  onError,
-}: DrainOfflineMutationsOptions<TMutation, TResult>): Promise<TResult> {
   for (const snapshot of mutations) {
     if (!isCurrent()) break
-    const mutationId = getMutationId(snapshot)
-    const mutation = claim ? await claim(mutationId) : snapshot
+    const mutationId = adapter.getMutationId(snapshot)
+    const mutation = await adapter.claimMutation(mutationId)
     if (!mutation || !isCurrent()) continue
-    if (!claim) await markSyncing(mutationId)
-    if (!isCurrent()) break
     result.processed += 1
 
     try {
       await apply(mutation)
       if (!isCurrent()) break
-      await complete(mutationId)
+      await adapter.completeMutation(mutationId)
       result.synced += 1
     } catch (error) {
       if (!isCurrent()) break

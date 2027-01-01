@@ -1,3 +1,5 @@
+import type { ChaosInboxDeleteQuery } from '@planner/contracts'
+
 import { HttpError } from '../../bootstrap/http-error.js'
 import { canWriteWorkspaceContent } from '../../shared/workspace-access.js'
 import type {
@@ -71,10 +73,14 @@ export class ChaosInboxService {
     return this.repository.bulkUpdate({ context, input })
   }
 
-  removeItem(context: ChaosInboxWriteContext, id: string) {
+  removeItem(
+    context: ChaosInboxWriteContext,
+    id: string,
+    query: ChaosInboxDeleteQuery = {},
+  ) {
     assertCanWriteChaosInbox(context)
 
-    return this.repository.remove({ context, id })
+    return this.repository.remove({ context, id, ...query })
   }
 
   bulkRemove(

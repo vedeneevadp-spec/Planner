@@ -67,6 +67,7 @@ export interface AppTaskChainsTable {
 
 export interface AppChaosInboxItemsTable {
   activated_at: TimestampColumn | null
+  shopping_revision: string | null
   completed_at: TimestampColumn | null
   converted_note_id: string | null
   converted_task_id: string | null

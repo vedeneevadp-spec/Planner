@@ -2,13 +2,16 @@ import {
   type CleaningListResponse,
   type CleaningTaskActionResponse,
   type CleaningTaskRecord,
+  cleaningTaskRecordSchema,
   type CleaningTodayResponse,
   type CleaningZoneRecord,
   generateUuidV7,
+  type WorkspaceChangesResponse,
 } from '@planner/contracts'
 import Dexie, { type Table } from 'dexie'
 
 import { readWorkspaceWriteEpoch } from '@/shared/lib/api-client'
+import { mergeOfflineEdit } from '@/shared/lib/offline-sync'
 
 import type {
   CleaningOfflineMutationInput,
@@ -18,8 +21,11 @@ import type {
 import {
   applyChangesToCleaningDay,
   applyCleaningServerConfirmation,
+  applyConfirmedCleaningChange,
+  hasCleaningScheduleChanged,
   projectCleaningPlan,
   projectCleaningToday,
+  renameCachedDayTask,
 } from './offline-cleaning-projection'
 
 export type {
@@ -31,6 +37,7 @@ export type {
 export interface CleaningCachedRead<T> {
   data: T
   lastSuccessfulSyncAt: string
+  supersededAt?: number
 }
 
 interface CleaningCachedPlanRow extends CleaningCachedRead<CleaningListResponse> {
@@ -357,10 +364,16 @@ export async function replaceCachedCleaningPlan(
           actorUserId,
         )
 
-        return {
+        const read: CleaningCachedRead<CleaningListResponse> = {
           data: projectCleaningPlan(current.data, mutations),
           lastSuccessfulSyncAt: current.lastSuccessfulSyncAt,
         }
+        if (
+          current.lastConfirmationAt &&
+          current.lastConfirmationAt > requestStartedAt
+        )
+          read.supersededAt = current.lastConfirmationAt
+        return read
       }
 
       await db.cachedPlans.put({
@@ -491,7 +504,13 @@ export async function replaceCachedCleaningToday(
           current?.valueVersion === CLEANING_CACHE_VALUE_VERSION &&
           (current.requestStartedAt ?? 0) > requestStartedAt
         ) {
-          return readCleaningDay(current, plan, mutations)
+          const read = readCleaningDay(current, plan, mutations)
+          if (
+            plan?.lastConfirmationAt &&
+            plan.lastConfirmationAt > requestStartedAt
+          )
+            read.supersededAt = plan.lastConfirmationAt
+          return read
         }
 
         const day = {
@@ -515,7 +534,10 @@ export async function replaceCachedCleaningToday(
         }
         await db.cachedTodayResponses.put(day)
         await pruneCachedTodayResponses(db, workspaceId, actorUserId)
-        return readCleaningDay(day, plan, mutations)
+        const read = readCleaningDay(day, plan, mutations)
+        if (day.requestStartedAt > requestStartedAt)
+          read.supersededAt = day.requestStartedAt
+        return read
       },
     ),
   )
@@ -745,6 +767,149 @@ export async function markCleaningOfflineMutationConflicted(
   )
 }
 
+export async function applyCachedCleaningChange(
+  workspaceId: string,
+  actorUserId: string,
+  event: NonNullable<WorkspaceChangesResponse['cleaningChange']>,
+): Promise<boolean> {
+  const generation = getCleaningOfflineWorkspaceWriteGeneration(workspaceId)
+  const db = await getCleaningOfflineDatabaseForAccess()
+  if (!db) return false
+  const titleOnly = 'scope' in event && event.titleOnly
+  const change = titleOnly ? cleaningTaskRecordSchema.parse(event) : event
+  return db.transaction(
+    'rw',
+    [db.cachedPlans, db.cachedTodayResponses, db.mutationQueue],
+    async () => {
+      const row = await db.cachedPlans.get(
+        createPlanKey(workspaceId, actorUserId),
+      )
+      const pending = await listScopedMutations(db, workspaceId, actorUserId)
+      const creating = !('state' in change) && change.version === 1
+      if (
+        (!('scope' in change) && pending.length) ||
+        !isGenerationCurrent(workspaceId, generation)
+      )
+        return false
+      if (!row) {
+        if (
+          pending.length ||
+          'state' in change ||
+          change.workspaceId !== workspaceId ||
+          change.deletedAt
+        )
+          return false
+        if ('scope' in change ? !titleOnly : !creating) return false
+        const days = await db.cachedTodayResponses
+          .where('[workspaceId+actorUserId]')
+          .equals([workspaceId, actorUserId])
+          .filter((day) => day.valueVersion === CLEANING_CACHE_VALUE_VERSION)
+          .toArray()
+        if (!days.length) return false
+        const updated: CleaningCachedTodayRow[] = []
+        for (const day of days) {
+          const { data } = day
+          if ('scope' in change) {
+            const result = renameCachedDayTask(data, change)
+            if (result === 'gap') return false
+            if (!result) continue
+          } else {
+            const { activeZoneCount, ...zone } = change
+            if (activeZoneCount === undefined) return false
+            data.summary.activeZoneCount = activeZoneCount
+            if (
+              zone.isActive &&
+              zone.dayOfWeek === data.dayOfWeek &&
+              !data.zones.some((z) => z.id === zone.id)
+            )
+              data.zones.push(zone)
+          }
+          day.requestStartedAt = Math.max(
+            day.requestStartedAt ?? 0,
+            Date.now() + 1,
+          )
+          updated.push(day)
+        }
+        if (updated.length) await db.cachedTodayResponses.bulkPut(updated)
+        return true
+      }
+      if (row.valueVersion !== CLEANING_CACHE_VALUE_VERSION) return false
+      // Missing versions and schedule changes need a complete server read.
+      if ('scope' in change) {
+        const current = row.data.tasks.find((task) => task.id === change.id)
+        if (
+          change.workspaceId !== workspaceId ||
+          change.deletedAt ||
+          (current
+            ? current.version + 1 !== change.version ||
+              hasCleaningScheduleChanged(change, current)
+            : !creating) ||
+          (change.scope === 'zone' &&
+            !row.data.zones.some((zone) => zone.id === change.zoneId)) ||
+          pending.some(
+            (m) =>
+              m.entityKeys.includes(`task:${change.id}`) ||
+              (m.type === 'zone.delete' && m.zoneId === change.zoneId),
+          )
+        )
+          return false
+      } else if ('state' in change) {
+        const { state, historyItem } = change
+        const current = row.data.states.find((s) => s.taskId === state.taskId)
+        if (
+          state.workspaceId !== workspaceId ||
+          historyItem.workspaceId !== workspaceId ||
+          historyItem.taskId !== state.taskId ||
+          !current ||
+          current.version + 1 !== state.version
+        )
+          return false
+      } else {
+        const zone = row.data.zones.find((z) => z.id === change.id)
+        if (change.workspaceId !== workspaceId || change.deletedAt) return false
+        if (
+          zone
+            ? zone.version + 1 !== change.version ||
+              zone.dayOfWeek !== change.dayOfWeek ||
+              zone.isActive !== change.isActive
+            : !creating
+        )
+          return false
+      }
+      await saveConfirmedPlan(db, row, (base) =>
+        applyConfirmedCleaningChange(base, change, creating),
+      )
+      return true
+    },
+  )
+}
+
+async function saveConfirmedPlan(
+  db: CleaningOfflineDatabase,
+  planRow: CleaningCachedPlanRow,
+  confirm: (plan: CleaningListResponse) => CleaningListResponse,
+) {
+  const { workspaceId, actorUserId } = planRow
+  const confirmedAt = Math.max(planRow.lastConfirmationAt ?? 0, Date.now() + 1)
+  await db.cachedPlans.put({
+    ...planRow,
+    data: confirm(planRow.data),
+    lastConfirmationAt: confirmedAt,
+  })
+  const todayRows = await db.cachedTodayResponses
+    .where('[workspaceId+actorUserId]')
+    .equals([workspaceId, actorUserId])
+    .toArray()
+
+  await db.cachedTodayResponses.bulkPut(
+    todayRows.map((row) => ({
+      ...row,
+      ...resolveCleaningDay(row, planRow, confirm),
+      requestStartedAt: Math.max(row.requestStartedAt ?? 0, confirmedAt),
+    })),
+  )
+}
+
 export async function completeCleaningOfflineMutation(
   operationId: string,
   confirmation: CleaningServerConfirmation,
@@ -783,31 +948,8 @@ export async function completeCleaningOfflineMutation(
         const planRow = await db.cachedPlans.get(planKey)
 
         if (planRow?.valueVersion === CLEANING_CACHE_VALUE_VERSION) {
-          const confirm = (base: CleaningListResponse) =>
-            applyCleaningServerConfirmation(base, mutation, confirmation)
-          const confirmedAt = Math.max(
-            planRow.lastConfirmationAt ?? 0,
-            Date.now() + 1,
-          )
-          await db.cachedPlans.put({
-            ...planRow,
-            data: confirm(planRow.data),
-            lastConfirmationAt: confirmedAt,
-          })
-          const todayRows = await db.cachedTodayResponses
-            .where('[workspaceId+actorUserId]')
-            .equals([workspaceId, actorUserId])
-            .toArray()
-
-          await db.cachedTodayResponses.bulkPut(
-            todayRows.map((row) => ({
-              ...row,
-              ...resolveCleaningDay(row, planRow, confirm),
-              requestStartedAt: Math.max(
-                row.requestStartedAt ?? 0,
-                confirmedAt,
-              ),
-            })),
+          await saveConfirmedPlan(db, planRow, (base) =>
+            applyCleaningServerConfirmation(base, mutation, confirmation),
           )
         }
 
@@ -1200,48 +1342,55 @@ function rebaseConflictedMutation(
     updatedAt: now,
   }
 
-  if (mutation.type === 'zone.update') {
-    const zone = plan.zones.find((item) => item.id === mutation.zoneId)
-    return zone
-      ? ({
-          ...base,
-          expectedVersion: zone.version,
-        } as CleaningOfflineMutationRecord)
+  if (
+    (base.type === 'zone.create' ||
+      (base.type === 'zone.update' &&
+        base.editedFrom?.dayOfWeek !== undefined)) &&
+    plan.zones.some(
+      (zone) =>
+        zone.id !== base.zoneId && zone.dayOfWeek === base.input.dayOfWeek,
+    )
+  )
+    return null
+
+  if (base.type === 'zone.update' || base.type === 'task.update') {
+    const current =
+      base.type === 'zone.update'
+        ? plan.zones.find((item) => item.id === base.zoneId)
+        : plan.tasks.find((item) => item.id === base.taskId)
+    if (!current) return null
+    const input = mergeOfflineEdit(base.input, current, base.editedFrom)
+    if (!input) return null
+    if (
+      'zoneId' in input &&
+      input.zoneId &&
+      !plan.zones.some((zone) => zone.id === input.zoneId)
+    )
+      return null
+    return { ...base, input, expectedVersion: current.version }
+  }
+
+  if (base.type === 'zone.delete') {
+    const zone = plan.zones.find((item) => item.id === base.zoneId)
+    if (!zone || zone.version !== base.expectedVersion) return null
+
+    // Retrying must never expand the deletion the user confirmed.
+    const versions = new Map(
+      plan.tasks
+        .filter((task) => task.zoneId === zone.id)
+        .map((task) => [task.id, task.version]),
+    )
+    return base.expectedTaskVersions?.length === versions.size &&
+      base.expectedTaskVersions.every(
+        ({ taskId, version }) => versions.get(taskId) === version,
+      )
+      ? base
       : null
   }
 
-  if (mutation.type === 'zone.delete') {
-    const zone = plan.zones.find((item) => item.id === mutation.zoneId)
-
-    return zone
-      ? ({
-          ...base,
-          expectedTaskVersions: plan.tasks
-            .filter((task) => task.zoneId === zone.id)
-            .map((task) => ({ taskId: task.id, version: task.version })),
-          expectedVersion: zone.version,
-        } as CleaningOfflineMutationRecord)
-      : null
-  }
-
-  if (mutation.type === 'task.update') {
-    const task = plan.tasks.find((item) => item.id === mutation.taskId)
-    return task
-      ? ({
-          ...base,
-          expectedVersion: task.version,
-        } as CleaningOfflineMutationRecord)
-      : null
-  }
-
-  if (mutation.type === 'task.delete') {
-    const task = plan.tasks.find((item) => item.id === mutation.taskId)
-    return task
-      ? ({
-          ...base,
-          expectedVersion: task.version,
-        } as CleaningOfflineMutationRecord)
-      : null
+  if (base.type === 'task.delete') {
+    const task = plan.tasks.find((item) => item.id === base.taskId)
+    return task && task.version === base.expectedVersion ? base : null
   }
 
   if (mutation.type === 'task.action') {

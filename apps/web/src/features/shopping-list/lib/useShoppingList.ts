@@ -1,6 +1,8 @@
 import {
+  chaosInboxItemRecordSchema,
   type ChaosInboxItemUpdateInput,
   generateUuidV7,
+  nextShoppingRevision,
   shoppingProductUrlSchema,
 } from '@planner/contracts'
 import {
@@ -19,17 +21,22 @@ import {
 } from '@/shared/lib/offline-sync'
 
 import {
-  countConflictedShoppingListOfflineMutations,
+  acceptShoppingListServerItem,
+  applyShoppingListItemPatch,
   countRetryableShoppingListOfflineMutations,
+  createOptimisticShoppingListItem,
   enqueueShoppingListOfflineMutation,
   isShoppingListOfflineStorageAvailable,
+  listConflictedShoppingListOfflineMutations,
   listRetryableShoppingListOfflineMutations,
   loadCachedShoppingListItems,
   loadCachedShoppingListSnapshot,
   removeCachedShoppingListItem,
   replaceCachedShoppingListItems,
+  saveCachedShoppingListChange,
+  type ShoppingListChange,
   type ShoppingListOfflineMutationInput,
-  upsertCachedShoppingListItem,
+  type ShoppingListOfflineMutationRecord,
 } from './offline-shopping-list-store'
 import {
   drainShoppingListOfflineQueue,
@@ -39,6 +46,7 @@ import {
 import {
   createShoppingListApiClient,
   type ShoppingListApiClient,
+  ShoppingListApiError,
   type ShoppingListItemCreateInput,
 } from './shopping-list-api'
 import {
@@ -58,6 +66,50 @@ function shoppingListQueryKey(workspaceId: string) {
   return ['shopping-list', workspaceId] as const
 }
 
+export async function applyShoppingChange(
+  client: QueryClient,
+  workspaceId: string,
+  event: ShoppingListChange,
+) {
+  const restored = 'restored' in event && event.restored
+  const item = restored ? chaosInboxItemRecordSchema.parse(event) : event
+  const key = shoppingListQueryKey(workspaceId)
+  const state = client.getQueryState<ShoppingListItem[]>(key)
+  if (
+    item.workspaceId !== workspaceId ||
+    ('kind' in item && (item.kind !== 'shopping' || item.deletedAt)) ||
+    state?.fetchStatus !== 'idle' ||
+    state.isInvalidated ||
+    !state.data ||
+    client.getQueryData([...key, 'read-error']) !== null
+  )
+    return false
+
+  const removed = 'deletedId' in item
+  const id = removed ? item.deletedId : item.id
+  const previous = state.data.find((entry) => entry.id === id)
+  if (
+    !removed &&
+    (restored
+      ? previous || item.status !== 'new'
+      : (previous?.version ?? 0) + 1 !== item.version)
+  )
+    return false
+  const saved = await saveCachedShoppingListChange(
+    workspaceId,
+    item,
+    previous ?? null,
+  )
+  if (!saved || client.getQueryState(key) !== state) return false
+  client.setQueryData(
+    key,
+    removed
+      ? removeShoppingListItemRecord(state.data, id)
+      : replaceShoppingListItemRecord(state.data, item),
+  )
+  return true
+}
+
 function shoppingListOfflineStatusQueryKey(
   workspaceId: string,
   actorUserId?: string,
@@ -74,6 +126,7 @@ export interface ShoppingListItemDraft extends ShoppingListItemCreateInput {
 }
 export interface ShoppingListOfflineStatus {
   conflictedMutationCount: number
+  review: ShoppingListOfflineMutationRecord | undefined
   hasNetworkError: boolean
   hasSyncError: boolean
   queuedMutationCount: number
@@ -250,11 +303,13 @@ export function useShoppingListItems(options: { enabled?: boolean } = {}) {
         const syncedAt = new Date().toISOString()
         queryClient.setQueryData(readErrorQueryKey, null)
 
+        let visible
         try {
-          await replaceCachedShoppingListItems(
+          visible = await replaceCachedShoppingListItems(
             session.workspaceId,
             items,
             syncedAt,
+            session.actorUserId,
           )
         } catch (error) {
           console.warn('Failed to cache shopping list items.', error)
@@ -264,7 +319,7 @@ export function useShoppingListItems(options: { enabled?: boolean } = {}) {
           lastSuccessfulSyncAt: syncedAt,
         })
 
-        return items
+        return visible ?? items
       } catch (error) {
         // Cancelled reads must not publish an error to other query observers.
         signal.throwIfAborted()
@@ -333,6 +388,18 @@ export function useShoppingListSyncStatus(options: { enabled?: boolean } = {}) {
     refetchInterval: 10_000,
     staleTime: 5_000,
   })
+  const acceptServer = useMutation({
+    networkMode: 'always',
+    mutationFn: async (id: string) => {
+      if (!session) return
+      await acceptShoppingListServerItem(workspaceId, session.actorUserId, id)
+      await refreshShoppingListOfflineStatus(
+        queryClient,
+        workspaceId,
+        session.actorUserId,
+      )
+    },
+  })
   const retryMutation = useMutation({
     networkMode: 'always',
     mutationFn: async () => {
@@ -361,11 +428,13 @@ export function useShoppingListSyncStatus(options: { enabled?: boolean } = {}) {
 
   return {
     conflictedMutationCount: statusQuery.data?.conflictedMutationCount ?? 0,
-    error: statusQuery.error ?? retryMutation.error,
+    review: statusQuery.data?.review,
+    acceptServerItem: acceptServer.mutate,
+    error: statusQuery.error ?? retryMutation.error ?? acceptServer.error,
     hasNetworkError: statusQuery.data?.hasNetworkError ?? false,
     hasSyncError: statusQuery.data?.hasSyncError ?? false,
     isPending: statusQuery.isPending,
-    isSyncing: retryMutation.isPending,
+    isSyncing: retryMutation.isPending || acceptServer.isPending,
     queuedMutationCount: statusQuery.data?.queuedMutationCount ?? 0,
     retry,
   }
@@ -427,7 +496,7 @@ export function useCreateShoppingListItem() {
             : findShoppingListItemByText(previousItems, itemInput.text)
 
           if (existingItem) {
-            const patch: ChaosInboxItemUpdateInput = {}
+            let patch: ChaosInboxItemUpdateInput = {}
             const restored = !isActiveShoppingListTextItem(existingItem)
             if (restored) patch.status = 'new'
             if (itemInput.productUrl && !existingItem.productUrl)
@@ -439,6 +508,7 @@ export function useCreateShoppingListItem() {
               : ('updated' as const)
             if (itemInput.shoppingCategory != null)
               patch.shoppingCategory = itemInput.shoppingCategory
+            patch = shoppingPatch(existingItem, patch)
             const optimisticItem = applyShoppingListItemPatch(
               existingItem,
               patch,
@@ -449,6 +519,7 @@ export function useCreateShoppingListItem() {
               mutation: {
                 actorUserId: session.actorUserId,
                 itemId: existingItem.id,
+                baseRevision: existingItem.shoppingRevision,
                 patch,
                 type: 'shopping.update',
                 workspaceId,
@@ -468,7 +539,7 @@ export function useCreateShoppingListItem() {
               (current = previousItems) =>
                 replaceShoppingListItemRecord(current, optimisticItem),
             )
-            await upsertCachedShoppingListItem(workspaceId, optimisticItem)
+            await saveCachedShoppingListChange(workspaceId, optimisticItem)
 
             try {
               const updatedItem = await requireShoppingListApi(api).updateItem(
@@ -481,11 +552,12 @@ export function useCreateShoppingListItem() {
                 (current = []) =>
                   replaceShoppingListItemRecord(current, updatedItem),
               )
-              await upsertCachedShoppingListItem(workspaceId, updatedItem)
+              await saveCachedShoppingListChange(workspaceId, updatedItem)
 
               return { ...updatedItem, creationOutcome }
             } catch (error) {
               await restoreShoppingListItem({
+                error,
                 index: previousItems.findIndex(
                   (item) => item.id === existingItem.id,
                 ),
@@ -542,7 +614,7 @@ export function useCreateShoppingListItem() {
               optimisticItem,
             ),
           )
-          await upsertCachedShoppingListItem(workspaceId, optimisticItem)
+          await saveCachedShoppingListChange(workspaceId, optimisticItem)
 
           try {
             const createdItem = await requireShoppingListApi(api).createItem({
@@ -555,7 +627,7 @@ export function useCreateShoppingListItem() {
               (current = []) =>
                 replaceShoppingListItemRecord(current, createdItem),
             )
-            await upsertCachedShoppingListItem(workspaceId, createdItem)
+            await saveCachedShoppingListChange(workspaceId, createdItem)
 
             return { ...createdItem, creationOutcome: 'created' as const }
           } catch (error) {
@@ -610,17 +682,16 @@ export function useUpdateShoppingListItem() {
             )
           }
 
-          const optimisticItem = applyShoppingListItemPatch(
-            currentItem,
-            input.patch,
-          )
+          const patch = shoppingPatch(currentItem, input.patch)
+          const optimisticItem = applyShoppingListItemPatch(currentItem, patch)
           const queued = await persistQueuedShoppingListMutation({
             api,
             baseItems: previousItems,
             mutation: {
               actorUserId: session.actorUserId,
               itemId: input.itemId,
-              patch: input.patch,
+              baseRevision: currentItem.shoppingRevision,
+              patch,
               type: 'shopping.update',
               workspaceId: session.workspaceId,
             },
@@ -639,7 +710,7 @@ export function useUpdateShoppingListItem() {
             (current = previousItems) =>
               replaceShoppingListItemRecord(current, optimisticItem),
           )
-          await upsertCachedShoppingListItem(
+          await saveCachedShoppingListChange(
             session.workspaceId,
             optimisticItem,
           )
@@ -647,7 +718,7 @@ export function useUpdateShoppingListItem() {
           try {
             const updatedItem = await requireShoppingListApi(api).updateItem(
               input.itemId,
-              input.patch,
+              patch,
             )
 
             queryClient.setQueryData<ShoppingListItem[]>(
@@ -655,11 +726,12 @@ export function useUpdateShoppingListItem() {
               (current = []) =>
                 replaceShoppingListItemRecord(current, updatedItem),
             )
-            await upsertCachedShoppingListItem(session.workspaceId, updatedItem)
+            await saveCachedShoppingListChange(session.workspaceId, updatedItem)
 
             return updatedItem
           } catch (error) {
             await restoreShoppingListItem({
+              error,
               index: previousItems.findIndex(
                 (item) => item.id === currentItem.id,
               ),
@@ -718,6 +790,8 @@ export function useRemoveShoppingListItem() {
             mutation: {
               actorUserId: session.actorUserId,
               itemId,
+              expectedVersion: previousItem.version,
+              expectedShoppingRevision: previousItem.shoppingRevision,
               type: 'shopping.delete',
               workspaceId: session.workspaceId,
             },
@@ -737,8 +811,18 @@ export function useRemoveShoppingListItem() {
           await removeCachedShoppingListItem(session.workspaceId, itemId)
 
           try {
-            await requireShoppingListApi(api).removeItem(itemId)
+            await requireShoppingListApi(api).removeItem(itemId, {
+              expectedVersion: previousItem.version,
+              expectedShoppingRevision: previousItem.shoppingRevision,
+            })
           } catch (error) {
+            if (
+              error instanceof ShoppingListApiError &&
+              error.code === 'chaos_inbox_version_conflict'
+            ) {
+              await queryClient.invalidateQueries({ queryKey })
+              return
+            }
             await restoreShoppingListItem({
               index: previousItemIndex,
               item: previousItem,
@@ -812,62 +896,6 @@ function normalizeShoppingListItemDraft(
   }
 }
 
-function createOptimisticShoppingListItem(
-  input: ShoppingListItemCreateInput & { id: string },
-  options: {
-    actorUserId: string
-    workspaceId: string
-  },
-): ShoppingListItem {
-  const now = new Date().toISOString()
-
-  return {
-    activatedAt: now,
-    completedAt: null,
-    convertedNoteId: null,
-    convertedTaskId: null,
-    createdAt: now,
-    deletedAt: null,
-    dueDate: null,
-    id: input.id,
-    isFavorite: input.isFavorite ?? false,
-    kind: 'shopping',
-    linkedTaskDeleted: false,
-    priority: input.priority ?? null,
-    productUrl: input.productUrl ?? null,
-    shoppingCategory: input.shoppingCategory ?? null,
-    source: 'manual',
-    sphereId: null,
-    status: 'new',
-    text: input.text.trim(),
-    updatedAt: now,
-    userId: options.actorUserId,
-    version: 1,
-    workspaceId: options.workspaceId,
-  }
-}
-
-function applyShoppingListItemPatch(
-  item: ShoppingListItem,
-  patch: ChaosInboxItemUpdateInput,
-): ShoppingListItem {
-  return {
-    ...item,
-    ...(patch.dueDate !== undefined ? { dueDate: patch.dueDate } : {}),
-    ...(patch.isFavorite !== undefined ? { isFavorite: patch.isFavorite } : {}),
-    ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
-    ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
-    ...(patch.productUrl !== undefined ? { productUrl: patch.productUrl } : {}),
-    ...(patch.shoppingCategory !== undefined
-      ? { shoppingCategory: patch.shoppingCategory }
-      : {}),
-    ...(patch.sphereId !== undefined ? { sphereId: patch.sphereId } : {}),
-    ...(patch.status !== undefined ? { status: patch.status } : {}),
-    updatedAt: new Date().toISOString(),
-    version: item.version + 1,
-  }
-}
-
 function replaceShoppingListItemRecord(
   items: ShoppingListItem[],
   nextItem: ShoppingListItem,
@@ -904,18 +932,26 @@ export function restoreShoppingListItemRecordAtIndex(
 }
 
 async function restoreShoppingListItem(input: {
+  error?: unknown
   index: number
   item: ShoppingListItem
   queryClient: QueryClient
   queryKey: ReturnType<typeof shoppingListQueryKey>
   workspaceId: string
 }): Promise<void> {
+  if (
+    input.error instanceof ShoppingListApiError &&
+    input.error.code === 'chaos_inbox_version_conflict'
+  ) {
+    await input.queryClient.invalidateQueries({ queryKey: input.queryKey })
+    return
+  }
   input.queryClient.setQueryData<ShoppingListItem[]>(
     input.queryKey,
     (current = []) =>
       restoreShoppingListItemRecordAtIndex(current, input.item, input.index),
   )
-  await upsertCachedShoppingListItem(input.workspaceId, input.item)
+  await saveCachedShoppingListChange(input.workspaceId, input.item)
 }
 
 async function removeOptimisticShoppingListItem(input: {
@@ -1121,6 +1157,27 @@ function getShoppingListMutationScopeKey(
   return `${actorUserId}:${workspaceId}`
 }
 
+function shoppingPatch(
+  item: ShoppingListItem,
+  patch: ChaosInboxItemUpdateInput,
+): ChaosInboxItemUpdateInput {
+  const shoppingRevision = nextShoppingRevision(patch)
+  if (!shoppingRevision && patch.priority === undefined) return patch
+  return {
+    ...patch,
+    shoppingRevision,
+    expectedShoppingRevision: item.shoppingRevision,
+    ...(patch.status === 'archived' || patch.status === 'new'
+      ? {
+          expectedVersion: item.version,
+          expectedFavorite: item.isFavorite,
+        }
+      : item.shoppingRevision
+        ? {}
+        : { expectedVersion: item.version }),
+  }
+}
+
 async function drainQueuedShoppingListMutations(input: {
   actorUserId: string
   api: ShoppingListApiClient
@@ -1135,16 +1192,40 @@ async function drainQueuedShoppingListMutations(input: {
   return shoppingListDrainCoordinator.drain(scopeKey, async () => {
     const drainRevision = shoppingListQueueRevisions.get(scopeKey) ?? 0
     const queryKey = shoppingListQueryKey(input.workspaceId)
+    let confirmedItems = 0
     const result = await drainShoppingListOfflineQueue({
       actorUserId: input.actorUserId,
       api: input.api,
-      onItemDeleted: (itemId) => {
+      onItemDeleted: (itemId, mutation) => {
+        if (mutation.attemptCount === 1) confirmedItems++
         input.queryClient.setQueryData<ShoppingListItem[]>(
           queryKey,
           (current = []) => removeShoppingListItemRecord(current, itemId),
         )
       },
-      onItemSynced: (item) => {
+      onItemSynced: (item, mutation) => {
+        const updateConfirmed =
+          mutation.type === 'shopping.update' &&
+          ((mutation.patch.expectedVersion !== undefined &&
+            (item.status === 'new' ||
+              (mutation.patch.shoppingRevision !== undefined &&
+                item.shoppingRevision === mutation.patch.shoppingRevision) ||
+              (mutation.patch.expectedFavorite !== undefined &&
+                item.isFavorite !== mutation.patch.expectedFavorite &&
+                item.version === mutation.patch.expectedVersion + 2))) ||
+            input.queryClient
+              .getQueryData<ShoppingListItem[]>(queryKey)
+              ?.some(
+                (entry) =>
+                  entry.id === item.id && entry.version === item.version,
+              ))
+        if (
+          mutation.attemptCount === 1 &&
+          ((mutation.type === 'shopping.create' && item.version === 1) ||
+            mutation.type === 'shopping.delete' ||
+            updateConfirmed)
+        )
+          confirmedItems++
         input.queryClient.setQueryData<ShoppingListItem[]>(
           queryKey,
           (current = []) => replaceShoppingListItemRecord(current, item),
@@ -1153,7 +1234,14 @@ async function drainQueuedShoppingListMutations(input: {
       workspaceId: input.workspaceId,
     })
 
-    if (result.synced > 0 || result.conflicted > 0) {
+    // The write response already updated both caches. Keep reconciliation
+    // for concurrent or failed reads, retries and later versions.
+    const confirmed =
+      result.synced === confirmedItems &&
+      result.failed === 0 &&
+      input.queryClient.getQueryData([...queryKey, 'read-error']) === null &&
+      !input.queryClient.isFetching({ queryKey, exact: true })
+    if ((result.synced > 0 && !confirmed) || result.conflicted > 0) {
       void input.queryClient.invalidateQueries({ queryKey }).catch((error) => {
         console.warn('Failed to refresh the synced shopping list.', error)
       })
@@ -1196,11 +1284,14 @@ async function loadShoppingListOfflineStatus(
     actorUserId,
   )
 
+  const conflicts = await listConflictedShoppingListOfflineMutations(
+    workspaceId,
+    actorUserId,
+  )
+
   return {
-    conflictedMutationCount: await countConflictedShoppingListOfflineMutations(
-      workspaceId,
-      actorUserId,
-    ),
+    conflictedMutationCount: conflicts.length,
+    review: conflicts.find((row) => row.reviewTitle !== undefined),
     hasNetworkError: mutations.some(
       (mutation) => mutation.lastFailureWasNetworkError === true,
     ),

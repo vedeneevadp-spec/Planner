@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright'
 import { getCurrentInstantMs, selfCareItemSchema } from '@planner/contracts'
-import { expect, type Page, test } from '@playwright/test'
+import { expect, type Page, type Request, test } from '@playwright/test'
 
 test.use({ extraHTTPHeaders: { 'x-forwarded-for': '192.0.2.14' } })
 
@@ -57,6 +57,75 @@ async function createDailyCare(page: Page) {
     item: selfCareItemSchema.parse(await created.json()),
   }
 }
+
+test('название, описание, пауза и выполнение привычки обновляются на втором устройстве без повторного чтения', async ({
+  page,
+  browser,
+}) => {
+  const { apiUrl } = await createDailyCare(page)
+  const other = await browser.newPage({
+    storageState: await page.context().storageState(),
+  })
+  try {
+    await other.goto(page.url())
+    await expect(other.getByRole('heading', { name: 'Йога' })).toBeVisible()
+    await page
+      .getByRole('button', { name: 'Настроить заботу «Йога»' })
+      .first()
+      .click()
+    const form = page.getByRole('dialog')
+    await form.getByLabel('Название', { exact: true }).fill('Растяжка')
+    await form.getByPlaceholder('Можно оставить пустым').fill('После сна')
+    const reads: string[] = []
+    const trackRead = (request: Request) => {
+      if (request.method() === 'GET' && request.url().startsWith(apiUrl))
+        reads.push(request.url())
+    }
+    other.on('request', trackRead)
+    await form.getByRole('button', { name: 'Сохранить' }).click()
+    await other
+      .getByRole('button', { name: 'Настроить заботу «Растяжка»' })
+      .first()
+      .click()
+    await expect(other.getByPlaceholder('Можно оставить пустым')).toHaveValue(
+      'После сна',
+    )
+    expect(reads).toEqual([])
+    await other.keyboard.press('Escape')
+    const done = { name: 'Выполнить: «Растяжка»' }
+    await expect(other.getByRole('button', done).first()).toBeVisible()
+    await page.getByRole('button', done).first().click()
+    await expect(other.getByRole('button', done)).toHaveCount(0)
+    expect(reads).toEqual([])
+    const all = { name: 'Все заботы', exact: true }
+    await page.getByRole('button', all).click()
+    await other.getByRole('button', all).click()
+    page.on('request', trackRead)
+    await page
+      .getByRole('button', { name: 'Поставить на паузу: «Растяжка»' })
+      .click()
+    const resume = { name: 'Возобновить: «Растяжка»' }
+    await expect(other.getByRole('button', resume)).toBeVisible()
+    await expect(page.getByRole('button', resume)).toBeVisible()
+    expect(reads).toEqual([])
+    const refreshed = [page, other].map((client) =>
+      client.waitForResponse(
+        (response) =>
+          response.url().startsWith(apiUrl + '/plan?') && response.ok(),
+      ),
+    )
+    await page.getByRole('button', resume).click()
+    await Promise.all(refreshed)
+    await expect(
+      other.getByRole('button', { name: 'Поставить на паузу: «Растяжка»' }),
+    ).toBeVisible()
+    expect(
+      reads.map((url) => new URL(url).pathname.split('/').pop()).sort(),
+    ).toEqual(['dashboard', 'dashboard', 'plan', 'plan'])
+  } finally {
+    await other.close()
+  }
+})
 
 test('сверка офлайн-паузы помещается на телефоне и сохраняет новое название', async ({
   page,

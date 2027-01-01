@@ -77,6 +77,7 @@ import {
   assertSelfCareVersion,
 } from './self-care.repository.postgres.validation.js'
 import {
+  addDays,
   buildAnalyticsResponse,
   buildDashboardResponse,
   buildHistoryResponse,
@@ -89,6 +90,8 @@ import {
   createCompletionRecord,
   createCourseDetailsRecord,
   createDailyStateRecord,
+  createDefaultMinimumItems,
+  createDefaultSelfCareSettings,
   createExerciseDetailsRecord,
   createMeasurementDetailsRecord,
   createMedicalDetailsRecord,
@@ -105,15 +108,21 @@ import {
   updateOccurrenceStatus,
 } from './self-care.shared.js'
 import {
+  collectRead,
   createSelfCareReadGenerationKey,
+  type SelfCareReadBatch,
   SelfCareReadGenerationCoordinator,
+  type SelfCareReadRequest,
 } from './self-care-read-generation-coordinator.js'
 
 export class PostgresSelfCareRepository implements SelfCareRepository {
   private readonly persistence: PostgresSelfCarePersistence
   private readonly readModels: PostgresSelfCareReadModelLoader
   private readonly readGenerationCoordinator =
-    new SelfCareReadGenerationCoordinator<SelfCareWriteContext>()
+    new SelfCareReadGenerationCoordinator<
+      SelfCareWriteContext,
+      Awaited<ReturnType<PostgresSelfCareReadModelLoader['loadPageReadModel']>>
+    >()
 
   constructor(private readonly db: Kysely<DatabaseSchema>) {
     this.persistence = new PostgresSelfCarePersistence(db)
@@ -200,7 +209,7 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
     filters: SelfCareListFilters = {},
   ) {
     return buildSelfCareListResponse(
-      await this.readModels.loadListItemsReadModel(context),
+      await this.readPage(context, { view: 'items' }),
       filters,
     )
   }
@@ -674,27 +683,39 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
   }
 
   async generateOccurrences(command: GenerateSelfCareOccurrencesCommand) {
+    const { inserted } = await this.generateBatch(command.context, {
+      range: { from: command.from, to: command.to },
+    })
+    return inserted
+  }
+
+  private async generateBatch(
+    context: SelfCareWriteContext,
+    batch: SelfCareReadBatch,
+  ) {
+    const range = batch.range
+    if (!range)
+      return {
+        state: await this.readModels.loadPageReadModel(context, batch),
+        inserted: [],
+      }
     return withWriteTransaction(
       this.db,
-      command.context.auth,
+      context.auth,
       async (trx) => {
         // Rule edits take the same item locks: a read must not insert a stale rule
         // snapshot after the future schedule has already been reconciled.
         await trx
           .selectFrom('app.self_care_items')
           .select('id')
-          .where('workspace_id', '=', command.context.workspaceId)
-          .where('user_id', '=', command.context.actorUserId)
+          .where('workspace_id', '=', context.workspaceId)
+          .where('user_id', '=', context.actorUserId)
           .where('deleted_at', 'is', null)
           .orderBy('id')
           .forUpdate()
           .execute()
-        const state = await new PostgresSelfCareReadModelLoader(
-          trx,
-        ).loadOccurrenceGenerationReadModel(command.context, {
-          from: command.from,
-          to: command.to,
-        })
+        const loader = new PostgresSelfCareReadModelLoader(trx)
+        const state = await loader.loadPageReadModel(context, batch)
         const generated: StoredSelfCareOccurrenceRecord[] = []
 
         for (const item of state.items) {
@@ -708,80 +729,93 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
             ) ?? null
           generated.push(
             ...generateSelfCareOccurrencesForRange({
-              plannerTimeZone: command.context.clientTimeZone,
+              plannerTimeZone: context.clientTimeZone,
               completions: state.completions,
               courseDetails: course,
               existingOccurrences: state.occurrences,
-              from: command.from,
+              from: range.from,
               item,
               scheduleRule: rule
                 ? {
                     ...rule,
                     timezone: resolveSelfCareReminderTimeZone(
                       rule.timezone,
-                      command.context.clientTimeZone,
+                      context.clientTimeZone,
                     ),
                   }
                 : null,
-              to: command.to,
+              to: range.to,
             }),
           )
         }
 
-        if (generated.length === 0) {
-          return []
-        }
-
-        return this.persistence.insertOccurrences(
+        const inserted = await this.persistence.insertOccurrences(
           trx,
           generated,
-          command.context.actorUserId,
+          context.actorUserId,
         )
+        // ON CONFLICT can leave a concurrent writer's row out of RETURNING.
+        if (
+          inserted.length !== generated.length &&
+          (batch.plan || batch.dashboard)
+        ) {
+          return {
+            state: await loader.loadPageReadModel(context, batch),
+            inserted,
+          }
+        }
+        if (inserted.length)
+          state.occurrences = state.occurrences.concat(inserted)
+        return { state, inserted }
       },
-      command.context.actorUserId,
+      context.actorUserId,
     )
   }
 
-  async getDashboard(command: GetSelfCareDashboardCommand) {
-    await this.generateReadOccurrences(
-      command.context,
-      command.date,
-      command.date,
-    )
+  async getDashboard({ context, date }: GetSelfCareDashboardCommand) {
+    const state = await this.readPage(context, {
+      view: 'dashboard',
+      from: date,
+      to: date,
+    })
+    const horizon = addDays(date, 45)
     return buildDashboardResponse({
-      date: command.date,
-      plannerTimeZone: command.context.clientTimeZone,
-      state: await this.readModels.loadDashboardReadModel(
-        command.context,
-        command.date,
-      ),
+      date,
+      plannerTimeZone: context.clientTimeZone,
+      state: {
+        ...state,
+        settings:
+          state.settings ??
+          createDefaultSelfCareSettings({ userId: state.userId }),
+        minimumItems: state.minimumItems.length
+          ? state.minimumItems
+          : createDefaultMinimumItems(state.userId),
+        occurrences: state.occurrences.filter(
+          ({ scheduledFor, status }) =>
+            scheduledFor <= horizon &&
+            (scheduledFor >= date || status === 'scheduled'),
+        ),
+      },
     })
   }
 
-  async getPlan(command: GetSelfCarePlanCommand) {
-    await this.generateReadOccurrences(
-      command.context,
-      command.from,
-      command.to,
-    )
+  async getPlan({ context, from, to }: GetSelfCarePlanCommand) {
+    const state = await this.readPage(context, { view: 'plan', from, to })
     return buildPlanResponse({
-      from: command.from,
-      plannerTimeZone: command.context.clientTimeZone,
-      state: await this.readModels.loadPlanReadModel(
-        command.context,
-        command.from,
-        command.to,
-      ),
-      to: command.to,
+      from,
+      to,
+      plannerTimeZone: context.clientTimeZone,
+      state: {
+        ...state,
+        occurrences: state.occurrences.filter(
+          ({ scheduledFor }) => scheduledFor >= from && scheduledFor <= to,
+        ),
+      },
     })
   }
 
   async getOccurrences(command: GetSelfCareOccurrencesCommand) {
-    await this.generateReadOccurrences(
-      command.context,
-      command.from,
-      command.to,
-    )
+    await this.readPage(command.context, { from: command.from, to: command.to })
     const state = await this.readModels.loadOccurrencesReadModel(
       command.context,
       command.from,
@@ -825,10 +859,25 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
           .execute()
         const steps = stepRows.map((row) => mapStepRow(row))
         assertRitualCompletionSteps(item.id, steps, command.input.steps)
+        const completionDate = getSelfCareCompletionDateKey(
+          command.input,
+          command.context.clientTimeZone,
+        )
+        const draftStepIds = await this.persistence.deleteRitualStepDraftRow(
+          trx,
+          {
+            date: completionDate,
+            itemId: item.id,
+            occurrenceId: occurrence.id,
+            userId: command.context.actorUserId,
+            workspaceId: command.context.workspaceId,
+          },
+        )
         const pendingStepCompletions = createRitualStepCompletions(
           'pending',
           command.input,
           steps,
+          command.useRitualDraft ? draftStepIds : undefined,
         )
         const status = inferRitualCompletionStatus({
           requestedStatus: command.input.status,
@@ -843,10 +892,6 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
             occurrence,
             userId: command.context.actorUserId,
           },
-        )
-        const completionDate = getSelfCareCompletionDateKey(
-          command.input,
-          command.context.clientTimeZone,
         )
         const exerciseProgressCompletion =
           item.type === 'exercise'
@@ -890,13 +935,6 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
           ),
           command.context.actorUserId,
         )
-        await this.persistence.deleteRitualStepDraftRow(trx, {
-          date: completionDate,
-          itemId: item.id,
-          occurrenceId: occurrence.id,
-          userId: command.context.actorUserId,
-          workspaceId: command.context.workspaceId,
-        })
         if (occurrence.scheduledFor !== completionDate) {
           await this.persistence.deleteRitualStepDraftRow(trx, {
             date: occurrence.scheduledFor,
@@ -989,10 +1027,21 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
           return existingCompletion
         }
 
+        const draftStepIds = await this.persistence.deleteRitualStepDraftRow(
+          trx,
+          {
+            date: completionDate,
+            itemId: item.id,
+            occurrenceId: null,
+            userId: command.context.actorUserId,
+            workspaceId: command.context.workspaceId,
+          },
+        )
         const pendingStepCompletions = createRitualStepCompletions(
           'pending',
           command.input,
           steps,
+          command.useRitualDraft ? draftStepIds : undefined,
         )
         const status = inferRitualCompletionStatus({
           requestedStatus: command.input.status,
@@ -1041,13 +1090,6 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
               .execute()
           }
         }
-        await this.persistence.deleteRitualStepDraftRow(trx, {
-          date: completionDate,
-          itemId: item.id,
-          occurrenceId: null,
-          userId: command.context.actorUserId,
-          workspaceId: command.context.workspaceId,
-        })
         const deactivated =
           await this.persistence.deactivateFlexibleGoalIfCompleted(trx, {
             actorUserId: command.context.actorUserId,
@@ -2011,7 +2053,7 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
   }
 
   async getHistory(context: SelfCareReadContext, from: string, to: string) {
-    await this.generateReadOccurrences(context, from, to)
+    await this.readPage(context, { from, to })
     return buildHistoryResponse({
       from,
       plannerTimeZone: context.clientTimeZone,
@@ -2021,7 +2063,7 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
   }
 
   async getAnalytics(context: SelfCareReadContext, from: string, to: string) {
-    await this.generateReadOccurrences(context, from, to)
+    await this.readPage(context, { from, to })
     return buildAnalyticsResponse({
       from,
       plannerTimeZone: context.clientTimeZone,
@@ -2262,40 +2304,33 @@ export class PostgresSelfCareRepository implements SelfCareRepository {
     )
   }
 
-  private async generateReadOccurrences(
+  private async readPage(
     context: SelfCareReadContext,
-    from: string,
-    to: string,
+    request: SelfCareReadRequest,
   ) {
-    const actorUserId =
-      context.actorUserId ??
-      (await this.readModels.findUserIdForWorkspace(
-        context.workspaceId,
-        context.auth,
-      ))
-
-    if (!actorUserId) {
-      return
+    if (!context.actorUserId) {
+      // Unscoped reads generate for the workspace owner, but still read
+      // with their original context. Never share them with an actor.
+      if (request.view !== 'items') {
+        const actorUserId = await this.readModels.findUserIdForWorkspace(
+          context.workspaceId,
+          context.auth,
+        )
+        if (actorUserId)
+          await this.generateOccurrences({
+            context: { ...context, actorUserId },
+            from: request.from,
+            to: request.to,
+          })
+      }
+      return this.readModels.loadPageReadModel(context, collectRead(request))
     }
-
-    const resolvedContext: SelfCareWriteContext = { ...context, actorUserId }
-
-    await this.readGenerationCoordinator.schedule(
-      createSelfCareReadGenerationKey({
-        actorUserId,
-        clientTimeZone: context.clientTimeZone,
-        workspaceId: context.workspaceId,
-      }),
-      resolvedContext,
-      from,
-      to,
-      async (generationContext, generationFrom, generationTo) => {
-        await this.generateOccurrences({
-          context: generationContext,
-          from: generationFrom,
-          to: generationTo,
-        })
-      },
+    const resolved = { ...context, actorUserId: context.actorUserId }
+    return this.readGenerationCoordinator.schedule(
+      createSelfCareReadGenerationKey(resolved),
+      resolved,
+      request,
+      async (owner, batch) => (await this.generateBatch(owner, batch)).state,
     )
   }
 }

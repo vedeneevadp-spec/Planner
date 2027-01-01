@@ -61,6 +61,9 @@ import {
   type SelfCareTimeOfDay,
   type SelfCareTodayItem,
   serializeDateOnly,
+  sortSelfCareItems,
+  sortSelfCarePlanEntries,
+  sortSelfCareTodayEntries,
 } from '@planner/contracts'
 
 import {
@@ -293,7 +296,7 @@ export function buildDashboardResponse(input: {
         : []
     })
     .filter((entry) => shouldShowInDashboard(entry, state.settings, date))
-    .sort(sortTodayItems)
+    .sort(sortSelfCareTodayEntries)
   const flexibleGoals = state.scheduleRules
     .filter(
       (rule) =>
@@ -382,7 +385,7 @@ export function buildPlanResponse(input: {
           ]
         : []
     })
-    .sort(sortPlanItems)
+    .sort(sortSelfCarePlanEntries)
   const courses = state.courseDetails.flatMap((course) => {
     const item = itemById.get(course.itemId)
     return item && isVisibleSelfCareItem(item) && !course.isCompleted
@@ -1246,7 +1249,7 @@ function buildOverdueItems(
         }),
       ]
     })
-    .sort(sortTodayItems)
+    .sort(sortSelfCareTodayEntries)
 }
 
 function buildUpcomingImportant(
@@ -1279,7 +1282,7 @@ function buildUpcomingImportant(
           ]
         : []
     })
-    .sort(sortTodayItems)
+    .sort(sortSelfCareTodayEntries)
     .slice(0, 6)
 }
 
@@ -1487,45 +1490,6 @@ function resolveTimeGroup(
   }
 
   return item.preferredTimeOfDay ?? 'anytime'
-}
-
-export function sortTodayItems(
-  left: SelfCareTodayItem,
-  right: SelfCareTodayItem,
-): number {
-  const leftTime = left.occurrence?.dueAt ?? left.appointment?.startsAt ?? ''
-  const rightTime = right.occurrence?.dueAt ?? right.appointment?.startsAt ?? ''
-
-  if (leftTime && rightTime && leftTime !== rightTime) {
-    return leftTime.localeCompare(rightTime)
-  }
-
-  return left.item.title.localeCompare(right.item.title, 'ru')
-}
-
-function sortPlanItems(
-  left: SelfCareTodayItem,
-  right: SelfCareTodayItem,
-): number {
-  const dateDiff = (left.occurrence?.scheduledFor ?? '').localeCompare(
-    right.occurrence?.scheduledFor ?? '',
-  )
-
-  return dateDiff === 0 ? sortTodayItems(left, right) : dateDiff
-}
-
-export function sortSelfCareItems(items: SelfCareItem[]): SelfCareItem[] {
-  return [...items].sort((left, right) => {
-    if (left.isActive !== right.isActive) {
-      return left.isActive ? -1 : 1
-    }
-
-    if (left.category !== right.category) {
-      return left.category.localeCompare(right.category)
-    }
-
-    return left.title.localeCompare(right.title, 'ru')
-  })
 }
 
 export function isGentleModeEnabled(

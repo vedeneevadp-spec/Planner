@@ -15,6 +15,7 @@ import {
   newCleaningTaskInputSchema,
   newCleaningZoneInputSchema,
   uuidV7Schema,
+  type WorkspaceChangesResponse,
 } from '@planner/contracts'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
@@ -26,6 +27,12 @@ import {
 import { parseOrThrow } from '../../bootstrap/validation.js'
 import type { SessionService } from '../session/index.js'
 import type { CleaningService } from './cleaning.service.js'
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    cleaningChange?: WorkspaceChangesResponse['cleaningChange']
+  }
+}
 
 const cleaningZoneParamsSchema = z.object({
   zoneId: z.string().min(1),
@@ -73,15 +80,22 @@ export function registerCleaningRoutes(
       'invalid_body',
     )
     const context = await resolveRouteWriteContext(request, sessionService)
+    let activeZoneCount: number | undefined
     const zone = await service.createZone(
       context,
       input,
       readCleaningOperationId(request.headers),
+      (count) => {
+        activeZoneCount = count
+      },
     )
 
     reply.code(201)
 
-    return cleaningZoneRecordSchema.parse(zone)
+    const record = cleaningZoneRecordSchema.parse(zone)
+    if (activeZoneCount !== undefined)
+      request.cleaningChange = { ...record, activeZoneCount }
+    return record
   })
 
   app.patch('/api/v1/cleaning/zones/:zoneId', async (request) => {
@@ -103,7 +117,8 @@ export function registerCleaningRoutes(
       readCleaningOperationId(request.headers),
     )
 
-    return cleaningZoneRecordSchema.parse(zone)
+    request.cleaningChange = cleaningZoneRecordSchema.parse(zone)
+    return request.cleaningChange
   })
 
   app.delete('/api/v1/cleaning/zones/:zoneId', async (request, reply) => {
@@ -139,15 +154,22 @@ export function registerCleaningRoutes(
       'invalid_body',
     )
     const context = await resolveRouteWriteContext(request, sessionService)
+    // A replayed receipt can refer to an already deleted task.
+    let inserted = false
     const task = await service.createTask(
       context,
       input,
       readCleaningOperationId(request.headers),
+      () => {
+        inserted = true
+      },
     )
 
     reply.code(201)
 
-    return cleaningTaskRecordSchema.parse(task)
+    const record = cleaningTaskRecordSchema.parse(task)
+    if (inserted) request.cleaningChange = record
+    return record
   })
 
   app.patch('/api/v1/cleaning/tasks/:taskId', async (request) => {
@@ -169,7 +191,15 @@ export function registerCleaningRoutes(
       readCleaningOperationId(request.headers),
     )
 
-    return cleaningTaskRecordSchema.parse(task)
+    const record = cleaningTaskRecordSchema.parse(task)
+    request.cleaningChange =
+      input.title &&
+      Object.keys(input).every(
+        (key) => key === 'title' || key === 'expectedVersion',
+      )
+        ? { ...record, titleOnly: true }
+        : record
+    return record
   })
 
   app.delete('/api/v1/cleaning/tasks/:taskId', async (request, reply) => {
@@ -216,7 +246,8 @@ export function registerCleaningRoutes(
       readCleaningOperationId(request.headers),
     )
 
-    return cleaningTaskActionResponseSchema.parse(result)
+    request.cleaningChange = cleaningTaskActionResponseSchema.parse(result)
+    return request.cleaningChange
   })
 
   app.post('/api/v1/cleaning/tasks/:taskId/postpone', async (request) => {
@@ -238,7 +269,8 @@ export function registerCleaningRoutes(
       readCleaningOperationId(request.headers),
     )
 
-    return cleaningTaskActionResponseSchema.parse(result)
+    request.cleaningChange = cleaningTaskActionResponseSchema.parse(result)
+    return request.cleaningChange
   })
 
   app.post('/api/v1/cleaning/tasks/:taskId/skip', async (request) => {
@@ -260,7 +292,8 @@ export function registerCleaningRoutes(
       readCleaningOperationId(request.headers),
     )
 
-    return cleaningTaskActionResponseSchema.parse(result)
+    request.cleaningChange = cleaningTaskActionResponseSchema.parse(result)
+    return request.cleaningChange
   })
 
   app.post('/api/v1/cleaning/seed', async (request, reply) => {

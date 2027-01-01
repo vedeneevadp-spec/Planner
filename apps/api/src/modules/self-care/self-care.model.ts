@@ -133,6 +133,7 @@ export interface GetSelfCareOccurrencesCommand {
 }
 
 export interface CompleteSelfCareOccurrenceCommand {
+  useRitualDraft?: boolean
   completionId?: string | undefined
   context: SelfCareWriteContext
   expectedVersion?: number | undefined
@@ -141,6 +142,7 @@ export interface CompleteSelfCareOccurrenceCommand {
 }
 
 export interface CompleteSelfCareItemNowCommand {
+  useRitualDraft?: boolean
   completionId?: string | undefined
   context: SelfCareWriteContext
   expectedVersion?: number | undefined

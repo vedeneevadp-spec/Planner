@@ -2,6 +2,7 @@ import * as contracts from '@planner/contracts'
 import type { OpenAPIV3 } from 'openapi-types'
 
 import { authorizationQuerySchema } from '../modules/auth/oauth.routes.js'
+import { chaosInboxDeleteQuerySchema } from '../modules/chaos-inbox/chaos-inbox.routes.js'
 import { dailyPlanQuerySchema } from '../modules/daily-plans/daily-plan.routes.js'
 import { feedbackQuerySchema } from '../modules/feedback/feedback.routes.js'
 import { weeklyStatsQuerySchema } from '../modules/life-spheres/life-sphere.routes.js'
@@ -837,6 +838,29 @@ export function createPaths(): OpenAPIV3.PathsObject {
         tags: ['tasks'],
       },
     },
+    '/api/v1/workspace-changes': {
+      get: {
+        operationId: 'watchWorkspaceChanges',
+        parameters: [
+          { $ref: '#/components/parameters/requiredWorkspaceIdHeader' },
+          ...contractQueryParameters(contracts.workspaceChangesQuerySchema),
+        ],
+        responses: {
+          200: {
+            description:
+              'SSE stream. Each data line is a WorkspaceChangesResponse.',
+            content: { 'text/event-stream': { schema: { type: 'string' } } },
+          },
+          400: errorResponse(),
+          401: errorResponse(),
+          403: errorResponse(),
+          503: { description: 'Server shutting down' },
+        },
+        security: [{ bearerAuth: [] }],
+        summary: 'Stream workspace changes since a task event cursor',
+        tags: ['session'],
+      },
+    },
     '/api/v1/task-events': {
       get: {
         operationId: 'listTaskEvents',
@@ -1312,7 +1336,11 @@ function createBacklogPaths(): OpenAPIV3.PathsObject {
       delete: createJsonOperation({
         noContentDescription: 'Capture inbox item deleted.',
         operationId: 'deleteChaosInboxItem',
-        parameters: [idPathParameter('id'), ...workspaceWriteParameters()],
+        parameters: [
+          idPathParameter('id'),
+          ...workspaceWriteParameters(),
+          ...contractQueryParameters(chaosInboxDeleteQuerySchema),
+        ],
         security: authenticatedSecurity(),
         summary: 'Delete a capture inbox item',
         tags: ['chaosInbox'],

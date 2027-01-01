@@ -28,7 +28,6 @@ import {
   selectDailyStates,
   selectOccurrences,
   selectStepCompletions,
-  type SelfCareDateRange,
 } from './self-care.repository.postgres.helpers.js'
 import {
   addDays,
@@ -36,13 +35,10 @@ import {
   createDefaultSelfCareSettings,
   getFlexibleGoalPeriod,
   type SelfCareAnalyticsReadModel,
-  type SelfCareDashboardReadModel,
   type SelfCareHistoryReadModel,
-  type SelfCareListReadModel,
-  type SelfCareOccurrenceGenerationReadModel,
   type SelfCareOccurrencesReadModel,
-  type SelfCarePlanReadModel,
 } from './self-care.shared.js'
+import type { SelfCareReadBatch } from './self-care-read-generation-coordinator.js'
 
 const EMPTY_SELF_CARE_USER_ID = '00000000-0000-0000-0000-000000000000'
 
@@ -122,367 +118,109 @@ export class PostgresSelfCareReadModelLoader {
     }
   }
 
-  async loadListItemsReadModel(
+  // A page can request the list, plan and dashboard at once. Fetch each
+  // relation once, skipping data that none of the requested views needs.
+  async loadPageReadModel(
     context: SelfCareReadContext,
-  ): Promise<SelfCareListReadModel> {
-    const rows = await withOptionalRls(
+    { items, plan, range, dashboard }: SelfCareReadBatch,
+  ) {
+    return withOptionalRls(
       this.db,
       context.auth,
       async (executor) => {
-        const root = await this.selectReadModelRootRows(executor, context)
+        const { itemIds, itemRows, userId } =
+          await this.selectReadModelRootRows(executor, context)
+        const details = items || plan || dashboard ? itemIds : []
+        const list = items ? itemIds : []
+        const horizon = dashboard && addDays(dashboard.to, 45)
+        const actorUserId = context.actorUserId ?? null
         const [
-          alternativeRows,
-          ruleRows,
-          stepRows,
-          procedureRows,
-          appointmentRows,
-          medicalRows,
-          measurementRows,
-          exerciseRows,
-          courseRows,
+          rules,
+          courses,
+          steps,
+          procedures,
+          appointments,
+          measurements,
+          exercises,
+          alternatives,
+          medical,
+          occurrences,
+          completions,
+          dailyStates,
+          settings,
+          minimum,
         ] = await Promise.all([
-          selectChildren(
-            executor,
-            'app.self_care_item_alternatives',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_schedule_rules',
-            root.itemIds,
-          ),
-          selectChildren(executor, 'app.self_care_ritual_steps', root.itemIds),
-          selectChildren(
-            executor,
-            'app.self_care_procedure_details',
-            root.itemIds,
-          ),
+          selectChildren(executor, 'app.self_care_schedule_rules', itemIds),
+          selectChildren(executor, 'app.self_care_course_details', itemIds),
+          selectChildren(executor, 'app.self_care_ritual_steps', details),
+          selectChildren(executor, 'app.self_care_procedure_details', details),
           selectChildren(
             executor,
             'app.self_care_appointment_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_medical_details',
-            root.itemIds,
+            details,
           ),
           selectChildren(
             executor,
             'app.self_care_measurement_details',
-            root.itemIds,
+            details,
           ),
-          selectChildren(
-            executor,
-            'app.self_care_exercise_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_course_details',
-            root.itemIds,
-          ),
+          selectChildren(executor, 'app.self_care_exercise_details', details),
+          selectChildren(executor, 'app.self_care_item_alternatives', list),
+          selectChildren(executor, 'app.self_care_medical_details', list),
+          range
+            ? selectOccurrences(executor, {
+                actorUserId,
+                itemIds,
+                occurrenceRange: {
+                  from: range.from,
+                  to: horizon && horizon > range.to ? horizon : range.to,
+                },
+                scheduledOccurrencesBefore: dashboard?.from,
+              })
+            : [],
+          range ? selectCompletions(executor, { actorUserId, itemIds }) : [],
+          dashboard
+            ? selectDailyStates(executor, {
+                dailyStateRange: dashboard,
+                userId,
+              })
+            : [],
+          dashboard
+            ? executor
+                .selectFrom('app.self_care_settings')
+                .selectAll()
+                .where('user_id', '=', userId)
+                .executeTakeFirst()
+            : undefined,
+          dashboard
+            ? executor
+                .selectFrom('app.self_care_minimum_items')
+                .selectAll()
+                .where('user_id', '=', userId)
+                .execute()
+            : [],
         ])
-
         return {
-          ...root,
-          alternativeRows,
-          appointmentRows,
-          courseRows,
-          exerciseRows,
-          measurementRows,
-          medicalRows,
-          procedureRows,
-          ruleRows,
-          stepRows,
+          alternatives: alternatives.map(mapAlternativeRow),
+          appointmentDetails: appointments.map(mapAppointmentRow),
+          completions: completions.map(mapCompletionRow),
+          courseDetails: courses.map(mapCourseRow),
+          dailyStates: dailyStates.map(mapDailyStateRow),
+          exerciseDetails: exercises.map(mapExerciseRow),
+          items: itemRows.map(mapItemRow),
+          measurementDetails: measurements.map(mapMeasurementRow),
+          medicalDetails: medical.map(mapMedicalRow),
+          minimumItems: minimum.map(mapMinimumRow),
+          occurrences: occurrences.map(mapOccurrenceRow),
+          procedureDetails: procedures.map(mapProcedureRow),
+          scheduleRules: rules.map(mapRuleRow),
+          settings: settings && mapSettingsRow(settings),
+          steps: steps.map(mapStepRow),
+          userId,
         }
       },
       context.actorUserId,
     )
-
-    return {
-      alternatives: rows.alternativeRows.map((row) => mapAlternativeRow(row)),
-      appointmentDetails: rows.appointmentRows.map((row) =>
-        mapAppointmentRow(row),
-      ),
-      courseDetails: rows.courseRows.map((row) => mapCourseRow(row)),
-      exerciseDetails: rows.exerciseRows.map((row) => mapExerciseRow(row)),
-      items: rows.itemRows.map((row) => mapItemRow(row)),
-      medicalDetails: rows.medicalRows.map((row) => mapMedicalRow(row)),
-      measurementDetails: rows.measurementRows.map((row) =>
-        mapMeasurementRow(row),
-      ),
-      procedureDetails: rows.procedureRows.map((row) => mapProcedureRow(row)),
-      scheduleRules: rows.ruleRows.map((row) => mapRuleRow(row)),
-      steps: rows.stepRows.map((row) => mapStepRow(row)),
-    }
-  }
-
-  async loadOccurrenceGenerationReadModel(
-    context: SelfCareReadContext,
-    occurrenceRange: SelfCareDateRange,
-  ): Promise<SelfCareOccurrenceGenerationReadModel> {
-    const rows = await withOptionalRls(
-      this.db,
-      context.auth,
-      async (executor) => {
-        const root = await this.selectReadModelRootRows(executor, context)
-        const [ruleRows, occurrenceRows, completionRows, courseRows] =
-          await Promise.all([
-            selectChildren(
-              executor,
-              'app.self_care_schedule_rules',
-              root.itemIds,
-            ),
-            selectOccurrences(executor, {
-              actorUserId: context.actorUserId ?? null,
-              itemIds: root.itemIds,
-              occurrenceRange,
-            }),
-            selectCompletions(executor, {
-              actorUserId: context.actorUserId ?? null,
-              itemIds: root.itemIds,
-            }),
-            selectChildren(
-              executor,
-              'app.self_care_course_details',
-              root.itemIds,
-            ),
-          ])
-
-        return { ...root, completionRows, courseRows, occurrenceRows, ruleRows }
-      },
-      context.actorUserId,
-    )
-
-    return {
-      completions: rows.completionRows.map((row) => mapCompletionRow(row)),
-      courseDetails: rows.courseRows.map((row) => mapCourseRow(row)),
-      items: rows.itemRows.map((row) => mapItemRow(row)),
-      occurrences: rows.occurrenceRows.map((row) => mapOccurrenceRow(row)),
-      scheduleRules: rows.ruleRows.map((row) => mapRuleRow(row)),
-    }
-  }
-
-  async loadDashboardReadModel(
-    context: SelfCareReadContext,
-    date: string,
-  ): Promise<SelfCareDashboardReadModel> {
-    const rows = await withOptionalRls(
-      this.db,
-      context.auth,
-      async (executor) => {
-        const root = await this.selectReadModelRootRows(executor, context)
-        const [
-          ruleRows,
-          occurrenceRows,
-          completionRows,
-          stepRows,
-          procedureRows,
-          appointmentRows,
-          measurementRows,
-          exerciseRows,
-          courseRows,
-          dailyStateRows,
-          settingsRows,
-          minimumRows,
-        ] = await Promise.all([
-          selectChildren(
-            executor,
-            'app.self_care_schedule_rules',
-            root.itemIds,
-          ),
-          selectOccurrences(executor, {
-            actorUserId: context.actorUserId ?? null,
-            itemIds: root.itemIds,
-            occurrenceRange: { from: date, to: addDays(date, 45) },
-            scheduledOccurrencesBefore: date,
-          }),
-          selectCompletions(executor, {
-            actorUserId: context.actorUserId ?? null,
-            itemIds: root.itemIds,
-          }),
-          selectChildren(executor, 'app.self_care_ritual_steps', root.itemIds),
-          selectChildren(
-            executor,
-            'app.self_care_procedure_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_appointment_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_measurement_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_exercise_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_course_details',
-            root.itemIds,
-          ),
-          selectDailyStates(executor, {
-            dailyStateRange: { from: date, to: date },
-            userId: root.userId,
-          }),
-          executor
-            .selectFrom('app.self_care_settings')
-            .selectAll()
-            .where('user_id', '=', root.userId)
-            .execute(),
-          executor
-            .selectFrom('app.self_care_minimum_items')
-            .selectAll()
-            .where('user_id', '=', root.userId)
-            .execute(),
-        ])
-
-        return {
-          ...root,
-          appointmentRows,
-          completionRows,
-          courseRows,
-          dailyStateRows,
-          exerciseRows,
-          measurementRows,
-          minimumRows,
-          occurrenceRows,
-          procedureRows,
-          ruleRows,
-          settingsRows,
-          stepRows,
-        }
-      },
-      context.actorUserId,
-    )
-
-    return {
-      appointmentDetails: rows.appointmentRows.map((row) =>
-        mapAppointmentRow(row),
-      ),
-      completions: rows.completionRows.map((row) => mapCompletionRow(row)),
-      courseDetails: rows.courseRows.map((row) => mapCourseRow(row)),
-      dailyStates: rows.dailyStateRows.map((row) => mapDailyStateRow(row)),
-      exerciseDetails: rows.exerciseRows.map((row) => mapExerciseRow(row)),
-      items: rows.itemRows.map((row) => mapItemRow(row)),
-      measurementDetails: rows.measurementRows.map((row) =>
-        mapMeasurementRow(row),
-      ),
-      minimumItems: rows.minimumRows.length
-        ? rows.minimumRows.map((row) => mapMinimumRow(row))
-        : createDefaultMinimumItems(rows.userId),
-      occurrences: rows.occurrenceRows.map((row) => mapOccurrenceRow(row)),
-      procedureDetails: rows.procedureRows.map((row) => mapProcedureRow(row)),
-      scheduleRules: rows.ruleRows.map((row) => mapRuleRow(row)),
-      settings: rows.settingsRows[0]
-        ? mapSettingsRow(rows.settingsRows[0])
-        : createDefaultSelfCareSettings({ userId: rows.userId }),
-      steps: rows.stepRows.map((row) => mapStepRow(row)),
-    }
-  }
-
-  async loadPlanReadModel(
-    context: SelfCareReadContext,
-    from: string,
-    to: string,
-  ): Promise<SelfCarePlanReadModel> {
-    const rows = await withOptionalRls(
-      this.db,
-      context.auth,
-      async (executor) => {
-        const root = await this.selectReadModelRootRows(executor, context)
-        const [
-          ruleRows,
-          occurrenceRows,
-          completionRows,
-          stepRows,
-          procedureRows,
-          appointmentRows,
-          measurementRows,
-          exerciseRows,
-          courseRows,
-        ] = await Promise.all([
-          selectChildren(
-            executor,
-            'app.self_care_schedule_rules',
-            root.itemIds,
-          ),
-          selectOccurrences(executor, {
-            actorUserId: context.actorUserId ?? null,
-            itemIds: root.itemIds,
-            occurrenceRange: { from, to },
-          }),
-          selectCompletions(executor, {
-            actorUserId: context.actorUserId ?? null,
-            itemIds: root.itemIds,
-          }),
-          selectChildren(executor, 'app.self_care_ritual_steps', root.itemIds),
-          selectChildren(
-            executor,
-            'app.self_care_procedure_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_appointment_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_measurement_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_exercise_details',
-            root.itemIds,
-          ),
-          selectChildren(
-            executor,
-            'app.self_care_course_details',
-            root.itemIds,
-          ),
-        ])
-
-        return {
-          ...root,
-          appointmentRows,
-          completionRows,
-          courseRows,
-          exerciseRows,
-          measurementRows,
-          occurrenceRows,
-          procedureRows,
-          ruleRows,
-          stepRows,
-        }
-      },
-      context.actorUserId,
-    )
-
-    return {
-      appointmentDetails: rows.appointmentRows.map((row) =>
-        mapAppointmentRow(row),
-      ),
-      completions: rows.completionRows.map((row) => mapCompletionRow(row)),
-      courseDetails: rows.courseRows.map((row) => mapCourseRow(row)),
-      exerciseDetails: rows.exerciseRows.map((row) => mapExerciseRow(row)),
-      items: rows.itemRows.map((row) => mapItemRow(row)),
-      measurementDetails: rows.measurementRows.map((row) =>
-        mapMeasurementRow(row),
-      ),
-      occurrences: rows.occurrenceRows.map((row) => mapOccurrenceRow(row)),
-      procedureDetails: rows.procedureRows.map((row) => mapProcedureRow(row)),
-      scheduleRules: rows.ruleRows.map((row) => mapRuleRow(row)),
-      steps: rows.stepRows.map((row) => mapStepRow(row)),
-    }
   }
 
   async loadOccurrencesReadModel(

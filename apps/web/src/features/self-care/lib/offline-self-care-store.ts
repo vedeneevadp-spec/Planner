@@ -1,14 +1,33 @@
-import type {
-  SelfCareOfflineCommand,
-  SelfCareOfflineCommandResult,
+import {
+  getDateKeyInTimeZone,
+  type SelfCareAnalyticsResponse,
+  type SelfCareDashboardResponse,
+  type SelfCareHistoryResponse,
+  type SelfCareItem,
+  type SelfCareListResponse,
+  type SelfCareOfflineCommand,
+  type SelfCareOfflineCommandResult,
+  type SelfCarePlanResponse,
+  type SelfCareRitualStepDraftInput,
+  type SelfCareRitualStepDraftListResponse,
+  type SelfCareTodayItem,
+  sortSelfCareItems,
+  sortSelfCarePlanEntries,
+  sortSelfCareTodayEntries,
+  updateSelfCarePausePeriods,
+  type WorkspaceChangesResponse,
 } from '@planner/contracts'
 import Dexie, { type Table } from 'dexie'
 
 import { readWorkspaceWriteEpoch } from '@/shared/lib/api-client'
+import { areJsonValuesEqual } from '@/shared/lib/offline-sync'
+
+import { getSelfCareResultEntityKeys } from './self-care-offline-projection'
 
 export interface SelfCareCachedRead<TData> {
   data: TData
   lastSuccessfulSyncAt: string
+  supersededAt?: number
 }
 
 export interface SelfCareCachedReadVersion {
@@ -79,11 +98,18 @@ export interface SelfCareOfflineMutationRecord {
   writeEpoch?: string
   actorUserId: string
   attemptCount: number
+  changedStepId?: string
   clientTimeZone?: string | undefined
   command: SelfCareOfflineCommand
   conflict: SelfCareOfflineMutationConflict | null
   createdAt: string
   dependsOn: string[]
+  pendingDraft?: {
+    id: string
+    input: SelfCareRitualStepDraftInput
+    version: number | null
+  }
+  editedFrom?: Record<string, unknown>
   id: string
   lastError: string | null
   occurredAt: string
@@ -119,12 +145,14 @@ export function isSelfCareOccurrenceClosedConflict(
 
 export interface EnqueueSelfCareOfflineMutationInput {
   actorUserId: string
+  changedStepId?: string | undefined
   clientTimeZone?: string | undefined
   command: SelfCareOfflineCommand
   dependsOn?:
     | readonly string[]
     | ((current: readonly SelfCareOfflineMutationRecord[]) => readonly string[])
     | undefined
+  editedFrom?: Record<string, unknown> | undefined
   expectedWriteGeneration?: number | undefined
   occurredAt: string
   operationId: string
@@ -481,19 +509,22 @@ export async function saveCachedSelfCareRead<TData>(
       }
 
       const current = await db.cachedReads.get(storageKey)
+      const confirmedAt = current?.mutationAppliedAt
+      const confirmedDuringRead =
+        confirmedAt !== undefined && requestStartedAt <= confirmedAt
 
       if (
         current?.valueVersion === SELF_CARE_CACHE_VALUE_VERSION &&
         ((current.requestStartedAt ?? 0) > requestStartedAt ||
-          (current.mutationAppliedAt !== undefined &&
-            requestStartedAt <= current.mutationAppliedAt))
+          confirmedDuringRead)
       ) {
-        return {
-          read: {
-            data: current.data as TData,
-            lastSuccessfulSyncAt: current.lastSuccessfulSyncAt,
-          },
+        const read: SelfCareCachedRead<TData> = {
+          data: current.data as TData,
+          lastSuccessfulSyncAt: current.lastSuccessfulSyncAt,
         }
+        if (confirmedDuringRead && !areJsonValuesEqual(current.data, data))
+          read.supersededAt = confirmedAt
+        return { read }
       }
 
       await db.cachedReads.put({
@@ -526,6 +557,223 @@ export async function saveCachedSelfCareRead<TData>(
   }
 
   return stored.read
+}
+
+// Only touch confirmed copies of the previous version. Never advance the
+// version of a stale snapshot past a missing edit or a queued local change.
+export async function applyCachedSelfCareChange(
+  workspaceId: string,
+  actorUserId: string,
+  edit: NonNullable<WorkspaceChangesResponse['selfCareChange']>,
+  timeZone = 'UTC',
+): Promise<ReadonlySet<string> | false> {
+  const db = getSelfCareOfflineDatabase()
+  if (!db) return false
+  const done = 'completion' in edit ? edit.completion : null
+  if (
+    done &&
+    (!done.occurrenceId ||
+      done.status !== 'done' ||
+      done.userId !== actorUserId)
+  )
+    return false
+  const date = done && getDateKeyInTimeZone(done.completedAt, timeZone)
+  const generation = getSelfCareOfflineWorkspaceWriteGeneration(workspaceId)
+  return db.transaction('rw', [db.cachedReads, db.mutationQueue], async () => {
+    const pending = await listOwnerMutations(db, workspaceId, actorUserId)
+    if ('draft' in edit) {
+      if (pending.length) return false
+      const { draft } = edit
+      const key = createSelfCareCacheKey('ritual-step-drafts', [draft.date])
+      const row = await db.cachedReads.get(
+        toStorageKey(workspaceId, actorUserId, key),
+      )
+      if (
+        row?.valueVersion !== SELF_CARE_CACHE_VALUE_VERSION ||
+        !isSelfCareOfflineWorkspaceWriteGenerationCurrent(
+          workspaceId,
+          generation,
+        )
+      )
+        return false
+      const { drafts } = row.data as SelfCareRitualStepDraftListResponse
+      const current = drafts.find(
+        (entry) =>
+          entry.itemId === draft.itemId &&
+          entry.occurrenceId === draft.occurrenceId,
+      )
+      if (current && current.version > draft.version) return false
+      if (current) Object.assign(current, draft)
+      else drafts.push(draft)
+      await db.cachedReads.put({ ...row, mutationAppliedAt: Date.now() })
+      return new Set<string>()
+    }
+    // Unrelated pending edits are projected over the confirmed cache.
+    const key = `item:${'id' in edit ? edit.id : edit.completion.itemId}`
+    if (
+      pending.some(({ optimisticResult }) =>
+        getSelfCareResultEntityKeys(optimisticResult).includes(key),
+      )
+    )
+      return false
+    const rows = await db.cachedReads
+      .where('[workspaceId+actorUserId]')
+      .equals([workspaceId, actorUserId])
+      .toArray()
+    let found = false
+    const stale = new Set<string>()
+    const updates: SelfCareCachedReadRow[] = []
+    for (const row of rows) {
+      if (row.valueVersion !== SELF_CARE_CACHE_VALUE_VERSION) continue
+      if ('completion' in edit) {
+        const { completion, expectedVersion } = edit
+        const { occurrenceId, completedAt, status } = completion
+        const dashboard =
+          row.scope === 'dashboard'
+            ? (row.data as SelfCareDashboardResponse)
+            : null
+        const matches = (entry: SelfCareTodayItem) =>
+          entry.occurrence?.id === occurrenceId
+        if (
+          row.scope === 'analytics' ||
+          dashboard?.overdueItems.some(matches)
+        ) {
+          stale.add(row.cacheKey ?? row.scope)
+          continue
+        }
+        if (row.scope === 'history') {
+          const [, from, to] = row.cacheKey?.split(':') ?? []
+          if (!date || !from || !to || date < from || date > to) continue
+          const { completions } = row.data as SelfCareHistoryResponse
+          if (completions.some((entry) => entry.id === completion.id)) continue
+          completions.push(completion)
+          completions.sort((a, b) => b.completedAt.localeCompare(a.completedAt))
+        } else {
+          const entries =
+            row.scope === 'plan'
+              ? (row.data as SelfCarePlanResponse).occurrences
+              : dashboard?.todayItems
+          const entry = entries?.find(matches)
+          if (!entry?.occurrence) continue
+          if (
+            entry.item.id !== completion.itemId ||
+            entry.occurrence.version !== expectedVersion
+          )
+            return false
+          entry.completion = completion
+          Object.assign(entry.occurrence, {
+            completedAt,
+            status,
+            version: expectedVersion + 1,
+          })
+          found = true
+        }
+        row.mutationAppliedAt = Date.now()
+        updates.push(row)
+        continue
+      }
+      const { activity, ...fields } = edit
+      // Resuming can generate new occurrence IDs. Only the server knows them.
+      if (
+        (activity && row.scope === 'analytics') ||
+        (activity?.active &&
+          (row.scope === 'dashboard' || row.scope === 'plan'))
+      ) {
+        stale.add(row.cacheKey ?? row.scope)
+        continue
+      }
+      const copies = cachedItems(row).filter((item) => item.id === edit.id)
+      if (!copies.length && row.scope !== 'analytics') continue
+      // Another date can be missing an earlier edit. Keep its offline copy
+      // intact and revalidate just that query when it is active.
+      if (copies.some((item) => item.version < edit.version - 1)) {
+        stale.add(row.cacheKey ?? row.scope)
+        continue
+      }
+      for (const item of copies) {
+        found = true
+        if (
+          item.version === edit.version &&
+          item.title === edit.title &&
+          (!activity || item.isActive === activity.active) &&
+          (edit.description === undefined ||
+            item.description === edit.description)
+        )
+          continue
+        if (item.version !== edit.version - 1) return false
+        if (activity) {
+          item.pausePeriods = updateSelfCarePausePeriods(
+            item,
+            activity.active,
+            activity.date,
+          )
+          item.isActive = activity.active
+        }
+        Object.assign(item, fields)
+      }
+      updateItemLists(row, edit, activity?.active === false)
+      row.mutationAppliedAt = Date.now()
+      updates.push(row)
+    }
+    if (
+      !found ||
+      !isSelfCareOfflineWorkspaceWriteGenerationCurrent(workspaceId, generation)
+    )
+      return false
+    await db.cachedReads.bulkPut(updates)
+    return stale
+  })
+}
+
+function updateItemLists(
+  row: SelfCareCachedReadRow,
+  item: Pick<SelfCareItem, 'id' | 'title'>,
+  paused = false,
+) {
+  const keep = (entry: SelfCareTodayItem) => entry.item.id !== item.id
+  if (row.scope === 'items') {
+    const list = row.data as SelfCareListResponse
+    list.items = sortSelfCareItems(list.items)
+  } else if (row.scope === 'dashboard') {
+    const dashboard = row.data as SelfCareDashboardResponse
+    if (paused) {
+      dashboard.todayItems = dashboard.todayItems.filter(keep)
+      dashboard.overdueItems = dashboard.overdueItems.filter(keep)
+      dashboard.flexibleGoals = dashboard.flexibleGoals.filter(keep)
+      return
+    }
+    dashboard.todayItems.sort(sortSelfCareTodayEntries)
+    dashboard.overdueItems.sort(sortSelfCareTodayEntries)
+    dashboard.upcomingImportant.sort(sortSelfCareTodayEntries)
+  } else if (row.scope === 'plan') {
+    const plan = row.data as SelfCarePlanResponse
+    if (paused) {
+      plan.occurrences = plan.occurrences.filter(keep)
+      return
+    }
+    plan.occurrences.sort(sortSelfCarePlanEntries)
+    plan.medical.sort(sortSelfCarePlanEntries)
+  } else if (row.scope === 'analytics') {
+    const stats = row.data as SelfCareAnalyticsResponse
+    for (const trend of [...stats.exerciseTrends, ...stats.measurementTrends])
+      if (trend.itemId === item.id) trend.title = item.title
+  }
+}
+
+function cachedItems(row: SelfCareCachedReadRow): SelfCareItem[] {
+  if (row.scope === 'items' || row.scope === 'history')
+    return (row.data as { items: SelfCareItem[] }).items
+  if (
+    row.scope !== 'dashboard' &&
+    row.scope !== 'plan' &&
+    row.scope !== 'analytics'
+  )
+    return []
+  return Object.values(row.data as Record<string, unknown>)
+    .flatMap((values) =>
+      Array.isArray(values) ? (values as Partial<SelfCareTodayItem>[]) : [],
+    )
+    .flatMap(({ item }) => item ?? [])
 }
 
 export async function updateCachedSelfCareReadDataIfUnchanged<TData>(
@@ -633,6 +881,9 @@ export async function enqueueSelfCareOfflineMutation(
           actorUserId: input.actorUserId,
           writeEpoch,
           attemptCount: 0,
+          ...(input.changedStepId
+            ? { changedStepId: input.changedStepId }
+            : {}),
           ...(input.clientTimeZone
             ? { clientTimeZone: input.clientTimeZone }
             : {}),
@@ -640,6 +891,7 @@ export async function enqueueSelfCareOfflineMutation(
           conflict: null,
           createdAt: now,
           dependsOn: [...(dependencies ?? [])],
+          ...(input.editedFrom ? { editedFrom: input.editedFrom } : {}),
           id: input.operationId,
           lastError: null,
           occurredAt: input.occurredAt,
@@ -682,6 +934,40 @@ export async function listSelfCareOfflineMutations(
   }
 
   const rows = await listOwnerMutations(db, workspaceId, actorUserId)
+
+  // Derive the dependency on read so existing offline queues are covered too.
+  const drafts = new Map<
+    string,
+    SelfCareOfflineMutationRecord['pendingDraft']
+  >()
+  for (const row of rows) {
+    const { command, optimisticResult } = row
+    if (command.type === 'upsert_ritual_step_draft') {
+      const { date, itemId, occurrenceId } = command.input
+      drafts.set(`${date}:${itemId}:${occurrenceId}`, {
+        id: row.id,
+        input: command.input,
+        version: row.conflict?.actualVersion ?? null,
+      })
+    } else if (
+      drafts.size &&
+      (command.type === 'complete_occurrence' ||
+        command.type === 'complete_item_now') &&
+      command.input.steps.length &&
+      optimisticResult.kind === 'completion'
+    ) {
+      const { completedAt, itemId, occurrenceId } = optimisticResult.completion
+      const date =
+        completedAt.length === 10
+          ? completedAt
+          : getDateKeyInTimeZone(completedAt, row.clientTimeZone ?? 'UTC')
+      const draft = drafts.get(`${date}:${itemId}:${occurrenceId}`)
+      if (draft) {
+        row.pendingDraft = draft
+        row.dependsOn.push(draft.id)
+      }
+    }
+  }
 
   return isSelfCareOfflineWorkspaceWriteGenerationCurrent(
     workspaceId,
@@ -989,10 +1275,6 @@ export async function commitSelfCareOfflineMutationResult(
         return false
       }
 
-      const rows = await db.cachedReads
-        .where('[workspaceId+actorUserId]')
-        .equals([workspaceId, actorUserId])
-        .toArray()
       const overlay: SelfCareOfflineOverlay = {
         command: mutation.command,
         operationId: mutation.operationId,
@@ -1000,20 +1282,45 @@ export async function commitSelfCareOfflineMutationResult(
         sequence: mutation.sequence,
         status: 'awaiting_refresh',
       }
+      // Drafts have their own dated read. Acknowledging a step must not
+      // discard in-flight updates to the list, dashboard or other dates.
+      const rows =
+        overlay.result.kind === 'ritual_step_drafts'
+          ? await db.cachedReads
+              .where('key')
+              .equals(
+                toStorageKey(
+                  workspaceId,
+                  actorUserId,
+                  createSelfCareCacheKey('ritual-step-drafts', [
+                    overlay.result.value.date,
+                  ]),
+                ),
+              )
+              .toArray()
+          : await db.cachedReads
+              .where('[workspaceId+actorUserId]')
+              .equals([workspaceId, actorUserId])
+              .toArray()
 
-      await db.cachedReads.bulkPut(
-        rows.map((row) => ({
-          ...row,
-          // A read started before acknowledgement can still contain the old state.
-          mutationAppliedAt: Date.now(),
-          data: applyOverlay(
-            row.scope,
-            row.cacheKey ?? row.scope,
-            row.data,
-            overlay,
-          ),
-        })),
-      )
+      for (const row of rows) {
+        // A read started before acknowledgement can still contain the old state.
+        row.mutationAppliedAt = Date.now()
+        row.data = applyOverlay(
+          row.scope,
+          row.cacheKey ?? row.scope,
+          row.data,
+          overlay,
+        )
+        if (
+          overlay.command.type === 'update_item' &&
+          (overlay.command.input.title ||
+            overlay.command.input.isActive !== undefined) &&
+          overlay.result.kind === 'item'
+        )
+          updateItemLists(row, overlay.result.item)
+      }
+      await db.cachedReads.bulkPut(rows)
       if (!options.retainMutation) {
         const ownerMutations = await listOwnerMutations(
           db,
@@ -1153,7 +1460,10 @@ export async function retrySelfCareOfflineMutation(
 export async function rebaseSelfCareOfflineMutations(
   workspaceId: string,
   actorUserId: string,
-  rebases: readonly RebaseSelfCareOfflineMutationInput[],
+  rebases: readonly (
+    | RebaseSelfCareOfflineMutationInput
+    | { mutationId: string; conflict: string }
+  )[],
 ): Promise<void> {
   if (!rebases.length) {
     return
@@ -1193,6 +1503,7 @@ export async function rebaseSelfCareOfflineMutations(
           throw new Error('Self-care mutation is no longer safe to rebase.')
         }
 
+        if ('conflict' in rebase) continue
         await assertOperationIdAvailable(
           db,
           rebase.operationId ?? current.operationId,
@@ -1204,6 +1515,14 @@ export async function rebaseSelfCareOfflineMutations(
       await db.mutationQueue.bulkPut(
         rebases.map((rebase) => {
           const current = byId.get(rebase.mutationId)!
+          if ('conflict' in rebase) {
+            return {
+              ...current,
+              lastError: rebase.conflict,
+              status: 'conflicted' as const,
+              updatedAt: now,
+            }
+          }
           return {
             ...current,
             command: rebase.command,
@@ -2023,40 +2342,6 @@ function collectDependentMutationIds(
   }
 
   return removed
-}
-
-function areJsonValuesEqual(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) {
-    return true
-  }
-
-  if (Array.isArray(left) || Array.isArray(right)) {
-    return (
-      Array.isArray(left) &&
-      Array.isArray(right) &&
-      left.length === right.length &&
-      left.every((value, index) => areJsonValuesEqual(value, right[index]))
-    )
-  }
-
-  if (!isRecord(left) || !isRecord(right)) {
-    return false
-  }
-
-  const leftKeys = Object.keys(left).sort()
-  const rightKeys = Object.keys(right).sort()
-
-  return (
-    leftKeys.length === rightKeys.length &&
-    leftKeys.every(
-      (key, index) =>
-        key === rightKeys[index] && areJsonValuesEqual(left[key], right[key]),
-    )
-  )
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
 }
 
 function notifyQueueListeners(): void {

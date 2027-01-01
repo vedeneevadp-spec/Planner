@@ -67,6 +67,8 @@ import {
   taskTemplateRecordSchema,
   weeklySphereStatsRecordResponseSchema,
   type WeeklySphereStatsResponse,
+  type WorkspaceChangesResponse,
+  workspaceChangesResponseSchema,
 } from '@planner/contracts'
 
 import {
@@ -126,6 +128,13 @@ export interface PlannerApiClientConfig {
 }
 
 export interface PlannerApiClient {
+  readonly clientTimeZone?: string | undefined
+  watchWorkspaceChanges: (
+    afterEventId: number,
+    signal: AbortSignal,
+    apply: (frame: WorkspaceChangesResponse) => Promise<void>,
+    revision?: string,
+  ) => Promise<void>
   readonly writeEpoch?: string
   autoBuildDailyPlan: (
     input: DailyPlanAutoBuildInput,
@@ -227,14 +236,67 @@ export function createPlannerApiClient(
   config: PlannerApiClientConfig,
   fetchFn: FetchFn = fetch,
 ): PlannerApiClient {
-  const { request, writeEpoch } = createApiRequester(
+  const { request, send, writeEpoch } = createApiRequester(
     config,
     (message, options) => new PlannerApiError(message, options),
     fetchFn,
   )
 
   return {
+    clientTimeZone: config.clientTimeZone,
     writeEpoch,
+    async watchWorkspaceChanges(afterEventId, signal, apply, revision) {
+      const response = await send({
+        actorHeader: 'always',
+        path: '/api/v1/workspace-changes',
+        query: { afterEventId, revision },
+        headers: { accept: 'text/event-stream' },
+        signal,
+      })
+      if (
+        !response.ok ||
+        !response.body ||
+        !response.headers.get('content-type')?.includes('text/event-stream')
+      ) {
+        await response.body?.cancel()
+        throw new PlannerApiError('Workspace stream unavailable', {
+          code: 'workspace_stream_unavailable',
+          status: response.status,
+        })
+      }
+      const reader = response.body.getReader()
+      const cancel = () => {
+        void reader.cancel().catch(() => {})
+      }
+      signal.addEventListener('abort', cancel, { once: true })
+      const decoder = new TextDecoder()
+      let buffer = ''
+      try {
+        while (!signal.aborted) {
+          const deadline = window.setTimeout(cancel, 45_000)
+          const { value, done } = await reader
+            .read()
+            .finally(() => window.clearTimeout(deadline))
+          if (done) return
+          // The API emits one JSON data line per event. UTF-8 characters and
+          // event boundaries need not coincide with HTTP chunks.
+          const lines = (
+            buffer + decoder.decode(value, { stream: true })
+          ).split('\n')
+          buffer = lines.pop() ?? ''
+          for (const line of lines) {
+            if (signal.aborted) return
+            if (line.startsWith('data:'))
+              await apply(
+                workspaceChangesResponseSchema.parse(JSON.parse(line.slice(5))),
+              )
+          }
+        }
+      } finally {
+        signal.removeEventListener('abort', cancel)
+        cancel()
+      }
+    },
     async getDailyPlan(date, signal) {
       return request({
         path: '/api/v1/daily-plan',

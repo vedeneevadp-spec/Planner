@@ -7,6 +7,15 @@ import {
 import { HttpError } from '../../bootstrap/http-error.js'
 import type { StoredChaosInboxItemRecord } from './chaos-inbox.model.js'
 
+export function inboxVersionConflict(current: StoredChaosInboxItemRecord) {
+  return new HttpError(
+    409,
+    'chaos_inbox_version_conflict',
+    'Inbox item has changed.',
+    current,
+  )
+}
+
 export function createStoredChaosInboxItemRecord(
   input: NewChaosInboxItemInput,
   options: {
@@ -17,6 +26,7 @@ export function createStoredChaosInboxItemRecord(
   },
 ): StoredChaosInboxItemRecord {
   const now = options.now ?? new Date().toISOString()
+  const id = input.id ?? options.id ?? generateUuidV7()
 
   return {
     activatedAt: now,
@@ -26,7 +36,8 @@ export function createStoredChaosInboxItemRecord(
     createdAt: now,
     deletedAt: null,
     dueDate: null,
-    id: input.id ?? options.id ?? generateUuidV7(),
+    id,
+    ...(input.kind === 'shopping' ? { shoppingRevision: id } : {}),
     isFavorite: input.isFavorite ?? false,
     kind: input.kind ?? 'unknown',
     linkedTaskDeleted: false,

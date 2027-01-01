@@ -25,12 +25,14 @@ export class CleaningService {
     context: CleaningWriteContext,
     input: Parameters<CleaningRepository['createZone']>[0]['input'],
     operationId?: string,
+    onInserted?: (activeZoneCount: number) => void,
   ) {
     assertCanWriteCleaning(context)
 
     return this.repository.createZone({
       context,
       input,
+      onInserted,
       operation: createCleaningOperation(operationId, 'zone.create', input),
     })
   }
@@ -80,12 +82,14 @@ export class CleaningService {
     context: CleaningWriteContext,
     input: Parameters<CleaningRepository['createTask']>[0]['input'],
     operationId?: string,
+    onInserted?: () => void,
   ) {
     assertCanWriteCleaning(context)
 
     return this.repository.createTask({
       context,
       input,
+      onInserted,
       operation: createCleaningOperation(operationId, 'task.create', input),
     })
   }

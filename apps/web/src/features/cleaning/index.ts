@@ -18,6 +18,7 @@ export {
 } from './lib/cleaning-offline-command'
 export { previewCleaningTaskDueDate } from './lib/offline-cleaning-projection'
 export {
+  applyCachedCleaningChange,
   CLEANING_OFFLINE_DATABASE_NAME,
   CLEANING_OFFLINE_LIFECYCLE_STORAGE_KEY_PREFIX,
   clearCleaningOfflineWorkspaceData,
@@ -27,6 +28,8 @@ export {
   cleaningTodayQueryKey,
   fetchCleaningToday,
   getCleaningErrorMessage,
+  hydrateCleaningDaysFromCache,
+  hydrateCleaningQueriesFromCache,
   isCleaningConnectionError,
   useCleaningPlan,
   useCleaningSummary,

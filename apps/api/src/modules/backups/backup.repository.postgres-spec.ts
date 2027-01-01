@@ -442,6 +442,7 @@ for (const legacy of [false, true]) {
     const userId = randomUUID()
     const workspaceId = randomUUID()
     const purchaseId = randomUUID()
+    const revision = randomUUID()
     const taskId = randomUUID()
     const email = `backup-settings-${userId}@example.test`
     const context = {
@@ -470,8 +471,8 @@ for (const legacy of [false, true]) {
         [randomUUID(), userId, workspaceId],
       )
       await connection.pool.query(
-        `insert into app.chaos_inbox_items (id,workspace_id,user_id,text,source,kind,product_url,created_by,updated_by) values ($1,$2,$3,'Покупка Алисы','voice','shopping','https://shop.example/SKU',$3,$3)`,
-        [purchaseId, workspaceId, userId],
+        `insert into app.chaos_inbox_items (id,workspace_id,user_id,text,source,kind,product_url,created_by,updated_by,shopping_revision) values ($1,$2,$3,'Покупка Алисы','voice','shopping','https://shop.example/SKU',$3,$3,$4)`,
+        [purchaseId, workspaceId, userId, revision],
       )
       await connection.pool.query(
         `insert into app.tasks (id,workspace_id,title,created_by,updated_by) values ($1,$2,'Существующая задача',$3,$3)`,
@@ -491,6 +492,7 @@ for (const legacy of [false, true]) {
       )
       const rawArchive = JSON.parse(JSON.stringify(exported)) as typeof exported
       if (legacy) {
+        delete rawArchive.tables.chaos_inbox_items![0]!.shopping_revision
         rawArchive.tables.users![0]!.voice_assistant_enabled = true
         rawArchive.tables.workspaces![0]!.wake_word_training_mode_enabled = true
       }
@@ -551,6 +553,10 @@ for (const legacy of [false, true]) {
         )
       }
       assert.equal(restored.tables.chaos_inbox_items![0]!.source, 'voice')
+      assert.equal(
+        restored.tables.chaos_inbox_items![0]!.shopping_revision,
+        legacy ? null : revision,
+      )
       assert.equal(restored.tables.chaos_inbox_items![0]!.text, 'Покупка Алисы')
       assert.equal(
         restored.tables.chaos_inbox_items![0]!.product_url,

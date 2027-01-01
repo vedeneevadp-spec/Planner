@@ -12,6 +12,7 @@ import {
   assertRecurringCarePausePreservesHistory,
   assertReleaseOverdueMarksOnlyPastScheduled,
   assertRitualHistorySurvivesEditing,
+  assertRitualUsesLatestDraft,
 } from './self-care.repository.regression-contract.js'
 
 void test('self-care item patches preserve omitted fields and reject empty updates', () => {
@@ -28,6 +29,10 @@ void test('self-care item patches preserve omitted fields and reject empty updat
 })
 
 for (const [name, verify] of [
+  [
+    'offline ritual completion uses the latest saved steps',
+    assertRitualUsesLatestDraft,
+  ],
   [
     'recurring pause preserves history and does not backfill paused dates',
     assertRecurringCarePausePreservesHistory,

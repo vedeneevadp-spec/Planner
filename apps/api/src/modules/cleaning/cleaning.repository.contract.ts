@@ -271,6 +271,31 @@ export function defineCleaningRepositoryContractSuite(input: {
         assert.equal(kitchenZone.sortOrder, 0)
         assert.equal(kitchenZone.version, 1)
         assert.equal(kitchenZone.workspaceId, harness.context.workspaceId)
+        const dayTaken = (error: unknown) =>
+          hasHttpErrorCode(error, 'cleaning_zone_day_conflict')
+        await assert.rejects(
+          async () =>
+            harness.repository.createZone({
+              context: harness.context,
+              input: newCleaningZoneInputSchema.parse({
+                title: 'Hall',
+                dayOfWeek: 2,
+              }),
+            }),
+          dayTaken,
+        )
+        await assert.rejects(
+          async () =>
+            harness.repository.updateZone({
+              context: harness.context,
+              zoneId: kitchenZone.id,
+              input: cleaningZoneUpdateInputSchema.parse({
+                dayOfWeek: 2,
+                expectedVersion: kitchenZone.version,
+              }),
+            }),
+          dayTaken,
+        )
 
         const updatedKitchenZone = await harness.repository.updateZone({
           context: harness.context,
@@ -852,6 +877,7 @@ export function defineCleaningRepositoryContractSuite(input: {
         const firstInput = newCleaningZoneInputSchema.parse({
           dayOfWeek: 2,
           id,
+          sortOrder: -5,
           title: 'Stable zone',
         })
         const first = await harness.repository.createZone({
@@ -864,6 +890,39 @@ export function defineCleaningRepositoryContractSuite(input: {
         })
 
         assert.equal(replay.id, first.id)
+        const next = await harness.repository.createZone({
+          context: harness.context,
+          input: newCleaningZoneInputSchema.parse({
+            dayOfWeek: 3,
+            title: 'Next',
+          }),
+          onInserted: (activeZoneCount) => assert.equal(activeZoneCount, 2),
+        })
+        assert.equal(next.sortOrder, -4)
+        let inserted = 0
+        const command = {
+          context: harness.context,
+          input: newCleaningTaskInputSchema.parse({
+            id: generateUuidV7(),
+            zoneId: first.id,
+            title: 'Стол',
+          }),
+          onInserted: () => {
+            inserted++
+          },
+          operation: {
+            fingerprint: 'a'.repeat(64),
+            id: generateUuidV7(),
+            type: 'task.create',
+          },
+        }
+        await harness.repository.createTask(command)
+        await harness.repository.createTask(command)
+        await harness.repository.createTask({
+          ...command,
+          operation: undefined,
+        })
+        assert.equal(inserted, 1)
         await assert.rejects(
           harness.repository.createZone({
             context: harness.context,
@@ -897,18 +956,24 @@ export function defineCleaningRepositoryContractSuite(input: {
           id: operationId,
           type: 'zone.create',
         }
-        const first = await harness.repository.createZone({
+        let inserted = 0
+        const command = {
           context: harness.context,
           input: zoneInput,
           operation,
-        })
-        const replay = await harness.repository.createZone({
-          context: harness.context,
-          input: zoneInput,
-          operation,
+          onInserted: () => {
+            inserted++
+          },
+        }
+        const first = await harness.repository.createZone(command)
+        const replay = await harness.repository.createZone(command)
+        await harness.repository.createZone({
+          ...command,
+          operation: undefined,
         })
 
         assert.deepEqual(replay, first)
+        assert.equal(inserted, 1)
         await assert.rejects(
           harness.repository.createZone({
             context: harness.context,
@@ -1008,6 +1073,44 @@ export function defineCleaningRepositoryContractSuite(input: {
         )
       } finally {
         await harness.cleanup()
+      }
+    })
+
+    void test('две зоны нельзя одновременно перенести на один свободный день', async () => {
+      const { repository, context, cleanup } = await input.createHarness()
+      try {
+        const zones = await Promise.all(
+          [1, 2].map((dayOfWeek) =>
+            repository.createZone({
+              context,
+              input: newCleaningZoneInputSchema.parse({
+                title: 'Зона ' + dayOfWeek,
+                dayOfWeek,
+              }),
+            }),
+          ),
+        )
+        const moves = await Promise.allSettled(
+          zones.map(async (zone) =>
+            repository.updateZone({
+              context,
+              zoneId: zone.id,
+              input: { dayOfWeek: 3, expectedVersion: zone.version },
+            }),
+          ),
+        )
+        const failed = moves.filter((move) => move.status === 'rejected')
+        assert.equal(failed.length, 1)
+        assert.ok(
+          hasHttpErrorCode(failed[0]?.reason, 'cleaning_zone_day_conflict'),
+        )
+        const saved = await repository.listByWorkspace(context)
+        assert.equal(
+          saved.zones.filter((zone) => zone.dayOfWeek === 3).length,
+          1,
+        )
+      } finally {
+        await cleanup()
       }
     })
 

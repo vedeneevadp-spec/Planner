@@ -38,6 +38,11 @@ export interface DrainSelfCareOfflineQueueOptions {
 }
 
 const activeDrains = new Map<string, Promise<SelfCareOfflineDrainResult>>()
+
+export function pendingSelfCareSync(workspaceId: string, actorUserId: string) {
+  return activeDrains.get(`${workspaceId}:${actorUserId}`)
+}
+
 const RETRYABLE_HTTP_STATUSES = new Set([401, 408, 425, 429])
 const RETRYABLE_MUTATION_STATUSES = new Set(['failed', 'pending', 'syncing'])
 
@@ -70,7 +75,7 @@ export function drainSelfCareOfflineQueue(
   options: DrainSelfCareOfflineQueueOptions,
 ): Promise<SelfCareOfflineDrainResult> {
   const ownerKey = `${options.workspaceId}:${options.actorUserId}`
-  const active = activeDrains.get(ownerKey)
+  const active = pendingSelfCareSync(options.workspaceId, options.actorUserId)
 
   if (active) {
     return active
@@ -298,6 +303,8 @@ function hasBlockingDependency(
   mutation: SelfCareOfflineMutationRecord,
   mutations: readonly SelfCareOfflineMutationRecord[],
 ): boolean {
+  // The merged steps must be persisted even if reconciliation is retried.
+  if (mutation.pendingDraft) return true
   const byId = new Map(
     mutations.map((candidate) => [candidate.id, candidate] as const),
   )

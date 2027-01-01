@@ -299,6 +299,7 @@ export const openApiOutputContracts = {
   UserProfile: contracts.userProfileSchema,
   WeeklySphereStatsRecordResponse:
     contracts.weeklySphereStatsRecordResponseSchema,
+  WorkspaceChangesResponse: contracts.workspaceChangesResponseSchema,
   WorkspaceGroupRole: contracts.workspaceGroupRoleSchema,
   WorkspaceInvitationListResponse:
     contracts.workspaceInvitationListResponseSchema,

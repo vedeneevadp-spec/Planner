@@ -17,6 +17,85 @@ import {
 import type { SelfCareWriteContext } from './self-care.model.js'
 import type { SelfCareRepository } from './self-care.repository.js'
 
+export async function assertRitualUsesLatestDraft(
+  repository: SelfCareRepository,
+  context: SelfCareWriteContext,
+) {
+  const date = '2026-06-18'
+  for (const { scheduled, completeAllSteps } of [
+    { scheduled: true, completeAllSteps: false },
+    { scheduled: false, completeAllSteps: false },
+    { scheduled: true, completeAllSteps: true },
+    { scheduled: false, completeAllSteps: true },
+  ]) {
+    const item = await repository.createItem({
+      context,
+      input: selfCareItemInputSchema.parse({
+        title: 'Утро',
+        type: 'ritual',
+        category: 'daily_base',
+        steps: [{ title: 'Вода' }, { title: 'Крем' }],
+        ...(scheduled && {
+          scheduleRule: { repeatKind: 'daily', startDate: date },
+        }),
+      }),
+    })
+    const occurrence = (
+      await repository.getOccurrences({ context, from: date, to: date })
+    ).find((row) => row.itemId === item.id)
+    assert.equal(Boolean(occurrence), scheduled)
+    const steps = (await repository.listItems(context)).steps.filter(
+      (step) => step.itemId === item.id,
+    )
+    const key = { date, itemId: item.id, occurrenceId: occurrence?.id ?? null }
+    // The other device selected only the second step.
+    await repository.upsertRitualStepDraft({
+      context,
+      input: { ...key, stepIds: [steps[1]!.id] },
+    })
+    const completionId = generateUuidV7()
+    const request = selfCareOfflineCommandRequestSchema.parse({
+      operationId: generateUuidV7(),
+      command: {
+        ...(occurrence
+          ? { type: 'complete_occurrence', occurrenceId: occurrence.id }
+          : { type: 'complete_item_now', itemId: item.id }),
+        completionId,
+        expectedVersion: occurrence?.version ?? item.version,
+        input: {
+          completedAt: date + 'T09:00:00Z',
+          ...(completeAllSteps && { completeAllSteps: true }),
+          steps: steps.map((step, i) => ({
+            stepId: step.id,
+            isDone: completeAllSteps || i === 0,
+          })),
+        },
+      },
+    })
+    await repository.executeOfflineCommand({ context, request })
+    assert.equal(
+      (await repository.executeOfflineCommand({ context, request })).replayed,
+      true,
+    )
+    const history = await repository.getHistory(context, date, date)
+    assert.equal(
+      history.completions.find((row) => row.id === completionId)?.status,
+      completeAllSteps ? 'done' : 'partial',
+    )
+    assert.deepEqual(
+      history.stepCompletions
+        .filter((step) => step.completionId === completionId && step.isDone)
+        .map((step) => step.stepId)
+        .sort(),
+      completeAllSteps ? steps.map((step) => step.id).sort() : [steps[1]!.id],
+    )
+    assert.deepEqual(
+      (await repository.getRitualStepDrafts({ context, date })).drafts,
+      [],
+    )
+  }
+}
+
 export async function assertRitualHistorySurvivesEditing(
   repository: SelfCareRepository,
   context: SelfCareWriteContext,
@@ -181,18 +260,21 @@ export async function assertRecurringCarePausePreservesHistory(
     true,
   )
   assert.equal(pausedResult.result.kind, 'item')
-  const pausedItem = (await repository.listItems(context)).items.find(
+  const [listWhilePaused, pausedPlan, dashboard] = await Promise.all([
+    repository.listItems(context),
+    repository.getPlan({ context, from, to }),
+    repository.getDashboard({ context, date: today }),
+  ])
+  const pausedItem = listWhilePaused.items.find(
     (entry) => entry.id === item.id,
   )!
   assert.equal(pausedItem.isActive, false)
   assert.equal(pausedItem.isArchived, false)
   assert.deepEqual(pausedItem.pausePeriods, [{ from: pausedFrom, to: null }])
-  const pausedPlan = await repository.getPlan({ context, from, to })
   assert.equal(
     pausedPlan.occurrences.some((entry) => entry.item.id === item.id),
     false,
   )
-  const dashboard = await repository.getDashboard({ context, date: today })
   assert.equal(
     [...dashboard.todayItems, ...dashboard.overdueItems].some(
       (entry) => entry.item.id === item.id,
