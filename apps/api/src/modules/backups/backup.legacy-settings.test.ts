@@ -89,3 +89,30 @@ void test('new backup roundtrip preserves voice-sourced purchases and rejects un
   Object.assign(malformed.tables.users[0]!, { arbitrary_retired_setting: true })
   assert.equal(userBackupArchiveSchema.safeParse(malformed).success, false)
 })
+
+for (const fields of [
+  {},
+  { shopping_revision: null },
+  { shopping_revision: '00000000-0000-4000-8000-000000000004' },
+]) {
+  void test(`V1 backup preserves shopping revision fields: ${JSON.stringify(fields)}`, () => {
+    const archive = createArchive()
+    Object.assign(archive.tables.chaos_inbox_items[0]!, fields)
+    const parsed = userBackupArchiveSchema.parse(archive)
+    assert.deepEqual(
+      parsed.tables.chaos_inbox_items,
+      archive.tables.chaos_inbox_items,
+    )
+  })
+}
+
+for (const fields of [
+  { shopping_revision: 'not-a-uuid' },
+  { unknown_column: true },
+]) {
+  void test(`V1 backup rejects invalid purchase fields: ${JSON.stringify(fields)}`, () => {
+    const archive = createArchive()
+    Object.assign(archive.tables.chaos_inbox_items[0]!, fields)
+    assert.equal(userBackupArchiveSchema.safeParse(archive).success, false)
+  })
+}

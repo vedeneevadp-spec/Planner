@@ -184,6 +184,7 @@ function createUserBackupV1RowSchema(
 
   if (tableName === 'chaos_inbox_items') {
     shape.product_url = shoppingProductUrlSchema.nullable().optional()
+    shape.shopping_revision = z.uuid().nullable().optional()
   }
 
   // V1 archives may contain these retired settings. Validate only the known
